@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <files-path name="melox_downloads" path="melox_downloads/" />
+    <files-path name="melox_provider_downloads" path="melox_provider_downloads/" />
+    <external-files-path name="lyra_music" path="Music/" />
+    <cache-path name="lyric_share" path="lyric_share/" />
+</paths>
