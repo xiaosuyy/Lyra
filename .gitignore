@@ -1,0 +1,21 @@
+*.apk
+*.aab
+*.keystore
+*.jks
+local.properties
+build/
+.gradle/
+*.hprof
+*.log
+__pycache__/
+
+# local-only artifacts
+.pr_worktree/
+keystore.properties
+.melox-build-count
+
+# CMake/native build output
+android/app/.cxx/
+
+# Locally built reduced ONNX Runtime (see android/app/onnxruntime/build-onnxruntime.sh)
+android/app/onnxruntime/prebuilt/

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Fallback base colour of the launcher artwork (deep black-grey gradient).
+         The adaptive icon itself uses the bitmap background so the gradient,
+         arcs and blue glow stay identical to the source artwork. -->
+    <color name="ic_launcher_background">#0B0E13</color>
+</resources>
