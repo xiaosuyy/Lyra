@@ -53,9 +53,9 @@ jobs:
         run: |
           set -euo pipefail
           cd android
-          # Windows 工作区里检出的 gradlew/gradlew.bat 是 CRLF 行尾，
-          # Linux 上直接执行会报 'sh\r' 找不到。构建前统一转成 LF。
-          sed -i 's/\r$//' gradlew\n          find . -maxdepth 3 -name '*.sh' -exec sed -i 's/\r$//' {} + || true
+          # gradlew from the Windows workspace has CRLF; normalize before running.
+          sed -i 's/\r$//' gradlew
+          find . -maxdepth 3 -name '*.sh' -exec sed -i 's/\r$//' {} + || true
           chmod +x gradlew
           ./gradlew :app:assembleRelease --no-daemon --max-workers=2 --stacktrace \
             -PmeloxApplicationId=com.lyra.player \
