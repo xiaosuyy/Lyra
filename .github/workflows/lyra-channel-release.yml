@@ -29,13 +29,15 @@ jobs:
           java-version: 21
           cache: gradle
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Install Android SDK packages
         run: |
-          yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager "platforms;android-37.0" "build-tools;37.0.0" "ndk;29.0.14206865" "platform-tools"
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          SDKMANAGER="$(ls "$SDK"/cmdline-tools/*/bin/sdkmanager | head -n1)"
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" "platforms;android-37.0" "build-tools;37.0.0" "platform-tools" "cmake;3.22.1" "ndk;29.0.14206865"
 
       - name: Decode keystore
         run: |
@@ -68,12 +70,9 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p /tmp/assets
-          cp android/app/build/outputs/apk/release/app-arm64-v8a-release.apk \
-             "/tmp/assets/MeloX-${{ inputs.version }}-arm64-v8a.apk"
-          cp android/app/build/outputs/apk/release/app-armeabi-v7a-release.apk \
-             "/tmp/assets/MeloX-${{ inputs.version }}-armeabi-v7a.apk"
-          cp "/tmp/assets/MeloX-${{ inputs.version }}-arm64-v8a.apk" \
-             "/tmp/assets/MeloX-${{ inputs.version }}.apk"
+          cp android/app/build/outputs/apk/release/app-arm64-v8a-release.apk "/tmp/assets/MeloX-${{ inputs.version }}-arm64-v8a.apk"
+          cp android/app/build/outputs/apk/release/app-armeabi-v7a-release.apk "/tmp/assets/MeloX-${{ inputs.version }}-armeabi-v7a.apk"
+          cp "/tmp/assets/MeloX-${{ inputs.version }}-arm64-v8a.apk" "/tmp/assets/MeloX-${{ inputs.version }}.apk"
           ls -l /tmp/assets
 
       - name: Create GitHub release
@@ -83,12 +82,8 @@ jobs:
           set -euo pipefail
           cp LYRA_RELEASE_NOTES.md /tmp/notes.md
           if gh release view "${{ inputs.version }}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            gh release edit "${{ inputs.version }}" --repo "${GITHUB_REPOSITORY}" \
-              --title "Lyra ${{ inputs.version }}" --notes-file /tmp/notes.md
-            gh release upload "${{ inputs.version }}" --repo "${GITHUB_REPOSITORY}" \
-              /tmp/assets/*.apk --clobber
+            gh release edit "${{ inputs.version }}" --repo "${GITHUB_REPOSITORY}" --title "Lyra ${{ inputs.version }}" --notes-file /tmp/notes.md
+            gh release upload "${{ inputs.version }}" --repo "${GITHUB_REPOSITORY}" /tmp/assets/*.apk --clobber
           else
-            gh release create "${{ inputs.version }}" --repo "${GITHUB_REPOSITORY}" \
-              --title "Lyra ${{ inputs.version }}" --notes-file /tmp/notes.md \
-              /tmp/assets/*.apk
+            gh release create "${{ inputs.version }}" --repo "${GITHUB_REPOSITORY}" --title "Lyra ${{ inputs.version }}" --notes-file /tmp/notes.md /tmp/assets/*.apk
           fi
