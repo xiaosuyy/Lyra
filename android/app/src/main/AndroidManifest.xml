@@ -1,0 +1,235 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<manifest
+    xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- focus-api itself declares API 27 and SuperLyricApi declares API 26.
+         MeloX only invokes them behind runtime guards (HyperOsFocusBridge on
+         Android 8.1 + HyperOS 3; SuperLyricHelper.isAvailable() + a
+         LinkageError catch around every call), so the app can safely keep
+         its existing API 24 fallback support. -->
+    <uses-sdk
+        tools:overrideLibrary="com.xzakota.hyper.notification.focus,com.hchen.superlyricapi" />
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-feature android:name="android.hardware.usb.host" android:required="false" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- Only used by the explicit 澧為噺鏇存柊 action: rebuild the published APK from
+         the installed one plus a BSDIFF40 patch and hand it to the installer. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />
+    <uses-permission android:name="moe.shizuku.manager.permission.API_V23" />
+
+    <queries>
+        <package android:name="com.milink.service" />
+    </queries>
+
+    <application
+        android:name=".MeloXApplication"
+        android:allowBackup="false"
+        android:enableOnBackInvokedCallback="true"
+        android:icon="@mipmap/ic_launcher"
+        android:label="${appLabel}"
+        android:localeConfig="@xml/locales_config"
+        android:networkSecurityConfig="@xml/network_security_config"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.MeloX">
+
+        <activity
+            android:name=".core.plugin.PluginOAuthCallbackActivity"
+            android:exported="true"
+            android:excludeFromRecents="true">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="com.lladlam.melox.plugin" android:path="/oauth2redirect" />
+            </intent-filter>
+        </activity>
+        <activity android:name=".ui.sharing.PluginTrackLinkActivity" android:exported="true" android:theme="@style/Theme.MeloX.Page">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="melox" android:host="plugin-track" />
+            </intent-filter>
+        </activity>
+        <service
+            android:name=".core.plugin.PluginIsolatedService"
+            android:exported="false"
+            android:isolatedProcess="true"
+            android:process=":melox_plugin" />
+
+        <!-- 鍐峰惎鍔ㄦ€ц兘锛歟moji2 鏄紶閫掍緷璧栵紙Compose Material3 甯﹁繘鏉ョ殑锛?
+             androidx.startup 鍒濆鍖栭」銆傚畠鍦ㄦ瘡娆″惎鍔ㄧ殑涓荤嚎绋嬩笂璺?
+             EmojiCompat.MetadataRepo.create()锛屽疄娴?~165ms锛坅trace 纭锛夛紝
+             鏄湰 App 鏈€澶х殑绾富绾跨▼鍚姩闃诲銆傛簮鐮佸叏绋嬫湭浣跨敤 EmojiCompat /
+             EmojiTextView API锛圕ompose 鐨?emoji 璧扮郴缁熷瓧浣撴覆鏌擄級锛?
+             鏁呯洿鎺ヤ粠 InitializationProvider 鎽樻帀锛屽姛鑳芥棤鎹熴€?
+             鑻ユ棩鍚庨渶瑕?emoji2锛屽垹鎺夎繖涓?meta-data 瑕嗙洊鍗冲彲鎭㈠銆?-->
+        <provider
+            android:name="androidx.startup.InitializationProvider"
+            android:authorities="${applicationId}.androidx-startup"
+            android:exported="false"
+            tools:node="merge">
+            <meta-data
+                android:name="androidx.emoji2.text.EmojiCompatInitializer"
+                tools:node="remove" />
+        </provider>
+
+        <receiver
+            android:name=".platform.cli.MeloXCliReceiver"
+            android:exported="true"
+            android:permission="android.permission.DUMP" />
+
+        <meta-data
+            android:name="android.app.shortcuts"
+            android:resource="@xml/shortcuts" />
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:alwaysRetainTaskState="true"
+            android:resizeableActivity="true"
+            android:supportsPictureInPicture="true"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- 鏁撮〉鎺ㄥ叆/閫€鍥炵殑椤甸潰 Activity锛氫笉閿佹柟鍚戯紙璺熼殢绯荤粺榛樿锛夈€?
+
+             鈿犫殸 2026-10-02锛氫富棰樼敱 `Theme.MeloX.TransparentActivity` 鎹㈡垚
+             `Theme.MeloX.Page`锛?*涓嶉€忔槑绐楀彛**锛夈€傚崐閫忔槑绐楀彛鍦ㄧ郴缁熼噷鎷夸笉鍒?ROM 鍘熺敓鐨?
+             Activity 杞満锛堟柊椤佃嚜鍙充晶婊戝叆 + 鏃ч〉瑙嗗樊锛夛紝鍙兘闈?App 鍦?Compose 閲岃嚜鐮斾竴閬嶏紱
+             鏀规垚涓嶉€忔槑 + 涓嶈鐩?`windowAnimationStyle` 鍚庯紝杞満瀹屽叏鐢?WindowManager 椹卞姩
+             鈬?澶╃劧浣嶇疆/閫熷害杩炵画锛堝彲杩炵画鎵撴柇锛夈€佸ぉ鐒跺甫绯荤粺灞忓箷鍦嗚銆佸ぉ鐒舵敮鎸侀娴嬪紡杩斿洖銆?
+
+             鈿犫殸 2026-10-14 鍗￠】淇锛氳繖鎵?Activity 鍘熷厛**涓嶅０鏄?configChanges** 鈥斺€?浠讳綍
+             閰嶇疆/灏哄鍙樻洿閮戒細閿€姣侀噸寤恒€傜涓夋柟鐪熸満鏃ュ織锛堝畼鏂瑰寘 0.6.4 / OPPO PLD110 /
+             ColorOS V16锛夊疄璇侊細MeloXSettingsDetailActivity 鎺ㄥ叆鍚庣獥鍙ｅ昂瀵?
+             1080脳2400鈫?272脳2592锛堝弻杞?+192px锛夎Е鍙戞暣椤甸噸寤?+ surface 閲嶅缓 + Activity
+             浜屾鍚姩锛坈heckFinished=false 4锛夛紝绌虹獥 鈮?s銆傜幇涓?MainActivity 瀵归綈琛ラ綈
+             锛堝彟鍔?density|fontScale锛岃鐩栫郴缁熷瓧浣撶缉鏀?娴獥瀵嗗害鍙樻洿锛夈€?
+             鈿?**鏁呮剰涓嶅惈 uiMode|locale**锛氭繁娴呰壊 / 璇█鍒囨崲浠嶈蛋閿€姣侀噸寤鸿矾寰勶紝
+             璁?`prepareMeloXPageWindow()` 鎸夋柊涓婚閲嶈绐楀彛搴曡壊銆?-->
+        <activity android:name=".ui.account.MeloXAccountActivity" android:exported="false" android:theme="@style/Theme.MeloX.Page" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|density|fontScale" />
+        <activity android:name=".ui.account.MeloXNeteaseLoginActivity" android:exported="false" android:theme="@style/Theme.MeloX.Page" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|density|fontScale" />
+        <activity android:name=".ui.provider.MeloXProviderServicesActivity" android:exported="false" android:theme="@style/Theme.MeloX.Page" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|density|fontScale" />
+        <activity android:name=".ui.settings.MeloXSettingsDetailActivity" android:exported="false" android:theme="@style/Theme.MeloX.Page" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|density|fontScale" />
+        <activity android:name=".ui.messages.MeloXMessagesActivity" android:exported="false" android:theme="@style/Theme.MeloX.Page" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|density|fontScale" />
+        <!-- SpotifyCallbackActivity 宸查殢涓婃父 0.6.2 绉婚櫎锛氱櫥褰曟敼璧?loopback
+             锛坆ed4a62 宸插垹闄?SpotifyCallbackActivity.kt锛屾澶勫０鏄庡繀椤讳竴骞跺幓鎺夛級銆?-->
+        <activity android:name=".ui.collection.MeloXCollectionDetailActivity" android:exported="false" android:theme="@style/Theme.MeloX.Page" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|density|fontScale" />
+        <activity android:name=".ui.collection.MeloXGenericArtistActivity" android:exported="false" android:theme="@style/Theme.MeloX.Page" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|density|fontScale" />
+        <activity android:name=".ui.song.MeloXSongWikiActivity" android:exported="false" android:theme="@style/Theme.MeloX.Page" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|density|fontScale" />
+        <activity android:name=".ui.song.MeloXSongDetailActivity" android:exported="false" android:theme="@style/Theme.MeloX.Page" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|density|fontScale" />
+        <!-- 瀵硅瘽妗嗗紡 Activity锛堟暣灞忓彧寮逛竴涓?AlertDialog銆侀〉闈㈡湰浣撲负绌猴級鈬?蹇呴』鍗婇€忔槑璁╀笅灞?
+             App 閫忓嚭鏉ュ綋鑳屾櫙锛屼繚鎸?TransparentActivity锛涗笉瑕佽窡鐫€涓婇潰閭ｆ壒鎹?Page 涓婚銆?-->
+        <activity android:name=".ui.player.MeloXListenTogetherInviteActivity" android:exported="false" android:theme="@style/Theme.MeloX.TransparentActivity" />
+        <activity android:name=".ui.sharing.MeloXNeteaseResourceShareActivity" android:exported="true" android:theme="@style/Theme.MeloX.Page" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|density|fontScale">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+        </activity>
+
+        <!-- ONNX Runtime registers its telemetry as a ContentProvider that runs on
+             every cold start, collects a device id and calls a native hook that
+             is absent from the Android build (UnsatisfiedLinkError in logcat).
+             AutoSync inference is fully offline and local, so the provider is
+             removed outright rather than merely muting its log. -->
+        <provider
+            android:name="ai.onnxruntime.TelemetryInitializer"
+            android:authorities="${applicationId}.onnxruntime_telemetry_initializer"
+            tools:node="remove" />
+
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/melox_file_paths" />
+        </provider>
+
+        <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            android:authorities="${applicationId}.shizuku"
+            android:enabled="true"
+            android:exported="true"
+            android:multiprocess="false"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+        <meta-data android:name="moe.shizuku.client.V3_SUPPORT" android:value="true" />
+
+        <service
+            android:name=".core.recognition.MeloXRecognitionCaptureService"
+            android:exported="false"
+            android:foregroundServiceType="mediaProjection" />
+
+        <service
+            android:name=".playback.MeloXPlaybackService"
+            android:exported="true"
+            android:foregroundServiceType="mediaPlayback|specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Runs user-requested full-track audio analysis in the background." />
+            <intent-filter>
+                <action android:name="androidx.media3.session.MediaSessionService" />
+                <action android:name="android.media.browse.MediaBrowserService" />
+            </intent-filter>
+        </service>
+
+        <service
+            android:name=".platform.floating.MeloXFloatingLyricsService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Shows the currently playing lyric in a user-enabled overlay." />
+        </service>
+
+        <!-- 灏忕背瓒呯骇宀涳細鏈嶅姟绫诲凡闅?b67a94c 鎽樺叆锛屾澶勮ˉ澹版槑锛堟殏鏈湪鎾斁鏈嶅姟閲屾帴绾匡級銆?-->
+        <service
+            android:name=".platform.xiaomi.XiaomiSuperIslandLyricService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Live rendering of lyrics for Xiaomi Super Island" />
+        </service>
+
+        <!-- ShizukuKeepAliveService is a Shizuku user-service Binder, not an
+             Android Service. It is bound through Shizuku.bindUserService and must
+             not be declared here: a <service> entry would expose an instantiating
+             component for a class that is not a Service. -->
+        <meta-data android:name="lyricon_module" android:value="true" />
+        <meta-data android:name="lyricon_module_author" android:value="lladlam" />
+        <meta-data
+            android:name="lyricon_module_description"
+            android:value="MeloX player lyrics provider with word timing and translation support" />
+        <meta-data
+            android:name="lyricon_module_tags"
+            android:resource="@array/lyricon_module_tags" />
+    </application>
+</manifest>

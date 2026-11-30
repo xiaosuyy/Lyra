@@ -1,0 +1,14 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <application>
+        <!-- 仅 debug 构建存在的测试辅助：用 adb 广播注入 WebDAV 配置，
+             绕过 Compose 表单的 adb 自动化不可靠问题。release 不包含。 -->
+        <receiver
+            android:name="com.lladlam.melox.debug.WebDavTestConfigReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.lladlam.melox.debug.SET_WEBDAV_CONFIG" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>

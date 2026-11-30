@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!--
+      WebDAV is user-hosted: NAS boxes (Synology, AList, 群晖/极空间…) usually
+      expose plain http:// or a self-signed certificate, and the user types the
+      host at runtime, so cleartext cannot be restricted to known domains.
+      Lyra keeps cleartext enabled app-wide for the same reason; music-source
+      API calls stay HTTPS on their own.
+    -->
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>
