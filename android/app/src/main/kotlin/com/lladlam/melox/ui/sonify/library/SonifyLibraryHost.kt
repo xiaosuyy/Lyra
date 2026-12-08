@@ -23,7 +23,9 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -49,6 +51,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.text.style.TextOverflow
@@ -85,7 +88,13 @@ import com.lladlam.melox.playback.PlaybackCommands
 import com.lladlam.melox.ui.animation.meloXPageEnter
 import com.lladlam.melox.ui.animation.meloXPageExit
 import com.lladlam.melox.ui.glass.LocalMeloXIconScale
+import com.lladlam.melox.ui.glass.MeloXGlassButton
+import com.lladlam.melox.ui.glass.MeloXGlassButtonStyle
+import com.lladlam.melox.ui.glass.MeloXGlassDialog
 import com.lladlam.melox.ui.glass.MeloXSymbol
+import com.lladlam.melox.ui.glass.MeloXTypography
+import com.lladlam.melox.ui.glass.inheritAmbientFamily
+import androidx.compose.ui.text.font.FontWeight
 import com.lladlam.melox.ui.library.MeloXUnifiedAlbumDetailScreen
 import com.lladlam.melox.ui.library.MeloXUnifiedPlaylistDetailScreen
 import com.lladlam.melox.ui.library.MeloXUnifiedSongListDetailScreen
@@ -894,19 +903,25 @@ internal fun SonifyLibraryHost(
     }
 
     if (showCreatePlaylistDialog) {
-        AlertDialog(
-            onDismissRequest = { showCreatePlaylistDialog = false },
-            title = { Text("新建歌单") },
-            text = {
-                OutlinedTextField(
-                    value = createPlaylistName,
-                    onValueChange = { createPlaylistName = it.take(40) },
-                    singleLine = true,
-                    label = { Text("歌单名称") },
-                )
-            },
-            confirmButton = {
-                TextButton(
+        MeloXGlassDialog(visible = true, onDismiss = { showCreatePlaylistDialog = false }) {
+            Text("新建歌单", style = MeloXTypography.title2.inheritAmbientFamily(), fontWeight = FontWeight.Bold)
+            OutlinedTextField(
+                value = createPlaylistName,
+                onValueChange = { createPlaylistName = it.take(40) },
+                singleLine = true,
+                label = { Text("歌单名称") },
+                modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+            )
+            Row(
+                Modifier.fillMaxWidth().padding(top = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                MeloXGlassButton(
+                    onClick = { showCreatePlaylistDialog = false },
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(vertical = 11.dp),
+                ) { Text("取消") }
+                MeloXGlassButton(
                     onClick = {
                         val name = createPlaylistName.trim().ifBlank { "新建歌单" }
                         showCreatePlaylistDialog = false
@@ -915,28 +930,34 @@ internal fun SonifyLibraryHost(
                             localSongsRevision++
                         }
                     },
+                    modifier = Modifier.weight(1f),
+                    style = MeloXGlassButtonStyle.BorderedProminent,
+                    contentPadding = PaddingValues(vertical = 11.dp),
                 ) { Text("创建") }
-            },
-            dismissButton = {
-                TextButton(onClick = { showCreatePlaylistDialog = false }) { Text("取消") }
-            },
-        )
+            }
+        }
     }
 
     renamingTarget?.let { target ->
-        AlertDialog(
-            onDismissRequest = { renamingTarget = null },
-            title = { Text("重命名歌单") },
-            text = {
-                OutlinedTextField(
-                    value = renamePlaylistName,
-                    onValueChange = { renamePlaylistName = it.take(40) },
-                    singleLine = true,
-                    label = { Text("歌单名称") },
-                )
-            },
-            confirmButton = {
-                TextButton(
+        MeloXGlassDialog(visible = true, onDismiss = { renamingTarget = null }) {
+            Text("重命名歌单", style = MeloXTypography.title2.inheritAmbientFamily(), fontWeight = FontWeight.Bold)
+            OutlinedTextField(
+                value = renamePlaylistName,
+                onValueChange = { renamePlaylistName = it.take(40) },
+                singleLine = true,
+                label = { Text("歌单名称") },
+                modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+            )
+            Row(
+                Modifier.fillMaxWidth().padding(top = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                MeloXGlassButton(
+                    onClick = { renamingTarget = null },
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(vertical = 11.dp),
+                ) { Text("取消") }
+                MeloXGlassButton(
                     onClick = {
                         val key = target.localPlaylistKey
                         val name = renamePlaylistName.trim().ifBlank { target.summary.name }
@@ -959,76 +980,85 @@ internal fun SonifyLibraryHost(
                             }
                         }
                     },
+                    modifier = Modifier.weight(1f),
+                    style = MeloXGlassButtonStyle.BorderedProminent,
+                    contentPadding = PaddingValues(vertical = 11.dp),
                 ) { Text("确定") }
-            },
-            dismissButton = {
-                TextButton(onClick = { renamingTarget = null }) { Text("取消") }
-            },
-        )
+            }
+        }
     }
 
     if (showImportDialog) {
-        AlertDialog(
-            onDismissRequest = { if (!importLoading) showImportDialog = false },
-            title = { Text("导入本地歌曲") },
-            text = {
-                Column(Modifier.fillMaxWidth().height(400.dp)) {
-                    Text(
-                        "扫描到 ${importCandidates.size} 首，已勾选 ${importSelected.size} 首",
-                        fontSize = 13.sp,
-                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
-                        modifier = Modifier.padding(bottom = 6.dp),
-                    )
-                    TextButton(
-                        onClick = {
-                            importSelected = if (importSelected.size == importCandidates.size) {
-                                emptySet()
-                            } else {
-                                importCandidates.map { it.fileKey }.toSet()
-                            }
-                        },
-                    ) {
-                        Text(if (importSelected.size == importCandidates.size) "取消全选" else "全选")
-                    }
-                    LazyColumn {
-                        items(importCandidates, key = { it.fileKey }) { track ->
-                            Row(
-                                Modifier.fillMaxWidth().padding(vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Checkbox(
-                                    checked = track.fileKey in importSelected,
-                                    onCheckedChange = { checked ->
-                                        importSelected = if (checked) {
-                                            importSelected + track.fileKey
-                                        } else {
-                                            importSelected - track.fileKey
-                                        }
-                                    },
+        MeloXGlassDialog(
+            visible = true,
+            onDismiss = { if (!importLoading) showImportDialog = false },
+            maxHeightFraction = .92f,
+        ) {
+            Text("导入本地歌曲", style = MeloXTypography.title2.inheritAmbientFamily(), fontWeight = FontWeight.Bold)
+            Column(Modifier.fillMaxWidth().heightIn(max = 400.dp).padding(top = 8.dp)) {
+                Text(
+                    "扫描到 ${importCandidates.size} 首，已勾选 ${importSelected.size} 首",
+                    fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
+                    modifier = Modifier.padding(bottom = 6.dp),
+                )
+                TextButton(
+                    onClick = {
+                        importSelected = if (importSelected.size == importCandidates.size) {
+                            emptySet()
+                        } else {
+                            importCandidates.map { it.fileKey }.toSet()
+                        }
+                    },
+                ) {
+                    Text(if (importSelected.size == importCandidates.size) "取消全选" else "全选")
+                }
+                LazyColumn {
+                    items(importCandidates, key = { it.fileKey }) { track ->
+                        Row(
+                            Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Checkbox(
+                                checked = track.fileKey in importSelected,
+                                onCheckedChange = { checked ->
+                                    importSelected = if (checked) {
+                                        importSelected + track.fileKey
+                                    } else {
+                                        importSelected - track.fileKey
+                                    }
+                                },
+                            )
+                            Column(Modifier.weight(1f).padding(start = 8.dp)) {
+                                Text(
+                                    track.title.ifBlank { track.displayName.substringBeforeLast('.') },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    fontSize = 15.sp,
                                 )
-                                Column(Modifier.weight(1f).padding(start = 8.dp)) {
-                                    Text(
-                                        track.title.ifBlank { track.displayName.substringBeforeLast('.') },
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        fontSize = 15.sp,
-                                    )
-                                    Text(
-                                        track.artist,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        fontSize = 12.sp,
-                                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f),
-                                    )
-                                }
+                                Text(
+                                    track.artist,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f),
+                                )
                             }
                         }
                     }
                 }
-            },
-            confirmButton = {
-                TextButton(
+            }
+            Row(
+                Modifier.fillMaxWidth().padding(top = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                MeloXGlassButton(
+                    onClick = { showImportDialog = false },
+                    modifier = Modifier.weight(1f),
                     enabled = !importLoading,
+                    contentPadding = PaddingValues(vertical = 11.dp),
+                ) { Text("取消") }
+                MeloXGlassButton(
                     onClick = {
                         val before = localMusicRepository.tracks().map { it.fileKey }.toSet()
                         val selectedTracks = importCandidates.filter { it.fileKey in importSelected }
@@ -1047,12 +1077,13 @@ internal fun SonifyLibraryHost(
                             android.widget.Toast.LENGTH_SHORT,
                         ).show()
                     },
+                    modifier = Modifier.weight(1f),
+                    enabled = !importLoading,
+                    style = MeloXGlassButtonStyle.BorderedProminent,
+                    contentPadding = PaddingValues(vertical = 11.dp),
                 ) { Text("导入") }
-            },
-            dismissButton = {
-                TextButton(onClick = { showImportDialog = false }) { Text("取消") }
-            },
-        )
+            }
+        }
     }
 }
 

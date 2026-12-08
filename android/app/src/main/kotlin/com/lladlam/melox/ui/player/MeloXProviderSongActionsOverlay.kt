@@ -17,11 +17,13 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -34,8 +36,6 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.LaunchedEffect
@@ -49,6 +49,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -80,14 +81,20 @@ import com.lladlam.melox.core.provider.bilibili.BilibiliLyricOffsetStore
 import com.lladlam.melox.core.provider.local.LocalRecognitionCoordinator
 import com.lladlam.melox.core.download.MeloXProviderDownloadStore
 import com.lladlam.melox.ui.glass.MeloXActionIcon
+import com.lladlam.melox.ui.glass.MeloXGlassButton
+import com.lladlam.melox.ui.glass.MeloXGlassButtonStyle
+import com.lladlam.melox.ui.glass.MeloXGlassDialog
 import com.lladlam.melox.ui.glass.MeloXSymbol
 import com.lladlam.melox.ui.glass.MeloXQuickActionTile
 import com.lladlam.melox.ui.animation.meloXPanelEnter
 import com.lladlam.melox.ui.animation.meloXPanelExit
-import com.lladlam.melox.ui.glass.MeloXIosGroupedList
+import com.lladlam.melox.ui.glass.MeloXGlassSheet
 import com.lladlam.melox.ui.glass.MeloXIosListRow
 import com.lladlam.melox.ui.glass.MeloXLiquidSlider
 import com.lladlam.melox.ui.search.MeloXSearchLaunchBus
+import com.lladlam.melox.ui.sharing.MusicShareData
+import com.lladlam.melox.ui.sharing.MusicShareManager
+import com.lladlam.melox.ui.sharing.MusicSharePreviewDialog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -173,6 +180,7 @@ internal fun MeloXProviderSongActionsOverlay(
     var actionError by remember(identity) { mutableStateOf<String?>(null) }
     var recognitionWorking by remember(identity) { mutableStateOf(false) }
     var nativeFavoriteOpen by remember(identity, visible) { mutableStateOf(false) }
+    var shareData by remember(identity, visible) { mutableStateOf<MusicShareData?>(null) }
     if (nativeFavoriteOpen && provider is com.lladlam.melox.core.plugin.PluginMusicProvider && favoriteCapability != null) {
         com.lladlam.melox.ui.search.PluginFavoriteDialog(provider, actionTrack) { nativeFavoriteOpen = false }
     }
@@ -197,20 +205,21 @@ internal fun MeloXProviderSongActionsOverlay(
         if (page == ProviderSongActionPage.Main) onDismiss() else page = ProviderSongActionPage.Main
     }
 
-    if (visible) ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        containerColor = MaterialTheme.colorScheme.surface,
-        contentColor = MaterialTheme.colorScheme.onSurface,
-        shape = RoundedCornerShape(topStart = 38.dp, topEnd = 38.dp),
-        dragHandle = {
-            Box(Modifier.fillMaxWidth().height(18.dp), contentAlignment = Alignment.Center) {
-                Box(
-                    Modifier.size(width = 58.dp, height = 4.dp)
-                        .background(MaterialTheme.colorScheme.onSurface.copy(alpha = .24f), RoundedCornerShape(99.dp)),
-                )
-            }
-        },
+    // 海报预览替换操作面板，关闭预览后才真正收起整个弹窗。
+    shareData?.let { data ->
+        MusicSharePreviewDialog(data) {
+            shareData = null
+            onDismiss()
+        }
+    }
+
+    // Same floating glass action sheet as the NetEase overlay.
+    MeloXGlassSheet(
+        visible = visible && shareData == null,
+        onDismiss = onDismiss,
+        modifier = Modifier.heightIn(
+            max = with(LocalConfiguration.current) { screenHeightDp.dp * 0.86f },
+        ),
     ) {
         AnimatedContent(
                     targetState = page,
@@ -227,16 +236,20 @@ internal fun MeloXProviderSongActionsOverlay(
                             .padding(horizontal = 18.dp, vertical = 18.dp),
                         verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
-                        ProviderActionHeader(
-                             track = actionTrack,
-                            subtitle = when (target) {
-                                 ProviderSongActionPage.Main -> stringResource(R.string.player_source_actions, identity.sourceId.displayName)
-                                ProviderSongActionPage.Sleep -> stringResource(R.string.player_sleep_timer)
-                                ProviderSongActionPage.Playlists -> stringResource(R.string.player_choose_playlist)
-                            },
-                        )
+                        // 与网易云浮层一致：主页面不再显示「音源 / 歌名」页头，
+                        // 二三级页只保留页名。
+                        if (target != ProviderSongActionPage.Main) {
+                            PageHeading(
+                                when (target) {
+                                    ProviderSongActionPage.Sleep -> stringResource(R.string.player_sleep_timer)
+                                    ProviderSongActionPage.Playlists -> stringResource(R.string.player_choose_playlist)
+                                    ProviderSongActionPage.Main -> ""
+                                },
+                            )
+                        }
 
-                        MeloXIosGroupedList(surfaceColor = MaterialTheme.colorScheme.surfaceContainerHigh) {
+                        // Rows sit directly on the sheet glass — an inner grouped
+                        // card here read as a second panel.
                         when (target) {
                             ProviderSongActionPage.Main -> {
                                 // Lyra 风格顶部快捷操作（定时/下载/加入歌单）。
@@ -420,8 +433,7 @@ internal fun MeloXProviderSongActionsOverlay(
                                     onDismiss()
                                 }
                                 ProviderActionItem(stringResource(R.string.player_system_share), "↗") {
-                                    shareProviderSong(context, actionTrack, identity)
-                                    onDismiss()
+                                    shareData = MusicShareManager.dataFor(actionTrack)
                                 }
                                 onEditPlaylistTrack?.let { edit ->
                                     ProviderActionItem(stringResource(R.string.playlist_actions), "•••") { onDismiss(); edit() }
@@ -516,7 +528,6 @@ internal fun MeloXProviderSongActionsOverlay(
                                 ProviderActionItem(stringResource(R.string.player_back), "‹") { page = ProviderSongActionPage.Main }
                             }
                         }
-                        }
                         if (target == ProviderSongActionPage.Main && identity.sourceId.builtIn == MusicSource.Bilibili) {
                             val persistedOffset = bilibiliOffsetState?.value ?: 0
                             var displayedOffset by remember(identity.value, persistedOffset) {
@@ -553,24 +564,36 @@ internal fun MeloXProviderSongActionsOverlay(
                         }
                         ProviderActionStatus(actionStatus, actionError)
                         if (showCreatePlaylist) {
-                            AlertDialog(
-                                onDismissRequest = { if (!playlistWriteWorking) showCreatePlaylist = false },
-                                title = { Text(stringResource(R.string.player_new_playlist)) },
-                                text = {
-                                    OutlinedTextField(
-                                        value = newPlaylistName,
-                                        onValueChange = { newPlaylistName = it },
-                                        singleLine = true,
-                                        label = { Text(stringResource(R.string.player_playlist_name)) },
-                                    )
-                                },
-                                confirmButton = {
-                                    TextButton(
+                            MeloXGlassDialog(
+                                visible = true,
+                                onDismiss = { if (!playlistWriteWorking) showCreatePlaylist = false },
+                            ) {
+                                Text(
+                                    stringResource(R.string.player_new_playlist),
+                                    fontWeight = FontWeight.Bold,
+                                )
+                                OutlinedTextField(
+                                    value = newPlaylistName,
+                                    onValueChange = { newPlaylistName = it },
+                                    singleLine = true,
+                                    label = { Text(stringResource(R.string.player_playlist_name)) },
+                                    modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+                                )
+                                Row(
+                                    Modifier.fillMaxWidth().padding(top = 16.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    MeloXGlassButton(
+                                        onClick = { if (!playlistWriteWorking) showCreatePlaylist = false },
+                                        modifier = Modifier.weight(1f),
                                         enabled = !playlistWriteWorking,
+                                        contentPadding = PaddingValues(vertical = 11.dp),
+                                    ) { Text(stringResource(android.R.string.cancel)) }
+                                    MeloXGlassButton(
                                         onClick = {
-                                            if (playlistWriteWorking) return@TextButton
-                                            val sync = playlistSyncCapability ?: return@TextButton
-                                            val write = playlistWriteCapability ?: return@TextButton
+                                            if (playlistWriteWorking) return@MeloXGlassButton
+                                            val sync = playlistSyncCapability ?: return@MeloXGlassButton
+                                            val write = playlistWriteCapability ?: return@MeloXGlassButton
                                             val name = newPlaylistName.trim().ifBlank {
                                                 context.getString(R.string.player_new_playlist)
                                             }
@@ -594,19 +617,13 @@ internal fun MeloXProviderSongActionsOverlay(
                                                 playlistWriteWorking = false
                                             }
                                         },
-                                    ) {
-                                        Text(stringResource(R.string.player_create_and_add))
-                                    }
-                                },
-                                dismissButton = {
-                                    TextButton(
+                                        modifier = Modifier.weight(1f),
                                         enabled = !playlistWriteWorking,
-                                        onClick = { showCreatePlaylist = false },
-                                    ) {
-                                        Text(stringResource(android.R.string.cancel))
-                                    }
-                                },
-                            )
+                                        style = MeloXGlassButtonStyle.BorderedProminent,
+                                        contentPadding = PaddingValues(vertical = 11.dp),
+                                    ) { Text(stringResource(R.string.player_create_and_add)) }
+                                }
+                            }
                         }
         }
     }
@@ -638,45 +655,14 @@ private fun ProviderActionStatus(
 }
 
 @Composable
-private fun ProviderActionHeader(
-    track: MusicTrack,
-    subtitle: String,
-) {
-    val foreground = MaterialTheme.colorScheme.onSurface
-    Row(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        AsyncImage(
-            model = track.artworkUrl,
-            contentDescription = null,
-            contentScale = ContentScale.Crop,
-            modifier = Modifier.size(52.dp),
-        )
-        Column(Modifier.weight(1f).padding(start = 12.dp)) {
-            Text(
-                track.title.ifBlank { stringResource(R.string.player_now_playing) },
-                color = foreground,
-                fontSize = 17.sp,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                track.artistText,
-                color = foreground.copy(alpha = 0.58f),
-                fontSize = 12.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                subtitle,
-                color = foreground.copy(alpha = 0.38f),
-                fontSize = 10.sp,
-                maxLines = 1,
-            )
-        }
-    }
+private fun PageHeading(title: String) {
+    Text(
+        title,
+        color = MaterialTheme.colorScheme.onSurface.copy(alpha = .58f),
+        fontSize = 13.sp,
+        fontWeight = FontWeight.SemiBold,
+        modifier = Modifier.padding(bottom = 10.dp),
+    )
 }
 
 @Composable
@@ -702,41 +688,3 @@ private fun ProviderActionItem(
     )
 }
 
-private fun shareProviderSong(
-    context: Context,
-    track: MusicTrack,
-    identity: MusicResourceId,
-) {
-    val providerUrl = when (identity.sourceId.builtIn) {
-        MusicSource.QQMusic -> "https://y.qq.com/n/ryqq/songDetail/${identity.value}"
-        MusicSource.Kugou,
-        MusicSource.KugouLite,
-        MusicSource.Kuwo,
-        MusicSource.Netease -> null
-        MusicSource.AppleMusic -> "https://music.apple.com/song/${identity.value}"
-        MusicSource.Bilibili -> identity.value.substringBefore(':').takeIf(String::isNotBlank)?.let {
-            "https://www.bilibili.com/video/$it"
-        }
-        MusicSource.Spotify -> "https://open.spotify.com/track/${identity.value}"
-        MusicSource.YouTubeMusic -> "https://music.youtube.com/watch?v=${identity.value}"
-        MusicSource.Qishui -> "https://music.douyin.com/qishui/song/${identity.value}"
-        MusicSource.Jellyfin -> null
-        MusicSource.Local -> null
-        null -> null
-    }
-    val text = buildString {
-        append(track.title.ifBlank { context.getString(R.string.player_now_playing) })
-        if (track.artists.isNotEmpty()) append(" · ").append(track.artistText)
-        providerUrl?.let { append('\n').append(it) }
-        if (identity.sourceId.builtIn == null) append('\n').append(com.lladlam.melox.core.plugin.PluginTrackLink.create(identity, track.title))
-    }
-    val intent = Intent.createChooser(
-        Intent(Intent.ACTION_SEND).apply {
-            type = "text/plain"
-            putExtra(Intent.EXTRA_TEXT, text)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        },
-        context.getString(R.string.player_share_song),
-    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    context.startActivity(intent)
-}

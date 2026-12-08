@@ -5,7 +5,9 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.LocalTextStyle
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import com.lladlam.melox.ui.theme.isMeloXDarkTheme
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -71,20 +73,96 @@ enum class MeloXGlassButtonStyle {
     Destructive,
 }
 
+/**
+ * Optical envelope for one glass material.
+ *
+ * Mirrors the reference material split: **Clear** is reserved for visually rich
+ * media (it frosts less and refracts harder so the artwork stays legible),
+ * while **Regular** is the readable control material used on ordinary content.
+ * Keeping the lens on in both is deliberate — the distinction is carried by
+ * blur depth, refraction strength and specular rim rather than by disabling
+ * the lens, which would flatten the surface into plain frosted glass.
+ */
 data class MeloXGlassSpec(
     val blurRadius: Dp,
     val lensRadius: Dp,
     val refractionHeight: Dp,
-    /** Regular is the opaque-enough control material; Clear is reserved for rich media. */
     val useLens: Boolean,
+    /** Multiplier applied to the ambient specular rim (1 = Regular's rim). */
+    val specularScale: Float = 1f,
 ) {
     companion object {
         fun forMaterial(material: MeloXGlassMaterial): MeloXGlassSpec = when (material) {
-            // Keep the same optical envelope as Mei: low blur, visible lens,
-            // and a shallow refraction depth. The distinction between Clear
-            // and Regular is carried by the tint, not by disabling refraction.
-            MeloXGlassMaterial.Clear -> MeloXGlassSpec(2.dp, 24.dp, 12.dp, useLens = true)
-            MeloXGlassMaterial.Regular -> MeloXGlassSpec(2.dp, 24.dp, 12.dp, useLens = true)
+            MeloXGlassMaterial.Clear -> MeloXGlassSpec(
+                blurRadius = 1.5.dp,
+                lensRadius = 28.dp,
+                refractionHeight = 16.dp,
+                useLens = true,
+                specularScale = 1.35f,
+            )
+            MeloXGlassMaterial.Regular -> MeloXGlassSpec(
+                blurRadius = 2.dp,
+                lensRadius = 24.dp,
+                refractionHeight = 12.dp,
+                useLens = true,
+            )
         }
     }
 }
+
+/**
+ * Soft drop-shadow envelope taken from the reference's glass shadows
+ * (`0 20px 48px` at ~10% black on light, stronger on dark). The kyant backdrop
+ * only renders one shadow layer, so this is the large soft layer; the tight
+ * contact hint is carried by the inner shadow in `meloXGlassSurface`.
+ */
+object MeloXGlassShadows {
+    val radius = 24.dp
+    const val RestAlpha = 0.10f
+    const val PressedAlpha = 0.26f
+}
+
+/**
+ * Frosted treatment for floating panels (action sheets, "more" popups).
+ *
+ * Values follow the Liquid Glass UI reference (liquidglass.onemorethink.dev):
+ * every surface that opens over the page wears one glass — a 10px frost, a 60%
+ * tint (white on light, black on dark), and a bend kept close to the edge.
+ * The Regular spec's 2dp blur is tuned for small chrome controls and is
+ * invisible on a large panel, so these surfaces need their own depth.
+ */
+internal val MeloXFrostedGlassSpec = MeloXGlassSpec(
+    blurRadius = 10.dp,
+    lensRadius = 18.dp,
+    refractionHeight = 8.dp,
+    useLens = true,
+)
+
+/**
+ * Body fill for anchored menus (the "more"/action popups).
+ *
+ * Reference fill: the site's no-WebGL fallback is `rgb(... / .86)` — white on a
+ * light page, black on a dark one, over a frost, with the hairline rim drawn by
+ * the caller. 86% keeps text readable over bright artwork; 60% still read as
+ * "the page shining through" on stacked surfaces. Opaque when no glass can be
+ * drawn — otherwise rows float over unblurred page content.
+ */
+@Composable
+fun meloXGlassMenuSurfaceColor(): Color {
+    val base = MaterialTheme.colorScheme.surfaceContainerHigh
+    if (!meloXGlassAvailable()) return base
+    return if (isMeloXDarkTheme()) {
+        Color.Black.copy(alpha = 0.86f)
+    } else {
+        Color.White.copy(alpha = 0.86f)
+    }
+}
+
+/** Hairline rim of floating glass: black 8% on light, white 14% on dark. */
+@Composable
+fun meloXGlassPopupRimColor(): Color =
+    if (isMeloXDarkTheme()) {
+        Color.White.copy(alpha = 0.14f)
+    } else {
+        Color.Black.copy(alpha = 0.08f)
+    }

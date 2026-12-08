@@ -51,6 +51,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.foundation.border
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -70,9 +71,14 @@ import com.lladlam.melox.core.network.MeloXPrivateMessage
 import com.lladlam.melox.core.network.MeloXPrivateMessageResource
 import com.lladlam.melox.core.network.NeteaseMusicOperationsClient
 import com.lladlam.melox.core.network.NeteaseSearchClient
+import com.lladlam.melox.ui.glass.MeloXGlassMaterial
+import com.lladlam.melox.ui.glass.MeloXFrostedGlassSpec
+import com.lladlam.melox.ui.glass.meloXGlassPopupRimColor
 import com.lladlam.melox.ui.glass.MeloXSymbol
 import com.lladlam.melox.ui.glass.MeloXSymbolIcon
 import com.lladlam.melox.ui.glass.MeloXIosGroupedList
+import com.lladlam.melox.ui.glass.meloXGlassMenuSurfaceColor
+import com.lladlam.melox.ui.glass.meloXGlassSurface
 import com.lladlam.melox.ui.glass.MeloXIosListRow
 import com.lladlam.melox.ui.glass.meloXLiquidButton
 import java.text.SimpleDateFormat
@@ -707,7 +713,22 @@ private fun MessageBubble(
                     modifier = Modifier.padding(top = if (message.resource == null) 0.dp else 8.dp),
                 )
             }
-            DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
+            DropdownMenu(
+                expanded = menuExpanded,
+                onDismissRequest = { menuExpanded = false },
+                modifier = Modifier.meloXGlassSurface(
+                    shape = RoundedCornerShape(20.dp),
+                    material = MeloXGlassMaterial.Regular,
+                    tint = Color.Transparent,
+                    surfaceColor = meloXGlassMenuSurfaceColor(),
+                    spec = MeloXFrostedGlassSpec,
+                )
+                    .clip(RoundedCornerShape(20.dp))
+                    .border(0.5.dp, meloXGlassPopupRimColor(), RoundedCornerShape(20.dp)),
+                containerColor = Color.Transparent,
+                tonalElevation = 0.dp,
+                shadowElevation = 0.dp,
+            ) {
                 DropdownMenuItem(
                     text = { Text(stringResource(R.string.message_copy)) },
                     onClick = {

@@ -6,11 +6,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
@@ -56,14 +58,17 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.toggleableState
 import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.unit.IntOffset
@@ -482,7 +487,12 @@ fun MeloXGlassCard(
     )
 }
 
-/** iOS segmented/capsule selection control built on the same glass primitive. */
+/** iOS segmented/capsule selection control built on the same glass primitive.
+ *
+ * The selected segment is a **traveling glass lens** (reference `GlassTabs`):
+ * one raised capsule that springs between labels instead of each segment
+ * painting its own accent fill. This keeps the control neutral (no accent
+ * colour pretending to be glass) and makes selection read as motion. */
 @Composable
 fun MeloXGlassSegmentedControl(
     items: List<String>,
@@ -490,7 +500,7 @@ fun MeloXGlassSegmentedControl(
     onSelected: (Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    Row(
+    BoxWithConstraints(
         modifier = modifier
             .meloXGlassSurface(
                 shape = MeloXShapes.capsule,
@@ -498,23 +508,67 @@ fun MeloXGlassSegmentedControl(
                 surfaceColor = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.055f),
             )
             .padding(4.dp),
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
-        verticalAlignment = Alignment.CenterVertically,
     ) {
-        items.forEachIndexed { index, item ->
-            MeloXGlassButton(
-                onClick = { onSelected(index) },
-                modifier = Modifier.weight(1f),
-                style = if (index == selectedIndex) MeloXGlassButtonStyle.BorderedProminent
-                else MeloXGlassButtonStyle.Plain,
-                shape = MeloXShapes.capsule,
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-            ) {
-                Text(
-                    text = item,
-                    style = MeloXTypography.subheadline.inheritAmbientFamily(),
-                    maxLines = 1,
-                )
+        val count = items.size.coerceAtLeast(1)
+        val gap = 4.dp
+        val segmentWidth = (maxWidth - gap * (count - 1)) / count
+        val segmentHeight = 36.dp
+        val index = selectedIndex.coerceIn(0, count - 1)
+        val lensMotion = if (MeloXSettingsRuntime.reduceMotion) snap<Dp>()
+        else spring<Dp>(dampingRatio = 0.82f, stiffness = 380f)
+        val lensOffset by animateDpAsState(
+            targetValue = (segmentWidth + gap) * index,
+            animationSpec = lensMotion,
+            label = "glassSegmentLens",
+        )
+        val dark = isMeloXDarkTheme()
+        Box(
+            Modifier
+                .offset(x = lensOffset)
+                .size(width = segmentWidth, height = segmentHeight)
+                .meloXGlassSurface(
+                    shape = MeloXShapes.capsule,
+                    material = MeloXGlassMaterial.Regular,
+                    // A tiny surface must not get a deep lens: radius close to
+                    // half-height bends the rounded ends into a visible ring.
+                    spec = MeloXGlassSpec(
+                        blurRadius = 2.dp,
+                        lensRadius = 8.dp,
+                        refractionHeight = 6.dp,
+                        useLens = false,
+                    ),
+                    surfaceColor = if (dark) Color.White.copy(alpha = 0.14f)
+                    else Color.White.copy(alpha = 0.94f),
+                ),
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(gap),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            items.forEachIndexed { itemIndex, item ->
+                val selected = itemIndex == index
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(segmentHeight)
+                        .clip(MeloXShapes.capsule)
+                        .clickable(
+                            interactionSource = null,
+                            indication = null,
+                            role = Role.Tab,
+                        ) { onSelected(itemIndex) }
+                        .semantics { this.selected = selected },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = item,
+                        style = MeloXTypography.subheadline.inheritAmbientFamily(),
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = if (selected) 1f else 0.62f),
+                        maxLines = 1,
+                    )
+                }
             }
         }
     }

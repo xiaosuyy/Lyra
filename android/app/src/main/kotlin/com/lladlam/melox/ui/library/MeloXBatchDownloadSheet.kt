@@ -16,9 +16,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -45,7 +43,6 @@ import com.lladlam.melox.core.model.SearchSong
 import com.lladlam.melox.ui.glass.MeloXGlassButton
 import com.lladlam.melox.ui.glass.MeloXGlassButtonStyle
 import com.lladlam.melox.ui.glass.MeloXGlassSheet
-import com.lladlam.melox.ui.glass.MeloXIosGroupedList
 import com.lladlam.melox.ui.glass.MeloXIosListRow
 import com.lladlam.melox.ui.glass.MeloXSymbol
 import com.lladlam.melox.ui.glass.MeloXSymbolIcon
@@ -78,22 +75,12 @@ fun MeloXBatchDownloadSheet(
     var quality by remember { mutableStateOf(MusicQualityPreferences.read(context)) }
     val selectedSongs = remember(downloadableSongs, selectedIds) { downloadableSongs.filter { it.id in selectedIds } }
 
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        containerColor = MaterialTheme.colorScheme.surface,
-        contentColor = MaterialTheme.colorScheme.onSurface,
-        shape = RoundedCornerShape(topStart = 38.dp, topEnd = 38.dp),
-        dragHandle = {
-            Box(Modifier.fillMaxWidth().height(18.dp), contentAlignment = Alignment.Center) {
-                Box(
-                    Modifier.size(width = 58.dp, height = 4.dp)
-                        .background(MaterialTheme.colorScheme.onSurface.copy(alpha = .24f), RoundedCornerShape(99.dp)),
-                )
-            }
-        },
+    MeloXGlassSheet(
+        visible = true,
+        onDismiss = onDismiss,
+        modifier = Modifier.fillMaxHeight(.88f),
     ) {
-        Column(Modifier.fillMaxWidth().fillMaxHeight(.88f).padding(horizontal = 18.dp, vertical = 18.dp)) {
+        Column(Modifier.fillMaxWidth().weight(1f).padding(horizontal = 18.dp, vertical = 18.dp)) {
             Text(stringResource(R.string.download_options), color = MaterialTheme.colorScheme.onSurface.copy(alpha = .58f), fontSize = 13.sp)
             Text(stringResource(R.string.download_batch), color = MaterialTheme.colorScheme.onSurface, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 3.dp))
             Text(
@@ -104,16 +91,15 @@ fun MeloXBatchDownloadSheet(
             LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 item {
                     Text(stringResource(R.string.player_quality_title), color = MaterialTheme.colorScheme.onSurface.copy(alpha = .58f), fontSize = 13.sp, modifier = Modifier.padding(start = 4.dp, bottom = 6.dp))
-                    MeloXIosGroupedList(surfaceColor = MaterialTheme.colorScheme.surfaceContainerHigh) {
-                        MusicQuality.entries.forEachIndexed { index, option ->
-                            MeloXIosListRow(
-                                title = option.title,
-                                leading = { MeloXSymbolIcon(MeloXSymbol.MusicNote, Modifier.size(21.dp), MaterialTheme.colorScheme.onSurface, iconSize = 20.sp) },
-                                trailing = { if (quality == option) Text("✓", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold) },
-                                showTopSeparator = index > 0,
-                                onClick = { quality = option },
-                            )
-                        }
+                    // Directly on the sheet glass — no inner card layer.
+                    MusicQuality.entries.forEachIndexed { index, option ->
+                        MeloXIosListRow(
+                            title = option.title,
+                            leading = { MeloXSymbolIcon(MeloXSymbol.MusicNote, Modifier.size(21.dp), MaterialTheme.colorScheme.onSurface, iconSize = 20.sp) },
+                            trailing = { if (quality == option) Text("✓", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold) },
+                            showTopSeparator = index > 0,
+                            onClick = { quality = option },
+                        )
                     }
                     Row(Modifier.fillMaxWidth().padding(vertical = 10.dp), horizontalArrangement = Arrangement.SpaceBetween) {
                         Text(stringResource(R.string.download_song_progress, selectedIds.size, downloadableSongs.size), fontWeight = FontWeight.SemiBold)

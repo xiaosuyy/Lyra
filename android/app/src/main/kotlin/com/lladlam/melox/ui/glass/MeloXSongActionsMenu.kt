@@ -8,26 +8,34 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
-import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
@@ -85,9 +93,9 @@ fun MeloXSongActionsMenu(
                 softWrap = false
             ).size.width
         } ?: 0
-        val horizontalPaddingPx = with(density) { (16.dp * 2 + 20.dp + 14.dp).roundToPx() }
+        val horizontalPaddingPx = with(density) { (16.dp * 2 + 20.dp + 12.dp).roundToPx() }
         with(density) {
-            (labelWidthPx + horizontalPaddingPx).toDp().coerceIn(176.dp, 288.dp)
+            (labelWidthPx + horizontalPaddingPx).toDp().coerceIn(96.dp, 288.dp)
         }
     }
 
@@ -116,32 +124,42 @@ fun MeloXSongActionsMenu(
                     transformOrigin = transformOrigin
                 )
         ) {
-            Surface(
+            Column(
                 modifier = Modifier
                     .width(menuWidth)
-                    .heightIn(max = 360.dp),
-                shape = shape,
-                color = if (opaque) {
-                    MaterialTheme.colorScheme.surfaceContainerHigh
-                } else {
-                    MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.84f)
-                },
-                contentColor = MaterialTheme.colorScheme.onSurface,
-                tonalElevation = 0.dp,
-                shadowElevation = 0.dp,
-                border = BorderStroke(
-                    width = 0.5.dp,
-                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.16f)
-                )
+                    .heightIn(max = 360.dp)
+                    .meloXGlassSurface(
+                        shape = shape,
+                        material = MeloXGlassMaterial.Regular,
+                        tint = Color.Transparent,
+                        surfaceColor = if (opaque) {
+                            MaterialTheme.colorScheme.surfaceContainerHigh
+                        } else {
+                            meloXGlassMenuSurfaceColor()
+                        },
+                        spec = MeloXFrostedGlassSpec,
+                    )
+                    .clip(shape)
+                    .border(0.5.dp, meloXGlassPopupRimColor(), shape)
+                    .verticalScroll(scrollState),
             ) {
-                Column(
-                    Modifier
-                        .verticalScroll(scrollState)
+                val slideState = rememberMeloXPressSlideMenuState()
+                MeloXPressSlideMenu(
+                    state = slideState,
+                    onActivate = { index ->
+                        currentActions.getOrNull(index)?.takeIf { it.enabled }?.let { item ->
+                            currentDismiss()
+                            item.onClick()
+                        }
+                    },
                 ) {
                     actions.forEachIndexed { index, item ->
-                        MeloXIosListRow(
+                        MeloXGlassMenuActionRow(
                             title = item.label,
-                            leading = {
+                            modifier = Modifier.meloXPressSlideItem(slideState, index, item.enabled),
+                            enabled = item.enabled,
+                            showTopSeparator = index > 0,
+                            icon = {
                                 MeloXSymbolIcon(
                                     item.symbol,
                                     Modifier.width(20.dp),
@@ -149,17 +167,73 @@ fun MeloXSongActionsMenu(
                                     iconSize = 20.sp,
                                 )
                             },
-                            showTopSeparator = index > 0,
-                            onClick = if (item.enabled) {
-                                {
-                                    currentDismiss()
-                                    item.onClick()
-                                }
-                            } else null,
                         )
                     }
                 }
             }
+        }
+    }
+}
+
+/**
+ * Row for anchored "more" menus. Leading glyph, then the label immediately
+ * after it (left-aligned) so short options do not trail a dead gap; a trailing
+ * slot (checkmark) stays pinned to the panel's right edge.
+ */
+@Composable
+internal fun MeloXGlassMenuActionRow(
+    title: String,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    showTopSeparator: Boolean = false,
+    onClick: (() -> Unit)? = null,
+    icon: (@Composable () -> Unit)? = null,
+    trailing: (@Composable () -> Unit)? = null,
+) {
+    val contentAlpha = if (enabled) 1f else 0.38f
+    val separatorColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f)
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = 50.dp)
+            .drawBehind {
+                if (showTopSeparator) {
+                    drawLine(
+                        color = separatorColor,
+                        start = Offset(16.dp.toPx(), 0f),
+                        end = Offset(size.width - 16.dp.toPx(), 0f),
+                        strokeWidth = 1.dp.toPx(),
+                    )
+                }
+            }
+            .then(
+                if (onClick != null && enabled) {
+                    Modifier.clickable(
+                        interactionSource = null,
+                        indication = null,
+                        onClick = onClick,
+                    )
+                } else {
+                    Modifier
+                }
+            )
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (icon != null) {
+            icon()
+            Spacer(Modifier.width(12.dp))
+        }
+        Text(
+            text = title,
+            style = MeloXTypography.body.inheritAmbientFamily(),
+            color = MaterialTheme.colorScheme.onSurface.copy(alpha = contentAlpha),
+            textAlign = TextAlign.Start,
+            modifier = Modifier.weight(1f),
+        )
+        if (trailing != null) {
+            Spacer(Modifier.width(12.dp))
+            trailing()
         }
     }
 }

@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -39,9 +40,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -55,6 +54,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -91,13 +91,16 @@ import com.lladlam.melox.core.network.NeteaseSocialExtrasClient
 import com.lladlam.melox.playback.MeloXListenTogetherCoordinator
 import com.lladlam.melox.playback.PlaybackCommands
 import com.lladlam.melox.ui.glass.MeloXActionIcon
-import com.lladlam.melox.ui.glass.MeloXIosGroupedList
+import com.lladlam.melox.ui.glass.MeloXGlassSheet
 import com.lladlam.melox.ui.glass.MeloXIosListRow
 import com.lladlam.melox.ui.glass.MeloXSymbol
 import com.lladlam.melox.ui.glass.MeloXSymbolIcon
 import com.lladlam.melox.ui.glass.MeloXQuickActionTile
 import com.lladlam.melox.ui.animation.meloXPanelEnter
 import com.lladlam.melox.ui.animation.meloXPanelExit
+import com.lladlam.melox.ui.sharing.MusicShareData
+import com.lladlam.melox.ui.sharing.MusicShareManager
+import com.lladlam.melox.ui.sharing.MusicSharePreviewDialog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -185,6 +188,7 @@ fun MeloXSongActionsOverlay(
     val togetherState by MeloXListenTogetherCoordinator.state(app).collectAsState()
     val listenRoom = togetherState.room
     var invitationText by remember(visible) { mutableStateOf("") }
+    var shareData by remember(song.id, visible) { mutableStateOf<MusicShareData?>(null) }
 
     val unifiedFavoritesEnabled = MeloXUnifiedFavorites.enabled(app)
     val unifiedFavoritesRevision = MeloXUnifiedFavorites.revision
@@ -278,23 +282,23 @@ fun MeloXSongActionsOverlay(
         }
     }
 
-    if (visible) ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        containerColor = MaterialTheme.colorScheme.surface,
-        contentColor = MaterialTheme.colorScheme.onSurface,
-        shape = RoundedCornerShape(topStart = 38.dp, topEnd = 38.dp),
-        dragHandle = {
-            Box(
-                Modifier.fillMaxWidth().height(18.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Box(
-                    Modifier.size(width = 58.dp, height = 4.dp)
-                        .background(MaterialTheme.colorScheme.onSurface.copy(alpha = .24f), RoundedCornerShape(99.dp)),
-                )
-            }
-        },
+    // 海报预览替换操作面板，关闭预览后才真正收起整个弹窗。
+    shareData?.let { data ->
+        MusicSharePreviewDialog(data) {
+            shareData = null
+            onDismiss()
+        }
+    }
+
+    // iOS-style floating action sheet on the shared glass layer. The panel
+    // keeps the previous draggable-sheet silhouette (grabber + bottom dock)
+    // but now samples the player behind it instead of an opaque surface.
+    MeloXGlassSheet(
+        visible = visible && shareData == null,
+        onDismiss = onDismiss,
+        modifier = Modifier.heightIn(
+            max = with(LocalConfiguration.current) { screenHeightDp.dp * 0.86f },
+        ),
     ) {
         AnimatedContent(
                     targetState = page,
@@ -310,21 +314,24 @@ fun MeloXSongActionsOverlay(
                             .verticalScroll(rememberScrollState())
                             .padding(horizontal = 18.dp, vertical = 18.dp),
                     ) {
-                        ActionHeader(
-                            song,
-                            when (target) {
-                                SongActionPage.Main -> stringResource(R.string.player_action_title)
-                                SongActionPage.Sleep -> stringResource(R.string.player_sleep_timer)
-                                SongActionPage.AddToPlaylist -> stringResource(R.string.player_add_to_playlist)
-                                SongActionPage.CreatePlaylist -> stringResource(R.string.player_create_playlist)
-                                SongActionPage.Comments -> stringResource(R.string.player_comments)
-                                SongActionPage.CommentReplies -> stringResource(R.string.player_comment_replies)
-                                SongActionPage.ShareContacts -> stringResource(R.string.player_share_netease_friends)
-                                SongActionPage.ListeningRank -> stringResource(R.string.player_listening_rank)
-                                SongActionPage.Wiki -> stringResource(R.string.player_wiki)
-                                SongActionPage.ListenTogether -> stringResource(R.string.player_listen_together)
-                            },
-                        )
+                        // 「歌曲操作 + 歌名」页头已删除：更多面板直接给选项（歌名在播放页已经可见）。
+                        // 二三级页只保留页名，作为返回层级内的标题。
+                        if (target != SongActionPage.Main) {
+                            PageHeading(
+                                when (target) {
+                                    SongActionPage.Sleep -> stringResource(R.string.player_sleep_timer)
+                                    SongActionPage.AddToPlaylist -> stringResource(R.string.player_add_to_playlist)
+                                    SongActionPage.CreatePlaylist -> stringResource(R.string.player_create_playlist)
+                                    SongActionPage.Comments -> stringResource(R.string.player_comments)
+                                    SongActionPage.CommentReplies -> stringResource(R.string.player_comment_replies)
+                                    SongActionPage.ShareContacts -> stringResource(R.string.player_share_netease_friends)
+                                    SongActionPage.ListeningRank -> stringResource(R.string.player_listening_rank)
+                                    SongActionPage.Wiki -> stringResource(R.string.player_wiki)
+                                    SongActionPage.ListenTogether -> stringResource(R.string.player_listen_together)
+                                    SongActionPage.Main -> ""
+                                },
+                            )
+                        }
                         message?.let {
                             Text(
                                 it,
@@ -418,7 +425,7 @@ fun MeloXSongActionsOverlay(
                                                 .onFailure { message = it.message }
                                         }
                                     },
-                                    MeloXMoreAction(stringResource(R.string.player_system_share), MeloXSymbol.Share) { shareSong(context, song); onDismiss() },
+                                    MeloXMoreAction(stringResource(R.string.player_system_share), MeloXSymbol.Share) { shareData = MusicShareManager.dataFor(song) },
                                     MeloXMoreAction(stringResource(R.string.player_share_netease_friends), MeloXSymbol.Mail) { page = SongActionPage.ShareContacts; scope.launch { loadShareContacts() } },
                                     MeloXMoreAction(stringResource(R.string.player_share_timeline), MeloXSymbol.Message) {
                                         if (!busy) {
@@ -493,15 +500,15 @@ fun MeloXSongActionsOverlay(
                                 if (playbackState != null) {
                                     ActionItem(stringResource(R.string.player_listen_together), "◎") { page = SongActionPage.ListenTogether }
                                 }
-                                MeloXIosGroupedList(surfaceColor = MaterialTheme.colorScheme.surfaceContainerHigh) {
-                                    actions.forEachIndexed { index, action ->
-                                        MeloXIosListRow(
-                                            title = action.title,
-                                            leading = { MeloXSymbolIcon(action.symbol, Modifier.size(22.dp), MaterialTheme.colorScheme.onSurface, iconSize = 21.sp) },
-                                            showTopSeparator = index > 0,
-                                            onClick = action.onClick,
-                                        )
-                                    }
+                                // Rows sit directly on the sheet glass — an inner
+                                // grouped card here read as a second panel.
+                                actions.forEachIndexed { index, action ->
+                                    MeloXIosListRow(
+                                        title = action.title,
+                                        leading = { MeloXSymbolIcon(action.symbol, Modifier.size(22.dp), MaterialTheme.colorScheme.onSurface, iconSize = 21.sp) },
+                                        showTopSeparator = index > 0,
+                                        onClick = action.onClick,
+                                    )
                                 }
                             }
 
@@ -840,17 +847,13 @@ fun MeloXSongActionsOverlay(
 }
 
 @Composable
-private fun ActionHeader(song: SearchSong, title: String) {
-    val foreground = MaterialTheme.colorScheme.onSurface
-    Text(title, color = foreground.copy(alpha = .58f), fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+private fun PageHeading(title: String) {
     Text(
-        song.name,
-        color = foreground,
-        fontSize = 20.sp,
-        fontWeight = FontWeight.Bold,
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis,
-        modifier = Modifier.padding(top = 3.dp, bottom = 10.dp),
+        title,
+        color = MaterialTheme.colorScheme.onSurface.copy(alpha = .58f),
+        fontSize = 13.sp,
+        fontWeight = FontWeight.SemiBold,
+        modifier = Modifier.padding(bottom = 10.dp),
     )
 }
 
@@ -914,18 +917,6 @@ private fun LoadingRow(text: String) {
         CircularProgressIndicator(Modifier.size(20.dp), color = MaterialTheme.colorScheme.primary, strokeWidth = 2.dp)
         Spacer(Modifier.size(10.dp))
         Text(text, color = MaterialTheme.colorScheme.onSurface.copy(alpha = .7f))
-    }
-}
-
-private fun shareSong(context: Context, song: SearchSong) {
-    val url = "https://music.163.com/song?id=${song.id}"
-    runCatching {
-        context.startActivity(
-            Intent.createChooser(
-                Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, "${song.name} - ${song.artists}\n$url"),
-                context.getString(R.string.player_share_song),
-            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-        )
     }
 }
 

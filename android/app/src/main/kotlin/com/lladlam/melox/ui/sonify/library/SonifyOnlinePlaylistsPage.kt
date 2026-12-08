@@ -14,8 +14,10 @@ package com.lladlam.melox.ui.sonify.library
 
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -26,10 +28,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -47,6 +47,13 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import com.lladlam.melox.ui.glass.MeloXGlassAlert
+import com.lladlam.melox.ui.glass.MeloXGlassButton
+import com.lladlam.melox.ui.glass.MeloXGlassButtonStyle
+import com.lladlam.melox.ui.glass.MeloXGlassDialog
+import com.lladlam.melox.ui.glass.MeloXTypography
+import com.lladlam.melox.ui.glass.inheritAmbientFamily
 import com.lladlam.melox.ui.sonify.Title
 import com.lladlam.melox.ui.sonify.rememberIndexScrollOffsetPx
 import com.lladlam.melox.ui.sonify.scrollToIndexedItem
@@ -183,48 +190,57 @@ internal fun SonifyOnlinePlaylistsPage(
     }
 
     if (showCreate) {
-        AlertDialog(
-            onDismissRequest = { if (!createBusy) showCreate = false },
-            title = { Text("新建歌单") },
-            text = {
-                Column {
-                    Box(
-                        Modifier
-                            .fillMaxWidth()
-                            .height(46.dp)
-                            .padding(horizontal = 2.dp),
-                        contentAlignment = Alignment.CenterStart,
-                    ) {
-                        if (createName.isBlank()) {
-                            Text("歌单名称", modifier = Modifier.alpha(0.45f))
-                        }
-                        BasicTextField(
-                            value = createName,
-                            onValueChange = { createName = it },
-                            singleLine = true,
-                            textStyle = TextStyle(
-                                color = MaterialTheme.colorScheme.onSurface,
-                                fontSize = 16.sp,
-                            ),
-                            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                            modifier = Modifier.fillMaxWidth(),
-                        )
+        MeloXGlassDialog(
+            visible = true,
+            onDismiss = { if (!createBusy) showCreate = false },
+        ) {
+            Text("新建歌单", style = MeloXTypography.title2.inheritAmbientFamily(), fontWeight = FontWeight.Bold)
+            Column(Modifier.fillMaxWidth().padding(top = 8.dp)) {
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .height(46.dp)
+                        .padding(horizontal = 2.dp),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    if (createName.isBlank()) {
+                        Text("歌单名称", modifier = Modifier.alpha(0.45f))
                     }
-                    createError?.let { message ->
-                        Text(
-                            message,
-                            color = MaterialTheme.colorScheme.error,
-                            fontSize = 13.sp,
-                            modifier = Modifier.padding(top = 8.dp),
-                        )
-                    }
+                    BasicTextField(
+                        value = createName,
+                        onValueChange = { createName = it },
+                        singleLine = true,
+                        textStyle = TextStyle(
+                            color = MaterialTheme.colorScheme.onSurface,
+                            fontSize = 16.sp,
+                        ),
+                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                 }
-            },
-            confirmButton = {
-                TextButton(
-                    enabled = !createBusy && createName.isNotBlank() && onCreate != null,
+                createError?.let { message ->
+                    Text(
+                        message,
+                        color = MaterialTheme.colorScheme.error,
+                        fontSize = 13.sp,
+                        modifier = Modifier.padding(top = 8.dp),
+                    )
+                }
+            }
+            Row(
+                Modifier.fillMaxWidth().padding(top = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                MeloXGlassButton(
+                    onClick = { if (!createBusy) showCreate = false },
+                    modifier = Modifier.weight(1f),
+                    enabled = !createBusy,
+                    contentPadding = PaddingValues(vertical = 11.dp),
+                ) { Text("取消") }
+                MeloXGlassButton(
                     onClick = {
-                        val create = onCreate ?: return@TextButton
+                        if (createBusy || createName.isBlank()) return@MeloXGlassButton
+                        val create = onCreate ?: return@MeloXGlassButton
                         createBusy = true
                         createError = null
                         scope.launch {
@@ -237,38 +253,32 @@ internal fun SonifyOnlinePlaylistsPage(
                             createBusy = false
                         }
                     },
+                    modifier = Modifier.weight(1f),
+                    enabled = !createBusy && createName.isNotBlank() && onCreate != null,
+                    style = MeloXGlassButtonStyle.BorderedProminent,
+                    contentPadding = PaddingValues(vertical = 11.dp),
                 ) { Text("创建") }
-            },
-            dismissButton = {
-                TextButton(enabled = !createBusy, onClick = { showCreate = false }) { Text("取消") }
-            },
-        )
+            }
+        }
     }
 
     deleteTarget?.let { target ->
-        AlertDialog(
-            onDismissRequest = { if (!deleteBusy) deleteTarget = null },
-            title = { Text("删除歌单") },
-            text = { Text("确定删除「${target.summary.name}」？此操作不可撤销。") },
-            confirmButton = {
-                TextButton(
-                    enabled = !deleteBusy && onDelete != null,
-                    onClick = {
-                        val remove = onDelete ?: return@TextButton
-                        deleteBusy = true
-                        scope.launch {
-                            remove(target)
-                            deleteBusy = false
-                            deleteTarget = null
-                        }
-                    },
-                ) {
-                    Text("删除", color = MaterialTheme.colorScheme.error)
+        MeloXGlassAlert(
+            visible = true,
+            title = "删除歌单",
+            message = "确定删除「${target.summary.name}」？此操作不可撤销。",
+            confirmTitle = "删除",
+            onConfirm = {
+                if (deleteBusy || onDelete == null) return@MeloXGlassAlert
+                val remove = onDelete
+                deleteBusy = true
+                scope.launch {
+                    remove(target)
+                    deleteBusy = false
+                    deleteTarget = null
                 }
             },
-            dismissButton = {
-                TextButton(enabled = !deleteBusy, onClick = { deleteTarget = null }) { Text("取消") }
-            },
+            onDismiss = { if (!deleteBusy) deleteTarget = null },
         )
     }
 }

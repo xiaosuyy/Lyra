@@ -49,7 +49,11 @@ import androidx.compose.ui.unit.sp
 import com.lladlam.melox.core.model.SearchSong
 import com.lladlam.melox.core.music.provider.MeloXUnifiedFavorites
 import com.lladlam.melox.playback.PlaybackCommands
+import com.lladlam.melox.ui.glass.MeloXGlassAlert
 import com.lladlam.melox.ui.glass.MeloXSongActionMenuItem
+import com.lladlam.melox.ui.sharing.MusicShareData
+import com.lladlam.melox.ui.sharing.MusicShareManager
+import com.lladlam.melox.ui.sharing.MusicSharePreviewDialog
 import com.lladlam.melox.ui.glass.MeloXSongActionsMenu
 import com.lladlam.melox.ui.glass.MeloXSymbol
 import com.lladlam.melox.ui.glass.MeloXSwipeRevealMoreRow
@@ -282,23 +286,16 @@ internal fun SonifyNormalMusicPage(
     }
 
     pendingDelete?.let { song ->
-        AlertDialog(
-            onDismissRequest = { pendingDelete = null },
-            title = { Text("删除歌曲") },
-            text = { Text("确定要从本地曲库移除「${song.name.ifBlank { "未知歌曲" }}」吗？设备上的音频文件不会被删除。") },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        pendingDelete = null
-                        onDeleteSong?.invoke(song)
-                    },
-                ) {
-                    Text("删除", color = MaterialTheme.colorScheme.error)
-                }
+        MeloXGlassAlert(
+            visible = true,
+            title = "删除歌曲",
+            message = "确定要从本地曲库移除「${song.name.ifBlank { "未知歌曲" }}」吗？设备上的音频文件不会被删除。",
+            confirmTitle = "删除",
+            onConfirm = {
+                pendingDelete = null
+                onDeleteSong?.invoke(song)
             },
-            dismissButton = {
-                TextButton(onClick = { pendingDelete = null }) { Text("取消") }
-            },
+            onDismiss = { pendingDelete = null },
         )
     }
 }
@@ -319,6 +316,7 @@ private fun SonifySwipableSongRow(
 ) {
     val context = LocalContext.current
     var showMenu by remember(song.id) { mutableStateOf(false) }
+    var shareData by remember(song.id) { mutableStateOf<MusicShareData?>(null) }
     LaunchedEffect(swipeExpanded) { if (!swipeExpanded) showMenu = false }
     val favTrack = song.providerTrack ?: MeloXUnifiedFavorites.fromNetease(song)
     var favorite by remember(song.id, MeloXUnifiedFavorites.revision) {
@@ -360,6 +358,10 @@ private fun SonifySwipableSongRow(
                     onAddToPlaylist?.let {
                         MeloXSongActionMenuItem("添加到歌单", MeloXSymbol.AddToPlaylist) { it() }
                     },
+                    MeloXSongActionMenuItem("分享", MeloXSymbol.Share) {
+                        showMenu = false
+                        shareData = MusicShareManager.dataFor(song)
+                    },
                     onDelete?.let {
                         MeloXSongActionMenuItem(
                             "删除",
@@ -397,5 +399,8 @@ private fun SonifySwipableSongRow(
                 lineHeight = 13.sp,
             )
         }
+    }
+    shareData?.let { data ->
+        MusicSharePreviewDialog(data) { shareData = null }
     }
 }

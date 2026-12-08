@@ -3,6 +3,7 @@ package com.lladlam.melox.ui.glass
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -60,6 +61,7 @@ import com.kyant.backdrop.shadow.Shadow
 import com.kyant.capsule.ContinuousRoundedRectangle
 import com.lladlam.melox.ui.glass.publicdemo.PublicInteractiveHighlight
 import com.lladlam.melox.ui.settings.MeloXSettingsPreferences
+import com.lladlam.melox.ui.theme.isMeloXDarkTheme
 import com.lladlam.melox.ui.animation.MeloXMotion
 import kotlin.math.PI
 import kotlin.math.abs
@@ -280,6 +282,13 @@ private fun MeloXPopupGlassMenu(
     val height = lerpDp(collapsedHeight, menuHeight, geometryProgress)
     val shape = ContinuousRoundedRectangle(34.dp)
     val surface = MaterialTheme.colorScheme.surface
+    // One glass for every surface that opens over the page: the reference's
+    // 86% fallback fill (white on light, black on dark) over the frost.
+    val glassSurface = if (isMeloXDarkTheme()) {
+        Color.Black.copy(alpha = 0.86f)
+    } else {
+        Color.White.copy(alpha = 0.86f)
+    }
 
     Box(
         Modifier
@@ -307,7 +316,7 @@ private fun MeloXPopupGlassMenu(
                         shape = { shape },
                         effects = {
                             vibrancy()
-                            blur(androidx.compose.ui.util.lerp(3.dp.toPx(), 16.dp.toPx(), visualProgress))
+                            blur(androidx.compose.ui.util.lerp(3.dp.toPx(), 10.dp.toPx(), visualProgress))
                             lens(
                                 refractionHeight = androidx.compose.ui.util.lerp(10.dp.toPx(), 18.dp.toPx(), visualProgress) + 2.dp.toPx() * pulse,
                                 refractionAmount = androidx.compose.ui.util.lerp(16.dp.toPx(), 26.dp.toPx(), visualProgress) + 4.dp.toPx() * pulse,
@@ -318,9 +327,10 @@ private fun MeloXPopupGlassMenu(
                         highlight = { Highlight.Default.copy(alpha = visualProgress * (.46f + .18f * pulse)) },
                         shadow = { Shadow(radius = 15.dp, alpha = .10f) },
                         innerShadow = { InnerShadow(radius = 8.dp, alpha = .10f * visualProgress) },
-                        onDrawSurface = { drawRect(surface) },
+                        onDrawSurface = { drawRect(glassSurface) },
                     ) else Modifier.meloXContentSurface(shape, surface)
                 )
+                .border(0.5.dp, meloXGlassPopupRimColor(), shape)
                 .then(if (interactive) highlight.modifier else Modifier)
                 .then(if (interactive) highlight.gestureModifier else Modifier),
         ) {

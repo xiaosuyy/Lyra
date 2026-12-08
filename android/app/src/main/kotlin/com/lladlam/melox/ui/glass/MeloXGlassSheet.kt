@@ -1,47 +1,77 @@
 package com.lladlam.melox.ui.glass
 
+import android.os.Build
+import android.view.WindowManager
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutLinearInEasing
+import androidx.compose.animation.core.MutableTransitionState
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
-import androidx.compose.animation.core.spring
-import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
+import androidx.core.view.WindowCompat
 import com.kyant.backdrop.backdrops.emptyBackdrop
-import com.lladlam.melox.ui.theme.isMeloXDarkTheme
 import com.lladlam.melox.ui.animation.meloXPanelEnter
 import com.lladlam.melox.ui.animation.meloXPanelExit
+import com.lladlam.melox.ui.theme.isMeloXDarkTheme
+import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 /**
  * Floating iOS 26-style Action Sheet / Context Menu surface.
@@ -66,20 +96,14 @@ fun MeloXGlassSheet(
     //   时仍为 true ⇒ 会选半透明 tint 但一次玻璃都不画 ⇒ 模态下内容叠在
     //   页面上不可读（正是下面注释要避免的那种情况）。
     val hasBackdrop = meloXGlassAvailable()
-    // Regular pages deliberately do not expose a recursive RenderNode
-    // backdrop. In that safe mode the sheet still needs an opaque fallback;
-    // otherwise the page underneath remains readable through the modal and
-    // makes rows appear to overlap. When a backdrop is available, preserve
-    // the translucent sampled-glass treatment.
-    val sheetTint = when {
-        hasBackdrop && dark -> Color.White.copy(alpha = 0.08f)
-        hasBackdrop -> Color.White.copy(alpha = 0.34f)
-        dark -> Color.Black
-        else -> Color.White
-    }
+    // Reference recipe for every surface that opens over the page: the no-WebGL
+    // fallback of liquidglass.onemorethink.dev is an 86% fill (white on light,
+    // black on dark) over a 16px frost with a hairline rim. 86% is what keeps
+    // stacked second/third-level sheets from reading the page through them.
+    val sheetTint = if (hasBackdrop) Color.Transparent else Color.Unspecified
     val sheetSurface = when {
-        hasBackdrop && dark -> Color.Black.copy(alpha = 0.12f)
-        hasBackdrop -> Color.White.copy(alpha = 0.20f)
+        hasBackdrop && dark -> Color.Black.copy(alpha = 0.86f)
+        hasBackdrop -> Color.White.copy(alpha = 0.86f)
         dark -> Color.Black
         else -> Color.White
     }
@@ -91,6 +115,59 @@ fun MeloXGlassSheet(
                 decorFitsSystemWindows = false,
             ),
         ) {
+            ConfigureEdgeToEdgeDialogWindow()
+            val scope = rememberCoroutineScope()
+            val dragOffset = remember { Animatable(0f) }
+            var sheetHeight by remember { mutableIntStateOf(0) }
+            val density = LocalDensity.current
+            val flingVelocity = with(density) { 800.dp.toPx() }
+            val currentOnDismiss by rememberUpdatedState(onDismiss)
+            LaunchedEffect(visible) { if (visible) dragOffset.snapTo(0f) }
+
+            // Snap back when released early; dismiss once dragged past ~30% of
+            // the panel or flicked downwards.
+            val settle: (Float) -> Unit = { velocityY ->
+                if (!dragOffset.isRunning && dragOffset.value > 0f) {
+                    val dismiss = velocityY > flingVelocity || dragOffset.value > sheetHeight * 0.30f
+                    scope.launch {
+                        if (dismiss) {
+                            dragOffset.animateTo(
+                                targetValue = sheetHeight.toFloat().coerceAtLeast(1f),
+                                animationSpec = tween(180, easing = FastOutLinearInEasing),
+                            )
+                            currentOnDismiss()
+                        } else {
+                            dragOffset.animateTo(0f, spring(dampingRatio = 0.8f, stiffness = Spring.StiffnessMediumLow))
+                        }
+                    }
+                }
+            }
+
+            // Bodies scroll with verticalScroll; at the top the leftover
+            // downward delta arrives here instead of turning into overscroll,
+            // which is what moves the whole sheet down.
+            val nestedScrollConnection = object : NestedScrollConnection {
+                override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+                    if (source != NestedScrollSource.UserInput || dragOffset.isRunning) return Offset.Zero
+                    if (available.y == 0f) return Offset.Zero
+                    if (available.y > 0f) {
+                        val next = dragOffset.value + available.y
+                        if (next <= 0f) return Offset.Zero
+                        scope.launch { dragOffset.snapTo(next) }
+                        return Offset(0f, available.y)
+                    }
+                    if (dragOffset.value <= 0f) return Offset.Zero
+                    val next = (dragOffset.value + available.y).coerceAtLeast(0f)
+                    scope.launch { dragOffset.snapTo(next) }
+                    return Offset(0f, available.y)
+                }
+
+                override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
+                    settle(available.y)
+                    return Velocity.Zero
+                }
+            }
+
             AnimatedVisibility(
                 visibleState = visibility,
                 enter = meloXPanelEnter(initialScale = 0.97f),
@@ -99,33 +176,52 @@ fun MeloXGlassSheet(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(Color.Black.copy(alpha = 0.18f))
+                        // 0.18 read as "the page is still there". 0.42 + the 86%
+                        // panel is the same coverage the centered dialog uses.
+                        .background(Color.Black.copy(alpha = 0.42f))
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
                             onClick = requestDismiss,
                         )
-                        .padding(horizontal = 18.dp)
-                        .navigationBarsPadding(),
+                        ,
                     contentAlignment = Alignment.BottomCenter,
                 ) {
+                    // A standard bottom sheet: full width, flush with the bottom
+                    // edge, rounded only at the top. The navigation-bar inset is
+                    // padding inside the panel so the glass still reaches the
+                    // screen bottom behind the system bar.
                     Column(
                         modifier = modifier
                             .fillMaxWidth()
-                            .padding(bottom = 18.dp)
+                            .onSizeChanged { sheetHeight = it.height }
+                            .offset { IntOffset(0, dragOffset.value.roundToInt()) }
                             .meloXGlassSurface(
                                 shape = MeloXShapes.sheet,
                                 material = MeloXGlassMaterial.Regular,
                                 tint = sheetTint,
                                 surfaceColor = sheetSurface,
+                                spec = MeloXFrostedGlassSpec,
                             )
+                            // The glass surface does not clip children; scrolling
+                            // sheet bodies would otherwise paint over the corners.
+                            .clip(MeloXShapes.sheet)
+                            .border(0.5.dp, meloXGlassPopupRimColor(), MeloXShapes.sheet)
+                            .navigationBarsPadding()
+                            .nestedScroll(nestedScrollConnection)
                             .clickable(
                                 interactionSource = remember { MutableInteractionSource() },
                                 indication = null,
                                 onClick = {},
                             ),
                     ) {
-                        SheetGrabber()
+                        SheetGrabber(
+                            onDrag = { delta ->
+                                val next = (dragOffset.value + delta).coerceAtLeast(0f)
+                                scope.launch { dragOffset.snapTo(next) }
+                            },
+                            onDragStopped = settle,
+                        )
                         content()
                     }
                 }
@@ -158,15 +254,14 @@ fun MeloXGlassDialog(
     //   时仍为 true ⇒ 会选半透明 tint 但一次玻璃都不画 ⇒ 模态下内容叠在
     //   页面上不可读（正是下面注释要避免的那种情况）。
     val hasBackdrop = meloXGlassAvailable()
-    val dialogTint = when {
-        hasBackdrop && dark -> Color.White.copy(alpha = 0.08f)
-        hasBackdrop -> Color.White.copy(alpha = 0.34f)
+    // Same 86% fallback fill as sheets/menus.
+    val dialogTint = if (hasBackdrop) Color.Transparent else Color.Unspecified
+    val dialogSurface = when {
+        hasBackdrop && dark -> Color.Black.copy(alpha = 0.86f)
+        hasBackdrop -> Color.White.copy(alpha = 0.86f)
         dark -> Color.Black
         else -> Color.White
     }
-    // Confirmation/prompt content must remain fully opaque. Only the empty
-    // area around the dialog uses a translucent modal scrim.
-    val dialogSurface = if (dark) Color.Black else Color.White
     // 弹窗是模态层：把内容子树的背板切成空背板，玻璃控件就取样不到弹窗背后的页面，
     // 否则它们会退化成「页面内容的镜头折射窗口」（音质弹窗的「设置」直接折射出播放页
     // 的封面/歌词）。面板本身是实色 surface，仍走上面那一份取样，观感不变。
@@ -179,6 +274,7 @@ fun MeloXGlassDialog(
                 decorFitsSystemWindows = false,
             ),
         ) {
+            ConfigureEdgeToEdgeDialogWindow()
             AnimatedVisibility(
                 visibleState = visibility,
                 enter = meloXPanelEnter(),
@@ -227,7 +323,9 @@ fun MeloXGlassDialog(
                                     material = MeloXGlassMaterial.Regular,
                                     tint = dialogTint,
                                     surfaceColor = dialogSurface,
+                                    spec = MeloXFrostedGlassSpec,
                                 )
+                                .border(0.5.dp, meloXGlassPopupRimColor(), RoundedCornerShape(28.dp))
                                 .clickable(
                                     interactionSource = remember { MutableInteractionSource() },
                                     indication = null,
@@ -249,17 +347,52 @@ fun MeloXGlassDialog(
     }
 }
 
+/**
+ * Compose dialogs keep their own dim and window frame; stacked sheets inherit
+ * a second dim from the platform and leave the status-bar strip untouched on
+ * some ROMs. Zero the platform dim (the scrim above is ours) and let the
+ * window lay out edge to edge so every level covers the full screen.
+ */
 @Composable
-private fun SheetGrabber() {
+private fun ConfigureEdgeToEdgeDialogWindow() {
+    val view = LocalView.current
+    LaunchedEffect(view) {
+        val window = (view.parent as? DialogWindowProvider)?.window ?: return@LaunchedEffect
+        window.setDimAmount(0f)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        window.addFlags(WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val attributes = window.attributes
+            attributes.layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            window.attributes = attributes
+        }
+        window.setLayout(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+        )
+    }
+}
+
+@Composable
+private fun SheetGrabber(onDrag: (Float) -> Unit, onDragStopped: (Float) -> Unit) {
     Row(
-        modifier = Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 2.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(26.dp)
+            .draggable(
+                state = rememberDraggableState(onDrag),
+                orientation = Orientation.Vertical,
+                onDragStopped = { velocity -> onDragStopped(velocity) },
+            ),
         horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(
             modifier = Modifier
                 .size(width = 36.dp, height = 4.dp)
                 .background(
-                    color = Color.White.copy(alpha = 0.42f),
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.28f),
                     shape = RoundedCornerShape(999.dp),
                 ),
         )

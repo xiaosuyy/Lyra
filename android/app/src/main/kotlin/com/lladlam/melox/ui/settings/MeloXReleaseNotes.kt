@@ -16,28 +16,22 @@ internal object MeloXReleaseNotesCatalog {
     }
 
     private val chineseEntries = listOf(
-        "全新 Apple Music 外观：首页、音乐库、发现、歌手页与二级页面完成迁移，保留液态玻璃与页面转场。",
-        "音乐库改为在线优先、本地音乐只显示已下载内容；新增下载进度页、Apple 风格进度条、Lyra「我喜欢」与批量下载。",
-        "发现页改为 Apple Music 编辑流：每个分类一张整宽大卡，标题可进入查看更多。",
-        "专辑发行日期、收藏专辑、专辑/歌单统一使用 Lyra 自己的详情页。",
-        "新增首次启动外观选择页，可随时在设置中切换；暗色模式页面背景统一为纯黑。",
-        "歌词识别增强：B站标题拆解、音频文件随机片段识别、识别 ID 持久化，以及录屏授权后的系统音频识别。",
-        "新增听歌识曲桌面快捷方式、音量条显示开关、标签栏排序对齐修复与默认启动页修复。",
-        "播放器标题/更多菜单：进入歌手、专辑、百科前先收回播放器，底部 Dock 与迷你播放器保持可见。",
-        "日文翻译按 Gramophone 风格精简，减少窄屏截断与布局错位。",
-        "修复私信页空值崩溃、网易云收藏专辑加载、回归若干滚动/返回手势问题。",
+        "全新玻璃质感界面：按钮、菜单、下拉与底部面板统一材质和圆角，覆盖播放页、设置、消息与曲库等界面。",
+        "歌曲分享改为海报：可勾选 0–4 行歌词，生成图片后系统分享。",
+        "海报支持两种样式：样式1 为 4:5 主色渐变大封面海报（默认）；样式2 为 1:1 歌词卡片，选中歌词后可切换。",
+        "列表支持左滑露出「更多」，菜单支持按住滑动选择。",
+        "底部面板全宽贴底并支持下滑关闭，遮罩完整覆盖整屏。",
+        "菜单文字统一左对齐，设置项下拉从选中值处展开。",
+        "修复分享海报封面模糊问题，分享时改用高清封面。",
     )
 
     private val englishEntries = listOf(
-        "New Apple Music appearance: Home, Library, Explore, Artist and secondary pages now follow the migrated Apple Music UI with liquid glass and page transitions.",
-        "Library is online-first; Local Music only contains downloaded tracks. Added download progress, Apple-style progress bars, Lyra Favorites and batch downloads.",
-        "Explore is now an Apple Music-style editorial feed with full-width cards per category and a See More grid.",
-        "Album release dates, saved albums, and unified Lyra detail pages for albums and playlists.",
-        "Added the first-run appearance picker, switchable later in Settings; dark page backgrounds are now pure black.",
-        "Better lyric lookup: Bilibili title cleanup, random audio-file fingerprint segments, persisted recognition IDs, and optional MediaProjection system-audio recognition.",
-        "Added a recognition launcher shortcut, volume-slider toggle, tab-order alignment fix and default launch-page fix.",
-        "Player title/more actions now collapse the player before artist, album and wiki pages; dock and mini player stay visible during transitions.",
-        "Japanese copy shortened and aligned with Gramophone terminology to avoid narrow-screen truncation.",
-        "Fixed the Messages null crash, NetEase saved-album loading, and several scroll/back-gesture regressions.",
+        "New glass material across the app: buttons, menus, dropdowns and bottom panels now share one material and corner radius, covering the player, settings, messages and library.",
+        "Song sharing is now a poster: pick 0–4 lyric lines and share the generated image through the system share sheet.",
+        "Two poster styles: Style 1 is a 4:5 cover poster with a dominant-colour gradient (default); Style 2 is a 1:1 lyric card, available once lyrics are selected.",
+        "Swipe a list row left to reveal More; menus also support press-and-slide selection.",
+        "Bottom panels are full-width and edge-flush, support swipe-down dismissal, and their scrim covers the whole screen.",
+        "Menu labels are left-aligned, and setting dropdowns expand from the selected value.",
+        "Fixed blurry poster artwork by using a high-resolution cover when sharing.",
     )
 }

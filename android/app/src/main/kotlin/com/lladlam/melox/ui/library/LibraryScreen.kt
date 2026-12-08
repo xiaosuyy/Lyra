@@ -176,6 +176,9 @@ import com.lladlam.melox.ui.glass.MeloXSwipeAction
 import com.lladlam.melox.ui.glass.MeloXSwipeActionRow
 import com.lladlam.melox.ui.glass.MeloXSongActionsMenu
 import com.lladlam.melox.ui.glass.MeloXSongActionMenuItem
+import com.lladlam.melox.ui.sharing.MusicShareData
+import com.lladlam.melox.ui.sharing.MusicShareManager
+import com.lladlam.melox.ui.sharing.MusicSharePreviewDialog
 import com.lladlam.melox.ui.glass.MeloXSwipeRevealMoreRow
 import com.lladlam.melox.ui.glass.MeloXSymbol
 import com.lladlam.melox.ui.glass.MeloXShapes
@@ -3730,6 +3733,7 @@ private fun MeloXPlaylistTrackRow(
     onPlayLast: () -> Unit,
 ) {
     var showMoreMenu by remember(song.id) { mutableStateOf(false) }
+    var shareData by remember(song.id) { mutableStateOf<MusicShareData?>(null) }
     LaunchedEffect(swipeExpanded) {
         if (!swipeExpanded) showMoreMenu = false
     }
@@ -3770,6 +3774,10 @@ private fun MeloXPlaylistTrackRow(
                     MeloXSongActionMenuItem(stringResource(R.string.player_add_to_queue), MeloXSymbol.Queue) {
                         onPlayLast()
                     },
+                    MeloXSongActionMenuItem(stringResource(R.string.player_system_share), MeloXSymbol.Share) {
+                        showMoreMenu = false
+                        shareData = MusicShareManager.dataFor(song)
+                    },
                     MeloXSongActionMenuItem(stringResource(R.string.player_more_actions), MeloXSymbol.MoreVertical) {
                         onMore()
                     },
@@ -3799,6 +3807,9 @@ private fun MeloXPlaylistTrackRow(
                 overflow = TextOverflow.Ellipsis,
             )
         }
+    }
+    shareData?.let { data ->
+        MusicSharePreviewDialog(data) { shareData = null }
     }
 }
 

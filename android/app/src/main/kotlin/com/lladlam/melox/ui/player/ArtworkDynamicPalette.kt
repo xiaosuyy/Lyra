@@ -82,6 +82,10 @@ internal data class ArtworkDynamicPalette(
 internal object ArtworkDynamicPaletteProvider {
     private const val GRID = 3
     private const val TARGET_SIZE = 160
+
+    // Share posters paint the cover up to ~620 px inside a 1080 px canvas, so
+    // they need a real decode rather than the 160 px colour-sampling thumbnail.
+    private const val SHARE_ARTWORK_SIZE = 1024
     private const val MAX_CACHE_ENTRIES = 48
     private val cache = object : LinkedHashMap<String, ArtworkDynamicPalette>(MAX_CACHE_ENTRIES, .75f, true) {
         override fun removeEldestEntry(
@@ -149,33 +153,39 @@ internal object ArtworkDynamicPaletteProvider {
 
     suspend fun bitmapFor(context: Context, source: String?): Bitmap? = withContext(Dispatchers.IO) {
         val value = source?.takeIf(String::isNotBlank) ?: return@withContext null
-        runCatching { decodeArtwork(context.applicationContext, value) }.getOrNull()
+        runCatching { decodeArtwork(context.applicationContext, value, TARGET_SIZE) }.getOrNull()
     }
 
-    private fun decodeArtwork(context: Context, source: String): Bitmap {
+    /** Full-resolution artwork for share posters (not the 160 px sampling thumb). */
+    suspend fun shareArtworkFor(context: Context, source: String?): Bitmap? = withContext(Dispatchers.IO) {
+        val value = source?.takeIf(String::isNotBlank) ?: return@withContext null
+        runCatching { decodeArtwork(context.applicationContext, value, SHARE_ARTWORK_SIZE) }.getOrNull()
+    }
+
+    private fun decodeArtwork(context: Context, source: String, targetSize: Int): Bitmap {
         val uri = Uri.parse(source)
         return when (uri.scheme?.lowercase()) {
-            "http", "https" -> decodeNetworkArtwork(source)
+            "http", "https" -> decodeNetworkArtwork(source, targetSize)
             ContentResolver.SCHEME_CONTENT,
             ContentResolver.SCHEME_FILE,
-            ContentResolver.SCHEME_ANDROID_RESOURCE -> decodeLocalArtwork(context, uri)
-            null -> decodeFileArtwork(source)
+            ContentResolver.SCHEME_ANDROID_RESOURCE -> decodeLocalArtwork(context, uri, targetSize)
+            null -> decodeFileArtwork(source, targetSize)
             else -> error("Unsupported artwork URI scheme: ${uri.scheme}")
         }
     }
 
-    private fun decodeNetworkArtwork(source: String): Bitmap {
+    private fun decodeNetworkArtwork(source: String, targetSize: Int): Bitmap {
         val request = Request.Builder()
-            .url(optimizedArtworkUrl(source))
+            .url(optimizedArtworkUrl(source, targetSize))
             .header("User-Agent", "MeloX-Android/0.1")
             .build()
         return http.newCall(request).execute().use { response ->
             if (!response.isSuccessful) error("Artwork HTTP ${response.code}")
-            decodeBytes(response.body.bytes())
+            decodeBytes(response.body.bytes(), targetSize)
         }
     }
 
-    private fun decodeLocalArtwork(context: Context, uri: Uri): Bitmap {
+    private fun decodeLocalArtwork(context: Context, uri: Uri, targetSize: Int): Bitmap {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         val boundsStream = context.contentResolver.openInputStream(uri)
             ?: error("Unable to open local artwork")
@@ -185,23 +195,23 @@ internal object ArtworkDynamicPaletteProvider {
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
             error("Unable to read local artwork bounds")
         }
-        val options = decodeOptions(bounds.outWidth, bounds.outHeight)
+        val options = decodeOptions(bounds.outWidth, bounds.outHeight, targetSize)
         return context.contentResolver.openInputStream(uri)?.use { stream ->
             BitmapFactory.decodeStream(stream, null, options)
         } ?: error("Unable to decode local artwork")
     }
 
-    private fun decodeFileArtwork(path: String): Bitmap {
+    private fun decodeFileArtwork(path: String, targetSize: Int): Bitmap {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(path, bounds)
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
             error("Unable to read artwork file bounds")
         }
-        return BitmapFactory.decodeFile(path, decodeOptions(bounds.outWidth, bounds.outHeight))
+        return BitmapFactory.decodeFile(path, decodeOptions(bounds.outWidth, bounds.outHeight, targetSize))
             ?: error("Unable to decode artwork file")
     }
 
-    private fun decodeBytes(bytes: ByteArray): Bitmap {
+    private fun decodeBytes(bytes: ByteArray, targetSize: Int): Bitmap {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
@@ -211,14 +221,14 @@ internal object ArtworkDynamicPaletteProvider {
             bytes,
             0,
             bytes.size,
-            decodeOptions(bounds.outWidth, bounds.outHeight),
+            decodeOptions(bounds.outWidth, bounds.outHeight, targetSize),
         ) ?: error("Unable to decode artwork")
     }
 
-    private fun decodeOptions(width: Int, height: Int): BitmapFactory.Options {
+    private fun decodeOptions(width: Int, height: Int, targetSize: Int): BitmapFactory.Options {
         var sampleSize = 1
-        while (width / (sampleSize * 2) >= TARGET_SIZE &&
-            height / (sampleSize * 2) >= TARGET_SIZE
+        while (width / (sampleSize * 2) >= targetSize &&
+            height / (sampleSize * 2) >= targetSize
         ) {
             sampleSize *= 2
         }
@@ -302,12 +312,13 @@ internal object ArtworkDynamicPaletteProvider {
         )
     }
 
-    private fun optimizedArtworkUrl(source: String): String {
+    private fun optimizedArtworkUrl(source: String, targetSize: Int = TARGET_SIZE): String {
         val uri = runCatching { URI(source) }.getOrNull() ?: return source
         if (uri.host?.endsWith(".music.126.net") != true) return source
+        val size = targetSize.coerceAtLeast(TARGET_SIZE)
         return source.toHttpUrlOrNull()
             ?.newBuilder()
-            ?.setQueryParameter("param", "160y160")
+            ?.setQueryParameter("param", "${size}y$size")
             ?.build()
             ?.toString()
             ?: source

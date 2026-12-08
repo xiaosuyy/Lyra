@@ -267,9 +267,9 @@ fun Modifier.meloXLiquidButton(
             blurRadius = blurRadius ?: baseSpec.blurRadius,
             lensRadius = lensRadius ?: baseSpec.lensRadius,
             refractionHeight = refractionHeight ?: baseSpec.refractionHeight,
-            // Apple reserves the clear variant for visually rich media.
-            // Regular controls use blur/vibrancy without the lens distortion.
-            useLens = true,
+            // Clear and Regular both keep their lens; the material defines
+            // whether it is a readable control surface or rich-media glass.
+            useLens = baseSpec.useLens,
         ),
         pressProgress = if (enabled) interactiveHighlight.pressProgress else 0f,
         dragOffset = if (enabled) interactiveHighlight.offset else Offset.Zero,
@@ -360,22 +360,27 @@ fun Modifier.meloXGlassSurface(
         },
         highlight = {
             Highlight.Default.copy(
-                alpha = ((if (dark) 0.32f else 0.48f) + 0.30f * p)
+                alpha = (((if (dark) 0.32f else 0.48f) + 0.30f * p) * spec.specularScale)
                     .coerceAtMost(1f),
             )
         },
         shadow = {
+            // Reference envelope: one large, low-alpha soft layer (the platform
+            // renders a single shadow). Opaque black × layer alpha = the
+            // effective opacity, so the token is the visible alpha itself.
             Shadow(
-                radius = 24.dp,
-                color = Color.Black.copy(alpha = 0.12f),
-                alpha = (0.08f + 0.22f * p) * if (enabled) 1f else 0.35f,
+                radius = MeloXGlassShadows.radius,
+                color = Color.Black,
+                alpha = (MeloXGlassShadows.RestAlpha +
+                    (MeloXGlassShadows.PressedAlpha - MeloXGlassShadows.RestAlpha) * p) *
+                    if (enabled) 1f else 0.35f,
             )
         },
         innerShadow = {
             InnerShadow(
                 radius = 4.dp + 8.dp * p,
-                color = Color.Black.copy(alpha = 0.12f),
-                alpha = (0.10f + 0.30f * p) * if (enabled) 1f else 0.35f,
+                color = Color.Black.copy(alpha = 0.18f),
+                alpha = (0.12f + 0.30f * p) * if (enabled) 1f else 0.35f,
             )
         },
         layerBlock = {
