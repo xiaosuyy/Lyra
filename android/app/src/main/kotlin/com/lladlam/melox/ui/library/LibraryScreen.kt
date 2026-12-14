@@ -2898,7 +2898,7 @@ private fun MeloXPlaylistDetailScreen(
                                 "https://music.163.com/album?id=${displayed.id}",
                             )
                         } else {
-                            sharePlaylistFromDetail(context, displayed, collectionSource)
+                            scope.launch { sharePlaylistFromDetail(context, displayed, collectionSource, songs) }
                         }
                     },
                     showMore = true,
@@ -2933,7 +2933,7 @@ private fun MeloXPlaylistDetailScreen(
                                 } else if (isAlbum) {
                                     MeloXNeteaseResourceShareActivity.launch(context, "album", displayed.id, displayed.name, "https://music.163.com/album?id=${displayed.id}")
                                 } else {
-                                    sharePlaylistFromDetail(context, displayed, collectionSource)
+                                    scope.launch { sharePlaylistFromDetail(context, displayed, collectionSource, songs) }
                                 }
                             },
                             playlistManagement = !isAlbum,
@@ -4039,8 +4039,30 @@ private fun optimized160Artwork(url: String?): String? {
     return if (source.contains("param=")) source else "$source${separator}param=160y160"
 }
 
-internal fun sharePlaylistFromDetail(context: android.content.Context, playlist: NeteasePlaylistSummary, source: MusicSource? = null) {
+internal suspend fun sharePlaylistFromDetail(
+    context: android.content.Context,
+    playlist: NeteasePlaylistSummary,
+    source: MusicSource? = null,
+    songs: List<SearchSong>? = null,
+) {
     val providerPlaylist = playlist.providerPlaylist
+
+    // App-owned lists (我喜欢的音乐 / 本地自建歌单 / 云端歌单) export a CSV whose
+    // columns mirror TuneMyMusic's own export, so the file can be re-imported
+    // there and migrated to another platform.
+    val localSongs = songs.orEmpty()
+    if (playlist.isMeloXLocal || (localSongs.isNotEmpty() && providerPlaylist == null && source == null)) {
+        if (localSongs.isEmpty()) {
+            android.widget.Toast.makeText(context, "歌单还没有歌曲", android.widget.Toast.LENGTH_SHORT).show()
+            return
+        }
+        runCatching { com.lladlam.melox.ui.sharing.PlaylistCsvExporter.share(context, playlist.name, localSongs) }
+            .onFailure {
+                android.widget.Toast.makeText(context, "歌单导出失败", android.widget.Toast.LENGTH_SHORT).show()
+            }
+        return
+    }
+
     if (providerPlaylist == null && source == null) {
         com.lladlam.melox.ui.sharing.MeloXNeteaseResourceShareActivity.launch(
             context = context,

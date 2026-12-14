@@ -125,7 +125,7 @@ internal fun MeloXPlaylistActionsOverlay(
     // the menu sizes itself to the longest label instead of padding a fixed box.
     val actions = buildList {
         add(PlaylistActionSpec(stringResource(R.string.playlist_share), MeloXSymbol.Share) {
-            if (onShare != null) onShare() else sharePlaylistFromDetail(context, playlist)
+            if (onShare != null) onShare() else scope.launch { sharePlaylistFromDetail(context, playlist) }
             onDismiss()
         })
         if (canDownload) add(PlaylistActionSpec(stringResource(R.string.playlist_batch_download), MeloXSymbol.Download) { onDismiss(); onBatchDownload() })
