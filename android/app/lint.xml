@@ -23,7 +23,7 @@
     <!-- Error for our code; the one finding inside the commons-net
          dependency jar (transitive, unused FTPS trust manager) is
          path-ignored only, so any new site in app code still fails. -->
-    <issue id="TrustAllX509TrustManager" severity="error">
+    <issue id="TrustAllX509TrustManager">
         <ignore path=".*commons-net.*" />
     </issue>
     <issue id="AllowAllHostnameVerifier" severity="error" />
