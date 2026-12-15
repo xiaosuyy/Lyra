@@ -16,16 +16,12 @@ internal object MeloXReleaseNotesCatalog {
     }
 
     private val chineseEntries = listOf(
-        "设置 → 关于 新增「导出日志」按钮：一键把当前进程日志、崩溃现场与设备信息保存到本地。",
-        "导出内容新增主线程卡顿（疑似 ANR）线程堆栈。",
-        "导出内容新增系统回填的进程退出原因：原生崩溃、ANR、被信号终止、内存不足被回收等。",
-        "本版本为最后一次更新，如无重大 bug 将不再更新。",
+        "修复歌单中同一首歌出现多次（如 WebDAV 同步歌单）时，打开歌单详情闪退的问题。",
+        "搜索结果、专辑详情、批量下载与播放记录等列表同样修复，重复曲目可正常显示。",
     )
 
     private val englishEntries = listOf(
-        "Settings → About now has an Export logs button that saves the current process log, crash reports and device info to a local file.",
-        "Exported logs now include main-thread stall (suspected ANR) stack traces.",
-        "Exported logs now include system-reported process exit reasons: native crash, ANR, killed by signal, low-memory reclaim and more.",
-        "This is the final update; no further versions unless a major bug appears.",
+        "Fixed a crash when opening a playlist that contains the same track more than once (common in synced WebDAV playlists).",
+        "Search results, album details, batch download and play history lists were hardened the same way, so duplicate tracks display normally.",
     )
 }

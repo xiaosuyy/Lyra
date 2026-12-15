@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -112,7 +113,7 @@ fun MeloXBatchDownloadSheet(
                         )
                     }
                 }
-                items(downloadableSongs, key = SearchSong::id) { song ->
+                itemsIndexed(downloadableSongs, key = { index, song -> "download-$index-${song.id}" }) { _, song ->
                     val selected = song.id in selectedIds
                     MeloXIosListRow(
                         title = song.name,

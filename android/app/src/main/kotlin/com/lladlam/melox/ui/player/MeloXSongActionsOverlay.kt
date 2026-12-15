@@ -33,6 +33,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -695,7 +696,7 @@ fun MeloXSongActionsOverlay(
                                 }
                                 if (busy) LoadingRow(stringResource(R.string.player_loading_rank))
                                 LazyColumn(Modifier.fillMaxWidth().height(330.dp)) {
-                                    items(playRecords, key = { it.song.id }) { record ->
+                                    itemsIndexed(playRecords, key = { index, record -> "play-record-$index-${record.song.id}" }) { _, record ->
                                         Row(
                                             Modifier.fillMaxWidth().clickable {
                                                 val songs = playRecords.map(MeloXUserPlayRecord::song)

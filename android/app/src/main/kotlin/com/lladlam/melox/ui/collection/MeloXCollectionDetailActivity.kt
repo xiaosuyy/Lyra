@@ -12,6 +12,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -197,7 +198,7 @@ private fun AlbumScreen(id: Long, onBack: () -> Unit) {
         }
         if (loading) item { Box(Modifier.fillMaxWidth().height(150.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator() } }
         error?.let { item { Text(it, color = MaterialTheme.colorScheme.error) } }
-        items(filtered, key = { "album-${it.id}" }) { song ->
+        itemsIndexed(filtered, key = { index, song -> "album-$index-${song.id}" }) { _, song ->
             Track(song, { PlaybackCommands.playQueue(context, songs, song.id) }) {
                 downloads.start(song, MusicQualityPreferences.read(app))
             }

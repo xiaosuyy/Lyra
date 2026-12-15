@@ -1759,7 +1759,7 @@ private fun MeloXLibrarySongsPage(
             }
             MeloXInsetDivider(leading = 68.dp)
         }
-        items(songs, key = { it.id }) { song ->
+        itemsIndexed(songs, key = { index, song -> "liked-track-$index-${song.id}" }) { _, song ->
             MeloXLibraryTrackRow(song = song, onClick = { onPlay(song) })
             MeloXInsetDivider(leading = 68.dp)
         }
@@ -3168,7 +3168,7 @@ private fun MeloXPlaylistDetailScreen(
                     }
                     else -> gridItemsIndexed(
                         items = filteredSongs,
-                        key = { _, song -> song.id },
+                        key = { index, song -> "playlist-track-$index-${song.id}" },
                     ) { index, song ->
                         MeloXPlaylistTrackRow(
                             song = song,

@@ -40,6 +40,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -1230,7 +1231,7 @@ private fun SearchSongResults(
         modifier = Modifier.meloXEdgeOverscrollHaptic(state),
         contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = MeloXBottomContentClearance),
     ) {
-        items(values, key = { it.id }) { song ->
+        itemsIndexed(values, key = { index, song -> "search-song-$index-${song.id}" }) { _, song ->
             SearchSwipeSongRow(
                 song = song,
                 onPlay = { onPlay(song) },
@@ -1529,7 +1530,7 @@ private fun SearchCollectionDetail(
             when {
                 loading -> item { Box(Modifier.fillMaxWidth().height(160.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator() } }
                 error != null -> item { Text(error.orEmpty(), color = MaterialTheme.colorScheme.error) }
-                providerTracks.isNotEmpty() -> items(providerTracks, key = { "detail:${it.id.sourceId.value}:${it.id.value}" }) { track ->
+                providerTracks.isNotEmpty() -> itemsIndexed(providerTracks, key = { index, track -> "detail:$index:${track.id.sourceId.value}:${track.id.value}" }) { _, track ->
                     SearchSwipeSongRow(
                         song = MeloXLegacyUiBridge.track(track),
                         onPlay = { ProviderPlaybackCommands.playQueue(context, providerTracks, track.id) },
@@ -1540,7 +1541,7 @@ private fun SearchCollectionDetail(
                         sourceLabel = track.id.sourceId.displayName,
                     )
                 }
-                else -> items(songs, key = { it.id }) { song ->
+                else -> itemsIndexed(songs, key = { index, song -> "detail-song-$index-${song.id}" }) { _, song ->
                     SearchSwipeSongRow(
                         song = song,
                         onPlay = { PlaybackCommands.playQueue(context, songs, song.id) },
