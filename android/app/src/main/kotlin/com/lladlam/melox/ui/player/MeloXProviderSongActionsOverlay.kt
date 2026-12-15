@@ -49,6 +49,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -151,6 +152,7 @@ internal fun MeloXProviderSongActionsOverlay(
         return
     }
     val context = LocalContext.current
+    val resources = LocalResources.current
     val scope = rememberCoroutineScope()
     val registry = remember(context) { MeloXMusicProviders.create(context) }
     val generation by registry.changes.collectAsStateWithLifecycle()
@@ -281,7 +283,7 @@ internal fun MeloXProviderSongActionsOverlay(
         }.onFailure { failure ->
             localPlaylists = emptyList()
             playlistsFailed = true
-            actionError = failure.meloXUserMessage(context.getString(R.string.player_writable_playlists_failed))
+            actionError = failure.meloXUserMessage(resources.getString(R.string.player_writable_playlists_failed))
         }
         val providerCapability = playlistWriteCapability
         if (providerCapability != null && providerLoggedIn) {
@@ -296,7 +298,7 @@ internal fun MeloXProviderSongActionsOverlay(
             }.onFailure { failure ->
                 writablePlaylists = emptyList()
                 playlistsFailed = true
-                actionError = failure.meloXUserMessage(context.getString(R.string.player_writable_playlists_failed))
+                actionError = failure.meloXUserMessage(resources.getString(R.string.player_writable_playlists_failed))
             }
         } else {
             writablePlaylists = emptyList()
@@ -409,7 +411,7 @@ internal fun MeloXProviderSongActionsOverlay(
                                                         actionError = null
                                                         downloadStore.start(actionTrack)
                                                         actionStatus = if (downloadStore.isDownloading(identity)) {
-                                                            context.getString(R.string.player_download_queued, identity.sourceId.displayName)
+                                                            resources.getString(R.string.player_download_queued, identity.sourceId.displayName)
                                                         } else {
                                                             null
                                                         }
@@ -476,7 +478,7 @@ internal fun MeloXProviderSongActionsOverlay(
                                         actionError = null
                                         downloadStore.retry(identity)
                                         actionStatus = if (downloadStore.isDownloading(identity)) {
-                                            context.getString(R.string.player_download_queued, identity.sourceId.displayName)
+                                            resources.getString(R.string.player_download_queued, identity.sourceId.displayName)
                                         } else {
                                             null
                                         }
@@ -520,11 +522,11 @@ internal fun MeloXProviderSongActionsOverlay(
                                                 LocalRecognitionCoordinator(context).recognize(identity.value)
                                             }.onSuccess { outcome ->
                                                 actionStatus = outcome.matched?.let {
-                                                    context.getString(R.string.player_matched, it.name, it.artists)
-                                                } ?: context.getString(R.string.player_no_match)
+                                                    resources.getString(R.string.player_matched, it.name, it.artists)
+                                                } ?: resources.getString(R.string.player_no_match)
                                                 onLocalMetadataChanged()
                                             }.onFailure {
-                                                actionError = it.meloXUserMessage(context.getString(R.string.player_recognize_failed))
+                                                actionError = it.meloXUserMessage(resources.getString(R.string.player_recognize_failed))
                                             }
                                             recognitionWorking = false
                                         }
@@ -596,9 +598,9 @@ internal fun MeloXProviderSongActionsOverlay(
                                                             mirrorPending ->
                                                                 "已取消收藏，同步到网易云待重试"
                                                             result ->
-                                                                context.getString(R.string.player_added_favorite, "Lyra「我喜欢」")
+                                                                resources.getString(R.string.player_added_favorite, "Lyra「我喜欢」")
                                                             else ->
-                                                                context.getString(R.string.player_removed_favorite, "Lyra「我喜欢」")
+                                                                resources.getString(R.string.player_removed_favorite, "Lyra「我喜欢」")
                                                         }
                                                     }
                                                     else -> {
@@ -620,9 +622,9 @@ internal fun MeloXProviderSongActionsOverlay(
                                                         capability.setFavorite(actionTrack, desired)
                                                         favoriteKnownState = desired
                                                         actionStatus = if (desired) {
-                                                            context.getString(R.string.player_added_favorite, identity.sourceId.displayName)
+                                                            resources.getString(R.string.player_added_favorite, identity.sourceId.displayName)
                                                         } else {
-                                                            context.getString(R.string.player_removed_favorite, identity.sourceId.displayName)
+                                                            resources.getString(R.string.player_removed_favorite, identity.sourceId.displayName)
                                                         }
                                                     }
                                                 }
@@ -630,7 +632,7 @@ internal fun MeloXProviderSongActionsOverlay(
                                                 throw cancelled
                                             } catch (failure: Exception) {
                                                 actionError = failure.message
-                                                    ?: context.getString(R.string.player_favorite_failed)
+                                                    ?: resources.getString(R.string.player_favorite_failed)
                                             } finally {
                                                 favoriteWorking = false
                                             }
@@ -795,10 +797,10 @@ internal fun MeloXProviderSongActionsOverlay(
                                                         }
                                                     }.onSuccess {
                                                         addedPlaylistKeys = addedPlaylistKeys + "local:${playlist.id.value}"
-                                                        actionStatus = context.getString(R.string.player_added_to_playlist, playlist.title)
+                                                        actionStatus = resources.getString(R.string.player_added_to_playlist, playlist.title)
                                                         page = ProviderSongActionPage.Main
                                                     }.onFailure { failure ->
-                                                        actionError = failure.meloXUserMessage(context.getString(R.string.player_add_playlist_failed))
+                                                        actionError = failure.meloXUserMessage(resources.getString(R.string.player_add_playlist_failed))
                                                     }
                                                     playlistWriteWorking = false
                                                 }
@@ -830,12 +832,12 @@ internal fun MeloXProviderSongActionsOverlay(
                                                     }.onSuccess {
                                                         addedPlaylistKeys = addedPlaylistKeys +
                                                             "provider:${playlist.id.sourceId.value}:${playlist.id.value}"
-                                                        actionStatus = context.getString(R.string.player_added_to_playlist, playlist.title)
+                                                        actionStatus = resources.getString(R.string.player_added_to_playlist, playlist.title)
                                                         page = ProviderSongActionPage.Main
                                                     }.onFailure { failure ->
                                                         // Duplicate/rejected adds surface;
                                                         // never fake success.
-                                                        actionError = failure.meloXUserMessage(context.getString(R.string.player_add_playlist_failed))
+                                                        actionError = failure.meloXUserMessage(resources.getString(R.string.player_add_playlist_failed))
                                                     }
                                                     playlistWriteWorking = false
                                                 }
@@ -910,7 +912,7 @@ internal fun MeloXProviderSongActionsOverlay(
                                 onConfirm = {
                                     if (playlistWriteWorking) return@MeloXGlassConfirmDialog
                                     val name = newPlaylistName.trim().ifBlank {
-                                        context.getString(R.string.player_new_playlist)
+                                        resources.getString(R.string.player_new_playlist)
                                     }
                                     playlistWriteWorking = true
                                     actionError = null
@@ -939,7 +941,7 @@ internal fun MeloXProviderSongActionsOverlay(
                                             }
                                         }.onSuccess { created ->
                                             showCreatePlaylist = false
-                                            actionStatus = context.getString(
+                                            actionStatus = resources.getString(
                                                 R.string.player_added_to_playlist, created.title,
                                             )
                                             page = ProviderSongActionPage.Main
@@ -948,7 +950,7 @@ internal fun MeloXProviderSongActionsOverlay(
                                                 "歌单「$createdTitle」已创建，但添加歌曲失败：" +
                                                     failure.meloXUserMessage("请重试")
                                             } else {
-                                                failure.meloXUserMessage(context.getString(
+                                                failure.meloXUserMessage(resources.getString(
                                                     R.string.player_playlist_create_failed,
                                                 ))
                                             }

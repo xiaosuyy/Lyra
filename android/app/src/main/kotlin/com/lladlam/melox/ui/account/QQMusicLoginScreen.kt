@@ -61,6 +61,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
@@ -103,6 +104,7 @@ fun QQMusicLoginScreen(
     targetSlot: PlaybackAccountSlot = PlaybackAccountSlot.Main,
 ) {
     val activityContext = LocalContext.current
+    val resources = LocalResources.current
     val context = activityContext.applicationContext
     val client = remember { QQMusicQrLoginClient() }
     val scope = rememberCoroutineScope()
@@ -127,10 +129,10 @@ fun QQMusicLoginScreen(
                 withContext(Dispatchers.IO) { saveQrImageToGallery(context, current) }
             }.onSuccess { location ->
                 actionFailed = false
-                actionMessage = activityContext.getString(R.string.account_qr_saved, location)
+                actionMessage = resources.getString(R.string.account_qr_saved, location)
             }.onFailure { failure ->
                 actionFailed = true
-                actionMessage = failure.meloXUserMessage(activityContext.getString(R.string.account_qr_save_failed))
+                actionMessage = failure.meloXUserMessage(resources.getString(R.string.account_qr_save_failed))
             }
             saving = false
         }
@@ -143,7 +145,7 @@ fun QQMusicLoginScreen(
             saveCurrentQr()
         } else {
             actionFailed = true
-            actionMessage = activityContext.getString(R.string.account_storage_denied)
+            actionMessage = resources.getString(R.string.account_storage_denied)
         }
     }
 
@@ -164,7 +166,7 @@ fun QQMusicLoginScreen(
             actionMessage = null
             stateText = method.loadingText(activityContext)
             val created = runCatchingCancellable { client.createSession(method) }
-                .onFailure { error = qrErrorMessage(activityContext, it, activityContext.getString(R.string.account_qr_create_failed, method.displayName(activityContext))) }
+                .onFailure { error = qrErrorMessage(activityContext, it, resources.getString(R.string.account_qr_create_failed, method.displayName(activityContext))) }
                 .getOrNull() ?: return@LaunchedEffect
             qrSession = created
             stateText = method.waitingText(activityContext)
@@ -172,11 +174,11 @@ fun QQMusicLoginScreen(
             delay(500)
             while (true) {
                 val state = runCatchingCancellable { client.checkSession(created) }
-                    .onFailure { error = qrErrorMessage(activityContext, it, activityContext.getString(R.string.account_qr_status_failed, method.displayName(activityContext))) }
+                    .onFailure { error = qrErrorMessage(activityContext, it, resources.getString(R.string.account_qr_status_failed, method.displayName(activityContext))) }
                     .getOrNull() ?: return@LaunchedEffect
                 when (state) {
                     QQMusicQrLoginState.Waiting -> stateText = method.waitingText(activityContext)
-                    QQMusicQrLoginState.Scanned -> stateText = activityContext.getString(R.string.account_qr_scanned_confirm, method.displayName(activityContext))
+                    QQMusicQrLoginState.Scanned -> stateText = resources.getString(R.string.account_qr_scanned_confirm, method.displayName(activityContext))
                     QQMusicQrLoginState.Expired -> {
                         qrSession = null
                         stateText = method.loadingText(activityContext)
@@ -184,16 +186,16 @@ fun QQMusicLoginScreen(
                         continue@sessionLoop
                     }
                     QQMusicQrLoginState.Rejected -> {
-                        stateText = activityContext.getString(R.string.account_auth_cancelled)
+                        stateText = resources.getString(R.string.account_auth_cancelled)
                         return@LaunchedEffect
                     }
                     is QQMusicQrLoginState.Authorized -> {
-                        stateText = activityContext.getString(R.string.account_qq_verifying)
+                        stateText = resources.getString(R.string.account_qq_verifying)
                         val session = QQMusicSessionStore.parse(state.cookie)
                         val verified = runCatchingCancellable {
                             QQMusicApiClient(sessionProvider = { session }).accountProfile(session)
                         }.onFailure {
-                            error = it.meloXUserMessage(activityContext.getString(R.string.account_qq_verify_failed))
+                            error = it.meloXUserMessage(resources.getString(R.string.account_qq_verify_failed))
                         }.isSuccess
                         if (!verified) return@LaunchedEffect
                         QQMusicSessionStore.write(
@@ -201,7 +203,7 @@ fun QQMusicLoginScreen(
                             cookie = state.cookie,
                             playback = targetSlot == PlaybackAccountSlot.Playback,
                         )
-                        stateText = activityContext.getString(R.string.account_login_success)
+                        stateText = resources.getString(R.string.account_login_success)
                         onLoggedIn()
                         return@LaunchedEffect
                     }
@@ -365,7 +367,7 @@ fun QQMusicLoginScreen(
                     )
                 }
                 if (
-                    stateText == activityContext.getString(R.string.account_auth_cancelled) ||
+                    stateText == resources.getString(R.string.account_auth_cancelled) ||
                     error != null
                 ) {
                     Spacer(Modifier.size(18.dp))

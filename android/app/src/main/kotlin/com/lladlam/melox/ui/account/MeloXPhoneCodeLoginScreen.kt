@@ -49,6 +49,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -107,6 +108,7 @@ fun MeloXPhoneCodeLoginScreen(
     var error by remember { mutableStateOf<String?>(null) }
     var resendSeconds by remember { mutableIntStateOf(0) }
     val context = LocalContext.current
+    val resources = LocalResources.current
     val continueLoginDescription = stringResource(R.string.account_continue_login, serviceName)
     val closeLoginDescription = stringResource(R.string.account_close_phone_login)
     val scope = rememberCoroutineScope()
@@ -117,7 +119,7 @@ fun MeloXPhoneCodeLoginScreen(
     fun send() {
         if (loading) return
         if (!isValidPhone(phone)) {
-            error = context.getString(R.string.account_phone_invalid)
+            error = resources.getString(R.string.account_phone_invalid)
             return
         }
         loading = true
@@ -128,7 +130,7 @@ fun MeloXPhoneCodeLoginScreen(
                     step = PhoneLoginStep.Code
                     resendSeconds = PHONE_CODE_RESEND_SECONDS
                 }
-                .onFailure { error = it.meloXUserMessage(context.getString(R.string.account_code_send_failed)) }
+                .onFailure { error = it.meloXUserMessage(resources.getString(R.string.account_code_send_failed)) }
             loading = false
         }
     }
@@ -136,7 +138,7 @@ fun MeloXPhoneCodeLoginScreen(
     fun submit() {
         if (loading) return
         if (!isValidVerificationCode(code)) {
-            error = context.getString(R.string.account_code_invalid)
+            error = resources.getString(R.string.account_code_invalid)
             return
         }
         loading = true
@@ -144,7 +146,7 @@ fun MeloXPhoneCodeLoginScreen(
         focusManager.clearFocus()
         scope.launch {
             onSubmitCode(countryCode, normalizedPhone(phone), normalizeVerificationCode(code))
-                .onFailure { error = it.meloXUserMessage(context.getString(R.string.account_code_login_failed)) }
+                .onFailure { error = it.meloXUserMessage(resources.getString(R.string.account_code_login_failed)) }
             loading = false
         }
     }

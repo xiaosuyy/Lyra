@@ -22,6 +22,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.ImeAction
@@ -81,6 +82,7 @@ internal fun ResolverSettingsRows() {
 @Composable
 private fun ResolverSettingsDialog(kind: ResolverKind, visible: Boolean, onDismiss: () -> Unit, onSaved: () -> Unit) {
     val context = LocalContext.current
+    val resources = LocalResources.current
     val scope = rememberCoroutineScope()
     val original = remember(kind) { ResolverSettingsStore.read(context, kind) }
     var endpoint by remember(kind) { mutableStateOf(original.endpoint) }
@@ -111,7 +113,7 @@ private fun ResolverSettingsDialog(kind: ResolverKind, visible: Boolean, onDismi
         val settings = draft()
         if ((settings.endpoint.isNotBlank() && !validResolverEndpoint(settings.endpoint)) ||
             (enabled && !settings.configured)) {
-            status = context.getString(R.string.provider_resolver_invalid)
+            status = resources.getString(R.string.provider_resolver_invalid)
         } else {
             ResolverSettingsStore.write(context, settings)
             onSaved()
@@ -168,7 +170,7 @@ private fun ResolverSettingsDialog(kind: ResolverKind, visible: Boolean, onDismi
                     val id = songId.toLongOrNull()
                     if (!validResolverEndpoint(endpoint) || id == null || id <= 0 ||
                         (kind == ResolverKind.Chksz && credential.isBlank())) {
-                        status = context.getString(R.string.provider_resolver_invalid)
+                        status = resources.getString(R.string.provider_resolver_invalid)
                         responseDetails = null
                     } else {
                         busy = true
@@ -182,15 +184,15 @@ private fun ResolverSettingsDialog(kind: ResolverKind, visible: Boolean, onDismi
                                     providerMetadata = ProviderTrackMetadata.Netease(id),
                                 ), AudioQualityTier.High)
                             }
-                            status = context.getString(if (result.url == null) R.string.provider_resolver_test_failed else R.string.provider_resolver_test_ok)
+                            status = resources.getString(if (result.url == null) R.string.provider_resolver_test_failed else R.string.provider_resolver_test_ok)
                             responseDetails = if (result.url == null) {
                                 val body = result.requestError ?: when {
-                                    result.responseBody == null -> context.getString(R.string.provider_resolver_response_non_text, result.contentType.orEmpty())
-                                    result.responseBody.isBlank() -> context.getString(R.string.provider_resolver_response_empty)
+                                    result.responseBody == null -> resources.getString(R.string.provider_resolver_response_non_text, result.contentType.orEmpty())
+                                    result.responseBody.isBlank() -> resources.getString(R.string.provider_resolver_response_empty)
                                     else -> result.responseBody
                                 }
                                 listOfNotNull(result.httpStatus?.let { "HTTP $it${result.contentType?.let { mime -> " · $mime" }.orEmpty()}" },
-                                    body, context.getString(R.string.provider_resolver_response_truncated).takeIf { result.responseTruncated })
+                                    body, resources.getString(R.string.provider_resolver_response_truncated).takeIf { result.responseTruncated })
                                     .joinToString("\n")
                             } else null
                             busy = false

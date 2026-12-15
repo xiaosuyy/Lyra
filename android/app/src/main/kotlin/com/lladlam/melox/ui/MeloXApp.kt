@@ -96,6 +96,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -279,6 +280,7 @@ fun MeloXApp(
     playbackConnectionEnabled: Boolean = true,
 ) {
     val hostContext = LocalContext.current
+    val resources = LocalResources.current
     DisposableEffect(hostContext) {
         val hostId = System.identityHashCode(hostContext)
         if (com.lladlam.melox.BuildConfig.DEBUG) {
@@ -542,8 +544,8 @@ fun MeloXApp(
         } else {
             val span = (MeloXPlayerRecede.ScaleEnd - MeloXPlayerRecede.ScaleStart)
                 .takeIf { it > 0f } ?: 1f
-                    // ⚠ 只裁上界（1）：关闭过冲时 f<0（页面缩放 >1、被屏裁掉）必须放行，正是回弹来源。
-                    ((playerRootFraction - MeloXPlayerRecede.ScaleStart) / span).coerceAtMost(1f)
+            // ⚠ 只裁上界（1）：关闭过冲时 f<0（页面缩放 >1、被屏裁掉）必须放行，正是回弹来源。
+            ((playerRootFraction - MeloXPlayerRecede.ScaleStart) / span).coerceAtMost(1f)
         }
     }
     var playerArtworkPageUsesScale by remember { mutableStateOf(false) }
@@ -1384,7 +1386,7 @@ fun MeloXApp(
                             (hostContext as? Activity)?.finish()
                         } else {
                             pendingExitAtMs = now
-                            MeloXToast.show(hostContext, hostContext.getString(R.string.app_exit_confirm))
+                            MeloXToast.show(hostContext, resources.getString(R.string.app_exit_confirm))
                         }
                     }
                     AnimatedContent(

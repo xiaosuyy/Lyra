@@ -27,6 +27,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
@@ -91,6 +92,7 @@ internal fun MeloXLanOutputPanel(
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
+    val resources = LocalResources.current
     val scope = rememberCoroutineScope()
     var devices by remember { mutableStateOf<List<MeloXLanDevice>>(emptyList()) }
     var renderers by remember { mutableStateOf<List<DlnaDevice>>(emptyList()) }
@@ -128,7 +130,7 @@ internal fun MeloXLanOutputPanel(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                error = context.getString(R.string.lan_scan_failed)
+                error = resources.getString(R.string.lan_scan_failed)
             }
             delay(2_000L)
         }
@@ -169,13 +171,13 @@ internal fun MeloXLanOutputPanel(
                             "locked" -> "PIN 尝试次数过多，对方已暂时锁定，请稍后再试。"
                             "trust_needs_reconfirm" ->
                                 "对方保存的是旧版信任记录，请在对方设置的局域网里重新信任这台设备。"
-                            else -> context.getString(R.string.lan_connect_failed)
+                            else -> resources.getString(R.string.lan_connect_failed)
                         }
                     }
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (_: Exception) { error = context.getString(R.string.lan_connect_failed) }
+            } catch (_: Exception) { error = resources.getString(R.string.lan_connect_failed) }
         }
     }
 
@@ -184,10 +186,10 @@ internal fun MeloXLanOutputPanel(
         error = null
         scope.launch {
             try {
-                if (action()) onDismiss() else error = context.getString(failure)
+                if (action()) onDismiss() else error = resources.getString(failure)
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (_: Exception) { error = context.getString(failure) }
+            } catch (_: Exception) { error = resources.getString(failure) }
         }
     }
 

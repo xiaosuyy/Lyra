@@ -40,6 +40,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -110,6 +111,7 @@ internal fun MeloXModernAudioOutputDialog(
     state: MeloXPlaybackUiState,
 ) {
     val context = LocalContext.current
+    val resources = LocalResources.current
     var refreshTick by remember { mutableIntStateOf(0) }
     var error by remember { mutableStateOf<String?>(null) }
     var showOutputOptions by remember { mutableStateOf(false) }
@@ -154,7 +156,7 @@ internal fun MeloXModernAudioOutputDialog(
             }
 
             override fun onTransferFailure(route: MediaRoute2Info) {
-                error = context.getString(R.string.player_output_switch_failed)
+                error = resources.getString(R.string.player_output_switch_failed)
                 refreshTick++
             }
         }
@@ -248,7 +250,7 @@ internal fun MeloXModernAudioOutputDialog(
                                 } else if (showSystemAudioOutputSwitcher(context)) {
                                     onDismiss()
                                 } else {
-                                    error = context.getString(R.string.player_output_unavailable)
+                                    error = resources.getString(R.string.player_output_unavailable)
                                 }
                                 return@clickable
                             }
@@ -256,7 +258,7 @@ internal fun MeloXModernAudioOutputDialog(
                             if (activeRouter != null && selectAudioOutput(activeRouter, option.route)) {
                                 onDismiss()
                             } else {
-                                error = context.getString(R.string.player_output_switch_failed)
+                                error = resources.getString(R.string.player_output_switch_failed)
                                 if (showSystemAudioOutputSwitcher(context)) onDismiss()
                             }
                         }
@@ -323,7 +325,7 @@ internal fun MeloXModernAudioOutputDialog(
             MeloXGlassButton(
                 onClick = {
                     if (!showSystemAudioOutputSwitcher(context)) {
-                        error = context.getString(R.string.player_output_unavailable)
+                        error = resources.getString(R.string.player_output_unavailable)
                     } else {
                         onDismiss()
                     }

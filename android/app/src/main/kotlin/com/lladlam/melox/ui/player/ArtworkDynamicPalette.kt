@@ -143,7 +143,7 @@ internal object ArtworkDynamicPaletteProvider {
         }
         val cached = (image as? coil3.BitmapImage)?.bitmap
         if (cached != null) {
-            return if (cached.config == Bitmap.Config.HARDWARE) {
+            return if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O && cached.config == Bitmap.Config.HARDWARE) {
                 cached.copy(Bitmap.Config.ARGB_8888, false)
                     ?: error("Unable to read hardware artwork")
             } else {

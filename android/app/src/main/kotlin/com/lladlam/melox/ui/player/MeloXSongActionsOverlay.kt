@@ -62,6 +62,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -185,6 +186,7 @@ fun MeloXSongActionsOverlay(
     // same identity); otherwise synthesize the NetEase track.
     val favoriteTrack = providerTrack ?: MeloXUnifiedFavorites.fromNetease(song)
     val context = LocalContext.current
+    val resources = LocalResources.current
     val app = context.applicationContext
     val scope = rememberCoroutineScope()
     val cookieProvider = remember(app) { { NeteaseSessionStore.readCookie(app) } }
@@ -292,7 +294,7 @@ fun MeloXSongActionsOverlay(
             localPlaylistContains = contains
         }.onFailure {
             playlistsFailed = true
-            message = it.meloXUserMessage(context.getString(R.string.player_playlists_failed))
+            message = it.meloXUserMessage(resources.getString(R.string.player_playlists_failed))
         }
         // NetEase online playlists the user owns (writable). Subscribed
         // playlists and the liked-songs playlist are not add targets.
@@ -306,7 +308,7 @@ fun MeloXSongActionsOverlay(
                 .onFailure {
                     neteasePlaylists = emptyList()
                     playlistsFailed = true
-                    message = it.meloXUserMessage(context.getString(R.string.player_playlists_failed))
+                    message = it.meloXUserMessage(resources.getString(R.string.player_playlists_failed))
                 }
         } else {
             neteasePlaylists = emptyList()
@@ -322,8 +324,8 @@ fun MeloXSongActionsOverlay(
         }
     }
 
-    suspend fun loadComments(append: Boolean = false) { busy = true; message = null; val current = commentsPage; val offset = if (append) current?.nextOffset ?: comments.size else 0; val before = if (append) current?.beforeTime ?: 0L else 0L; runCatching { social.songComments(song.id, offset, before) }.onSuccess { loaded -> if (append) comments = (comments + loaded.comments).distinctBy(MeloXMusicComment::id) else { hotComments = loaded.hotComments; comments = loaded.comments }; commentsPage = loaded.copy(comments = comments, nextOffset = comments.size) }.onFailure { message = it.meloXUserMessage(context.getString(R.string.player_comments_failed)) }; busy = false }
-    suspend fun loadShareContacts() { busy = true; message = null; runCatching { val profile = account.accountProfile(); ops.messageContacts(profile.userId) }.onSuccess { shareContacts = it }.onFailure { message = it.meloXUserMessage(context.getString(R.string.player_contacts_failed)) }; busy = false }
+    suspend fun loadComments(append: Boolean = false) { busy = true; message = null; val current = commentsPage; val offset = if (append) current?.nextOffset ?: comments.size else 0; val before = if (append) current?.beforeTime ?: 0L else 0L; runCatching { social.songComments(song.id, offset, before) }.onSuccess { loaded -> if (append) comments = (comments + loaded.comments).distinctBy(MeloXMusicComment::id) else { hotComments = loaded.hotComments; comments = loaded.comments }; commentsPage = loaded.copy(comments = comments, nextOffset = comments.size) }.onFailure { message = it.meloXUserMessage(resources.getString(R.string.player_comments_failed)) }; busy = false }
+    suspend fun loadShareContacts() { busy = true; message = null; runCatching { val profile = account.accountProfile(); ops.messageContacts(profile.userId) }.onSuccess { shareContacts = it }.onFailure { message = it.meloXUserMessage(resources.getString(R.string.player_contacts_failed)) }; busy = false }
 
     suspend fun loadReplies(parent: MeloXMusicComment, append: Boolean) {
         busy = true
@@ -342,7 +344,7 @@ fun MeloXSongActionsOverlay(
                     )
                 }
             }
-            .onFailure { message = it.meloXUserMessage(context.getString(R.string.player_replies_failed)) }
+            .onFailure { message = it.meloXUserMessage(resources.getString(R.string.player_replies_failed)) }
         busy = false
     }
 
@@ -354,7 +356,7 @@ fun MeloXSongActionsOverlay(
             val profile = account.accountProfile()
             social.userPlayRecords(profile.userId, period)
         }.onSuccess { playRecords = it }
-            .onFailure { message = it.meloXUserMessage(context.getString(R.string.player_rank_failed)) }
+            .onFailure { message = it.meloXUserMessage(resources.getString(R.string.player_rank_failed)) }
         busy = false
     }
 
@@ -363,7 +365,7 @@ fun MeloXSongActionsOverlay(
         message = null
         runCatching { ops.songWiki(song.id) }
             .onSuccess { wiki = it }
-            .onFailure { message = it.meloXUserMessage(context.getString(R.string.player_wiki_failed)) }
+            .onFailure { message = it.meloXUserMessage(resources.getString(R.string.player_wiki_failed)) }
         busy = false
     }
 
@@ -576,14 +578,14 @@ fun MeloXSongActionsOverlay(
                                             scope.launch {
                                                 runCatching { ops.markSongNotInterested(song.id) }
                                                     .onSuccess {
-                                                        notice = context.getString(
+                                                        notice = resources.getString(
                                                             R.string.player_not_interested_done,
                                                         )
                                                         showNotInterestedConfirm = false
                                                     }
                                                     .onFailure {
                                                         message = it.meloXUserMessage(
-                                                            context.getString(
+                                                            resources.getString(
                                                                 R.string.player_not_interested_failed,
                                                             ),
                                                         )
@@ -702,8 +704,8 @@ fun MeloXSongActionsOverlay(
                                             busy = true
                                             scope.launch {
                                                 runCatching { social.shareSongToTimeline(song.id) }
-                                                    .onSuccess { notice = context.getString(R.string.player_shared_timeline) }
-                                                    .onFailure { message = it.meloXUserMessage(context.getString(R.string.player_share_timeline_failed)) }
+                                                    .onSuccess { notice = resources.getString(R.string.player_shared_timeline) }
+                                                    .onFailure { message = it.meloXUserMessage(resources.getString(R.string.player_share_timeline_failed)) }
                                                 busy = false
                                             }
                                         }
@@ -778,7 +780,7 @@ fun MeloXSongActionsOverlay(
                                                             }
                                                         }
                                                     }
-                                                    .onFailure { message = it.meloXUserMessage(context.getString(R.string.player_remove_song_failed)) }
+                                                    .onFailure { message = it.meloXUserMessage(resources.getString(R.string.player_remove_song_failed)) }
                                                 busy = false
                                             }
                                         }
@@ -1044,7 +1046,7 @@ fun MeloXSongActionsOverlay(
                                                 message = if (createdName != null) {
                                                     "歌单「$createdName」已创建，但添加歌曲失败：${failure.meloXUserMessage("请重试")}"
                                                 } else {
-                                                    failure.meloXUserMessage(context.getString(R.string.player_playlist_create_failed))
+                                                    failure.meloXUserMessage(resources.getString(R.string.player_playlist_create_failed))
                                                 }
                                                 if (createdName != null) {
                                                     page = SongActionPage.AddToPlaylist
@@ -1079,7 +1081,7 @@ fun MeloXSongActionsOverlay(
                             }
                             SongActionPage.ShareContacts -> {
                                 if (busy && shareContacts.isEmpty()) LoadingRow(stringResource(R.string.player_loading_contacts))
-                                LazyColumn(Modifier.fillMaxWidth().height(350.dp)) { itemsIndexed(shareContacts, key = { index, contact -> "share-$index-${contact.id}" }) { _, contact -> Row(Modifier.fillMaxWidth().clickable(enabled = !busy) { busy = true; scope.launch { runCatching { social.sendSongToUser(song.id, contact.id) }.onSuccess { notice = context.getString(R.string.player_sent_to, contact.name); page = SongActionPage.Main }.onFailure { message = it.meloXUserMessage(context.getString(R.string.player_send_failed)) }; busy = false } }.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) { MeloXAsyncImage(contact.avatarUrl, null, contentScale = ContentScale.Crop, modifier = Modifier.size(44.dp)); Column(Modifier.weight(1f).padding(start = 10.dp)) { Text(contact.name, color = Color.White); if (contact.signature.isNotBlank()) Text(contact.signature, color = Color.White.copy(alpha = 0.62f), fontSize = 11.sp, maxLines = 1) } } } }
+                                LazyColumn(Modifier.fillMaxWidth().height(350.dp)) { itemsIndexed(shareContacts, key = { index, contact -> "share-$index-${contact.id}" }) { _, contact -> Row(Modifier.fillMaxWidth().clickable(enabled = !busy) { busy = true; scope.launch { runCatching { social.sendSongToUser(song.id, contact.id) }.onSuccess { notice = resources.getString(R.string.player_sent_to, contact.name); page = SongActionPage.Main }.onFailure { message = it.meloXUserMessage(resources.getString(R.string.player_send_failed)) }; busy = false } }.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) { MeloXAsyncImage(contact.avatarUrl, null, contentScale = ContentScale.Crop, modifier = Modifier.size(44.dp)); Column(Modifier.weight(1f).padding(start = 10.dp)) { Text(contact.name, color = Color.White); if (contact.signature.isNotBlank()) Text(contact.signature, color = Color.White.copy(alpha = 0.62f), fontSize = 11.sp, maxLines = 1) } } } }
                                 ActionItem(stringResource(R.string.player_back), MeloXSymbol.ChevronLeft) { page = SongActionPage.Main }
                             }
                             SongActionPage.CommentReplies -> {
@@ -1201,7 +1203,7 @@ fun MeloXSongActionsOverlay(
                                                     }.ifEmpty { listOf(song.id) }
                                                     ops.reportListenTogetherPlaylist(created.id, profile.userId, ids, 1)
                                                     created
-                                                }.onSuccess { MeloXListenTogetherCoordinator.adoptRoom(app, it) }.onFailure { message = it.meloXUserMessage(context.getString(R.string.player_room_create_failed)) }
+                                                }.onSuccess { MeloXListenTogetherCoordinator.adoptRoom(app, it) }.onFailure { message = it.meloXUserMessage(resources.getString(R.string.player_room_create_failed)) }
                                                 busy = false
                                             }
                                         }
@@ -1232,14 +1234,14 @@ fun MeloXSongActionsOverlay(
                                     )
                                     ActionItem(stringResource(R.string.player_join_room), MeloXSymbol.ChevronRight) {
                                         val parsed = parseListenTogetherInvitation(invitationText)
-                                        if (parsed == null) message = context.getString(R.string.player_invite_invalid)
+                                        if (parsed == null) message = resources.getString(R.string.player_invite_invalid)
                                         else if (!busy) {
                                             busy = true
                                             message = null
                                             scope.launch {
                                                 runCatching { ops.joinListenTogetherRoom(parsed.first, parsed.second) }
                                                     .onSuccess { MeloXListenTogetherCoordinator.adoptRoom(app, it) }
-                                                    .onFailure { message = it.meloXUserMessage(context.getString(R.string.player_join_room_failed)) }
+                                                    .onFailure { message = it.meloXUserMessage(resources.getString(R.string.player_join_room_failed)) }
                                                 busy = false
                                             }
                                         }
@@ -1267,7 +1269,7 @@ fun MeloXSongActionsOverlay(
                                             scope.launch {
                                                 runCatching { ops.endListenTogetherRoom(room.id) }
                                                     .onSuccess { MeloXListenTogetherCoordinator.clearRoom(app) }
-                                                    .onFailure { message = it.meloXUserMessage(context.getString(R.string.player_end_room_failed)) }
+                                                    .onFailure { message = it.meloXUserMessage(resources.getString(R.string.player_end_room_failed)) }
                                                 busy = false
                                             }
                                         }

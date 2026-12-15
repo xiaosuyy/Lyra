@@ -93,12 +93,14 @@ object HyperOsFocusBridge {
         isPlaying: Boolean,
     ): Bundle? {
         if (!isEnabled(context)) return null
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return null
         optionalIntegration {
             publishPayload(context, lyric, nextLyric, songTitle, artist, positionMs, durationMs, isPlaying)
         }
         return null
     }
 
+    @androidx.annotation.RequiresApi(Build.VERSION_CODES.O)
     private fun publishPayload(
         context: Context,
         lyric: String,
@@ -206,6 +208,7 @@ object HyperOsFocusBridge {
         optionalIntegration { ShizukuXmsfNetworkHelper.requestPermission(context.applicationContext) }
     }
 
+    @androidx.annotation.RequiresApi(Build.VERSION_CODES.O)
     @androidx.annotation.RequiresApi(Build.VERSION_CODES.O)
     private fun ensureSuperIslandChannel(context: Context) {
         val manager = context.getSystemService(NotificationManager::class.java)

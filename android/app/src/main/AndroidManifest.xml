@@ -59,7 +59,10 @@
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="com.lladlam.melox.plugin" android:path="/oauth2redirect" />
+                <!-- Opaque custom-scheme redirect (com.lladlam.melox.plugin:/oauth2redirect):
+                     no authority by design, callback validation rejects any authority. -->
+                <data android:scheme="com.lladlam.melox.plugin" android:path="/oauth2redirect"
+                    tools:ignore="AppLinkUrlError" />
             </intent-filter>
         </activity>
         <activity android:name=".ui.sharing.PluginTrackLinkActivity" android:exported="true" android:theme="@style/Theme.MeloX.Page">

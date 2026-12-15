@@ -36,6 +36,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -106,6 +107,7 @@ class MeloXAccountActivity : ComponentActivity() {
 @Composable
 internal fun AccountHomeScreen(userId: Long, onBack: () -> Unit) {
     val context = LocalContext.current
+    val resources = LocalResources.current
     val app = context.applicationContext
     val cookie = remember(app) { { NeteaseSessionStore.readCookie(app) } }
     val details = remember(app) { NeteaseAccountDetailsClient(cookie) }
@@ -132,7 +134,7 @@ internal fun AccountHomeScreen(userId: Long, onBack: () -> Unit) {
         error = null
         runCatching { social.userPlayRecords(userId, requested) }
             .onSuccess { if (generation == rankGeneration) records = it }
-            .onFailure { if (generation == rankGeneration) error = it.meloXUserMessage(context.getString(R.string.player_rank_failed)) }
+            .onFailure { if (generation == rankGeneration) error = it.meloXUserMessage(resources.getString(R.string.player_rank_failed)) }
         if (generation == rankGeneration) loading = false
     }
 
@@ -148,8 +150,8 @@ internal fun AccountHomeScreen(userId: Long, onBack: () -> Unit) {
             rankGeneration = generation
             runCatching { social.userPlayRecords(userId, period) }
                 .onSuccess { if (generation == rankGeneration) records = it }
-                .onFailure { if (generation == rankGeneration) error = it.meloXUserMessage(context.getString(R.string.player_rank_failed)) }
-        }.onFailure { error = it.meloXUserMessage(context.getString(R.string.account_profile_failed)) }
+                .onFailure { if (generation == rankGeneration) error = it.meloXUserMessage(resources.getString(R.string.player_rank_failed)) }
+        }.onFailure { error = it.meloXUserMessage(resources.getString(R.string.account_profile_failed)) }
         loading = false
     }
 

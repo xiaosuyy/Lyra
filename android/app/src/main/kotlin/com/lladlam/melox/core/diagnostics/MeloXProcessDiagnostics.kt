@@ -49,7 +49,7 @@ object MeloXProcessDiagnostics {
         val appContext = context.applicationContext
         runCatching { startWatchdog(appContext) }
         runCatching {
-            Thread({ runCatching { recordHistoricalExits(appContext) } }, "lyra-exit-reasons")
+            Thread({ if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) runCatching { recordHistoricalExits(appContext) } }, "lyra-exit-reasons")
                 .apply { isDaemon = true }
                 .start()
         }

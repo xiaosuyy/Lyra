@@ -30,6 +30,11 @@ internal object PlaybackAudioCapture {
             throw IOException("系统音频识别需要 Android 10 或更高版本")
         }
         val app = context.applicationContext
+        if (ContextCompat.checkSelfPermission(app, android.Manifest.permission.RECORD_AUDIO) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            throw IOException("系统音频识别需要录音权限")
+        }
         val serviceIntent = Intent(app, MeloXRecognitionCaptureService::class.java)
         ContextCompat.startForegroundService(app, serviceIntent)
         // Give the mediaProjection FGS a chance to enter the foreground before

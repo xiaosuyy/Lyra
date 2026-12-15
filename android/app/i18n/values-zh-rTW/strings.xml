@@ -289,7 +289,7 @@
     <string name="account_waiting_scan">等待掃碼…</string>
     <string name="account_kugou_scanned">已掃碼，請在酷狗音樂中確認登入</string>
     <string name="account_qr_expired">二維碼已過期</string>
-    <string name="account_kugou_waiting_status">等待酷狗音樂確認（%1$s）</string>
+    <string name="account_kugou_waiting_status">等待酷狗音樂確認（%1$d）</string>
     <string name="account_login_kugou">登入酷狗音樂</string>
     <string name="account_kugou_qr">酷狗音樂登入二維碼</string>
     <string name="account_regenerate">重新生成</string>

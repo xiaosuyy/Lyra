@@ -15,7 +15,8 @@ internal data class PluginMediaRequest(val provider: PluginMusicProvider, val re
     val credentialRequested: Boolean = false, val reResolve: (() -> DataSpec)? = null)
 
 /** Applies plugin network policy to actual Media3 socket opens, not just resolved URL strings. */
-@androidx.annotation.OptIn(UnstableApi::class)
+@UnstableApi
+@OptIn(UnstableApi::class)
 class PluginMediaDataSource(private val fallback: DataSource.Factory) : DataSource {
     private val listeners = mutableListOf<TransferListener>()
     private var delegate: DataSource? = null
@@ -88,7 +89,8 @@ class PluginMediaDataSource(private val fallback: DataSource.Factory) : DataSour
 }
 
 /** Dynamic media bypasses the shared byte cache so disabling cannot be bypassed by a cache hit. */
-@androidx.annotation.OptIn(UnstableApi::class)
+@UnstableApi
+@OptIn(UnstableApi::class)
 class PluginCacheRoutingDataSource(
     private val cached: DataSource.Factory,
     private val uncached: DataSource.Factory,

@@ -57,6 +57,7 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -959,6 +960,7 @@ private fun MessageBubble(
     onOpenResource: (MeloXPrivateMessageResource) -> Unit = {},
 ) {
     val context = LocalContext.current
+    val resources = LocalResources.current
     val bubbleColor = if (outgoing) Color(0xFF269DFD) else MaterialTheme.colorScheme.onBackground.copy(alpha = .09f)
     val contentColor = if (outgoing) Color.White else MaterialTheme.colorScheme.onBackground
     var menuExpanded by remember(message.id) { mutableStateOf(false) }
@@ -1031,7 +1033,7 @@ private fun MessageBubble(
                     ) {
                         val summary = message.text.ifBlank { message.resource?.title.orEmpty() }
                         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        clipboard.setPrimaryClip(ClipData.newPlainText(context.getString(R.string.message_clipboard_label), summary))
+                        clipboard.setPrimaryClip(ClipData.newPlainText(resources.getString(R.string.message_clipboard_label), summary))
                         menuExpanded = false
                     },
                 ),
@@ -1081,10 +1083,10 @@ private fun formatMessageTime(timeMs: Long): String {
     return when {
         now.get(Calendar.YEAR) == messageCal.get(Calendar.YEAR) &&
             now.get(Calendar.DAY_OF_YEAR) == messageCal.get(Calendar.DAY_OF_YEAR) ->
-            SimpleDateFormat("h:mm a", Locale.getDefault()).format(date)
+            SimpleDateFormat("h:mm a", androidx.compose.ui.text.intl.Locale.current.platformLocale).format(date)
         now.get(Calendar.YEAR) == messageCal.get(Calendar.YEAR) &&
             now.get(Calendar.DAY_OF_YEAR) - messageCal.get(Calendar.DAY_OF_YEAR) == 1 ->
             stringResource(R.string.messages_yesterday)
-        else -> SimpleDateFormat("M/d/yy", Locale.getDefault()).format(date)
+        else -> SimpleDateFormat("M/d/yy", androidx.compose.ui.text.intl.Locale.current.platformLocale).format(date)
     }
 }

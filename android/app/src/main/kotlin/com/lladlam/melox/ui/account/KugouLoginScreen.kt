@@ -34,6 +34,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -66,6 +67,7 @@ fun KugouLoginScreen(
     lite: Boolean = false,
 ) {
     val activityContext = LocalContext.current
+    val resources = LocalResources.current
     val context = activityContext.applicationContext
     val client = remember(lite) {
         KugouLoginClient(
@@ -76,7 +78,7 @@ fun KugouLoginScreen(
         )
     }
     var qrSession by remember { mutableStateOf<KugouQrLoginSession?>(null) }
-    var stateText by remember { mutableStateOf(activityContext.getString(R.string.account_kugou_generating)) }
+    var stateText by remember { mutableStateOf(resources.getString(R.string.account_kugou_generating)) }
     var error by remember { mutableStateOf<String?>(null) }
     var refreshToken by remember { mutableStateOf(0) }
 
@@ -94,23 +96,23 @@ fun KugouLoginScreen(
     LaunchedEffect(refreshToken, resumed) {
         if (!resumed) return@LaunchedEffect
         error = null
-        stateText = activityContext.getString(R.string.account_kugou_generating)
+        stateText = resources.getString(R.string.account_kugou_generating)
         val created = runCatching { client.createQrSession() }
-            .onFailure { error = it.meloXUserMessage(activityContext.getString(R.string.account_kugou_qr_failed)) }
+            .onFailure { error = it.meloXUserMessage(resources.getString(R.string.account_kugou_qr_failed)) }
             .getOrNull() ?: return@LaunchedEffect
         qrSession = created
-        stateText = activityContext.getString(R.string.account_kugou_scan)
+        stateText = resources.getString(R.string.account_kugou_scan)
 
         while (true) {
             delay(1_500)
             val state = runCatching { client.checkQrSession(created.key) }
-                .onFailure { error = it.meloXUserMessage(activityContext.getString(R.string.account_kugou_status_failed)) }
+                .onFailure { error = it.meloXUserMessage(resources.getString(R.string.account_kugou_status_failed)) }
                 .getOrNull() ?: continue
             when (state) {
-                KugouQrLoginState.Waiting -> stateText = activityContext.getString(R.string.account_waiting_scan)
-                KugouQrLoginState.Scanned -> stateText = activityContext.getString(R.string.account_kugou_scanned)
+                KugouQrLoginState.Waiting -> stateText = resources.getString(R.string.account_waiting_scan)
+                KugouQrLoginState.Scanned -> stateText = resources.getString(R.string.account_kugou_scanned)
                 KugouQrLoginState.Expired -> {
-                    stateText = activityContext.getString(R.string.account_qr_expired)
+                    stateText = resources.getString(R.string.account_qr_expired)
                     return@LaunchedEffect
                 }
                 is KugouQrLoginState.Authorized -> {
@@ -152,11 +154,11 @@ fun KugouLoginScreen(
                             playback = targetSlot == PlaybackAccountSlot.Playback,
                         )
                     }
-                    stateText = activityContext.getString(R.string.account_login_success)
+                    stateText = resources.getString(R.string.account_login_success)
                     onLoggedIn()
                     return@LaunchedEffect
                 }
-                is KugouQrLoginState.Unknown -> stateText = activityContext.getString(R.string.account_kugou_waiting_status, state.status)
+                is KugouQrLoginState.Unknown -> stateText = resources.getString(R.string.account_kugou_waiting_status, state.status)
             }
         }
     }
@@ -221,7 +223,7 @@ fun KugouLoginScreen(
                         textAlign = TextAlign.Center,
                     )
                 }
-                if (stateText == activityContext.getString(R.string.account_qr_expired) || error != null) {
+                if (stateText == resources.getString(R.string.account_qr_expired) || error != null) {
                     Spacer(Modifier.size(18.dp))
                     Text(
                         text = stringResource(R.string.account_regenerate),

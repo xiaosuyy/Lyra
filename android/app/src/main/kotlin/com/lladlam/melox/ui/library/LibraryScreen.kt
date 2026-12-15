@@ -102,6 +102,7 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -2855,6 +2856,7 @@ internal fun MeloXProviderArtistDetailScreen(
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
+    val resources = LocalResources.current
     val capability = remember(artist.id.sourceId) {
         MeloXMusicProviders.create(context)[artist.id.sourceId] as? ArtistCapability
     }
@@ -2876,7 +2878,7 @@ internal fun MeloXProviderArtistDetailScreen(
         val reader = capability
         if (reader == null) {
             loading = false
-            errorMessage = context.getString(R.string.library_capability_missing, artist.id.sourceId.displayName)
+            errorMessage = resources.getString(R.string.library_capability_missing, artist.id.sourceId.displayName)
             return@LaunchedEffect
         }
         runCatching {

@@ -26,6 +26,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -89,6 +90,7 @@ fun ProviderSettingsHub(
     currentSourceId: com.lladlam.melox.core.music.model.SourceId = com.lladlam.melox.core.music.model.SourceId.fromBuiltIn(currentSource),
 ) {
     val context = LocalContext.current
+    val resources = LocalResources.current
     val accountManager = remember(neteaseSession) {
         ProviderAccountManager(context, neteaseSessionStore = neteaseSession)
     }
@@ -525,13 +527,13 @@ fun ProviderSettingsHub(
                                 .fold(
                                     onSuccess = {
                                         MeloXInlineMessage.success(
-                                            context.getString(R.string.provider_kugou_lite_daily_vip_done),
+                                            resources.getString(R.string.provider_kugou_lite_daily_vip_done),
                                         )
                                     },
                                     onFailure = {
                                         MeloXInlineMessage.error(
                                             it.message
-                                                ?: context.getString(R.string.provider_kugou_lite_daily_vip_failed),
+                                                ?: resources.getString(R.string.provider_kugou_lite_daily_vip_failed),
                                         )
                                     },
                                 )

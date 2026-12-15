@@ -12,6 +12,10 @@ import androidx.media3.common.util.UnstableApi;
 public final class PlatformLyricsSessionAccess {
     private PlatformLyricsSessionAccess() {}
 
+    // Intentional same-package bridge: this class lives in androidx.media3.session
+    // precisely so the restricted legacy-session accessor is reachable; the
+    // platform session is only read for player-owned lyric metadata.
+    @android.annotation.SuppressLint("RestrictedApi")
     public static android.media.session.MediaSession get(MediaSession session) {
         return (android.media.session.MediaSession) session.getImpl()
                 .getMediaSessionLegacyStub().getSessionCompat().getMediaSession();

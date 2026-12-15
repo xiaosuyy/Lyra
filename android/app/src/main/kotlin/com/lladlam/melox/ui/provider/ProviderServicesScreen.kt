@@ -48,6 +48,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import com.lladlam.melox.R
 import com.lladlam.melox.core.account.NeteaseSessionStore
@@ -106,6 +107,7 @@ fun ProviderServicesScreen(
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
+    val resources = LocalResources.current
     val sourceRevision by MusicProviderSelectionStore.changes.collectAsStateWithLifecycle()
     val selectedId = remember(sourceRevision) { MusicProviderSelectionStore.selectedSourceId(context) }
     val accountManager = remember(neteaseSession) {
@@ -164,13 +166,13 @@ fun ProviderServicesScreen(
                 .onSuccess { records ->
                     localTrackCount = records.size
                     localScanMessage = MeloXInlineMessage.success(
-                        context.getString(R.string.provider_scanned_count, records.size),
+                        resources.getString(R.string.provider_scanned_count, records.size),
                     )
                     localStateRevision++
                 }
                 .onFailure {
                     localScanMessage = MeloXInlineMessage.error(
-                        it.meloXUserMessage(context.getString(R.string.provider_scan_failed)),
+                        it.meloXUserMessage(resources.getString(R.string.provider_scan_failed)),
                     )
                 }
             localScanBusy = false
@@ -187,7 +189,7 @@ fun ProviderServicesScreen(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
         if (granted) scanLocalMusic() else localScanMessage = MeloXInlineMessage.error(
-            context.getString(R.string.provider_audio_permission),
+            resources.getString(R.string.provider_audio_permission),
         )
     }
     val localTreeLauncher = rememberLauncherForActivityResult(
@@ -199,7 +201,7 @@ fun ProviderServicesScreen(
             localRepository.addScanRoot(LocalScanRoot(uri.toString(), flags))
         }.onFailure {
             localScanMessage = MeloXInlineMessage.error(
-                it.meloXUserMessage(context.getString(R.string.provider_folder_auth_failed)),
+                it.meloXUserMessage(resources.getString(R.string.provider_folder_auth_failed)),
             )
         }
         if (saved.isSuccess) scanLocalMusic()
@@ -246,23 +248,23 @@ fun ProviderServicesScreen(
                                 out.write(buffer, 0, count)
                             }
                             out.toByteArray()
-                        } ?: error(context.getString(R.string.provider_source_unreadable))
+                        } ?: error(resources.getString(R.string.provider_source_unreadable))
                         bytes.toString(Charsets.UTF_8)
                     }
                     withContext(Dispatchers.IO) { LxUserSourceStore.import(context, script) }
                 }.onSuccess {
                     imported++
                 }.onFailure {
-                    failures += context.getString(R.string.provider_file_import_failed, index + 1, it.meloXUserMessage(context.getString(R.string.provider_import_generic_failed)))
+                    failures += resources.getString(R.string.provider_file_import_failed, index + 1, it.meloXUserMessage(resources.getString(R.string.provider_import_generic_failed)))
                 }
             }
             lxSources = LxUserSourceStore.list(context)
             lxImportMessage = when {
                 failures.isEmpty() -> MeloXInlineMessage.success(
-                    context.getString(R.string.provider_imported_count, imported),
+                    resources.getString(R.string.provider_imported_count, imported),
                 )
                 imported > 0 -> MeloXInlineMessage.error(
-                    context.getString(
+                    resources.getString(
                         R.string.provider_imported_partial,
                         imported,
                         failures.size,
@@ -709,7 +711,7 @@ fun ProviderServicesScreen(
                             runCatching {
                                 // Script import is code download: HTTPS only,
                                 // never cleartext HTTP.
-                                require(url.startsWith("https://", ignoreCase = true)) { context.getString(R.string.provider_invalid_http) }
+                                require(url.startsWith("https://", ignoreCase = true)) { resources.getString(R.string.provider_invalid_http) }
                                 val script = withContext(Dispatchers.IO) {
                                     val request = okhttp3.Request.Builder().url(url).build()
                                     // Public-only DNS guard: an import URL must
@@ -720,7 +722,7 @@ fun ProviderServicesScreen(
                                         // a code download.
                                         .followSslRedirects(false).build()
                                     client.newCall(request).execute().use { response ->
-                                        if (!response.isSuccessful) error(context.getString(R.string.provider_download_failed, response.code))
+                                        if (!response.isSuccessful) error(resources.getString(R.string.provider_download_failed, response.code))
                                         require(response.body.contentLength() <= LxUserSourceStore.MaxScriptBytes &&
                                             !response.body.source().request(LxUserSourceStore.MaxScriptBytes + 1)) {
                                             "音乐源脚本过大（最大 9 MB）"
@@ -737,7 +739,7 @@ fun ProviderServicesScreen(
                             }.onFailure {
                                 lxImportBusy = false
                                 lxImportMessage = MeloXInlineMessage.error(
-                                    it.meloXUserMessage(context.getString(R.string.provider_import_failed)),
+                                    it.meloXUserMessage(resources.getString(R.string.provider_import_failed)),
                                 )
                             }
                         }
@@ -791,8 +793,8 @@ fun ProviderServicesScreen(
                         val requestTrust = jellyfinTrustServer
                         scope.launch {
                             runCatching {
-                                require(requestUrl.startsWith("http://") || requestUrl.startsWith("https://")) { context.getString(R.string.provider_invalid_server) }
-                                require(requestUser.isNotBlank()) { context.getString(R.string.provider_username_required) }
+                                require(requestUrl.startsWith("http://") || requestUrl.startsWith("https://")) { resources.getString(R.string.provider_invalid_server) }
+                                require(requestUser.isNotBlank()) { resources.getString(R.string.provider_username_required) }
                                 withContext(Dispatchers.IO) {
                                     JellyfinApiClient(
                                         com.lladlam.melox.core.network.MeloXHttpClient.shared,
@@ -803,7 +805,7 @@ fun ProviderServicesScreen(
                                         .also { JellyfinSessionStore.write(context, it) }
                                 }
                             }.onSuccess { jellyfinPassword = ""; jellyfinBusy = false; loginRevision++; showJellyfinDialog = false }
-                                .onFailure { jellyfinBusy = false; jellyfinError = it.meloXUserMessage(context.getString(R.string.provider_jellyfin_failed)) }
+                                .onFailure { jellyfinBusy = false; jellyfinError = it.meloXUserMessage(resources.getString(R.string.provider_jellyfin_failed)) }
                         }
     }
     MeloXGlassDialog(

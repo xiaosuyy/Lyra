@@ -289,7 +289,7 @@
     <string name="account_waiting_scan">スキャンを待っています…</string>
     <string name="account_kugou_scanned">スキャン済みです。Kugou Music で確認してください。</string>
     <string name="account_qr_expired">QRコードの有効期限が切れました</string>
-    <string name="account_kugou_waiting_status">Kugou Music の確認を待っています（%1$s）</string>
+    <string name="account_kugou_waiting_status">Kugou Music の確認を待っています（%1$d）</string>
     <string name="account_login_kugou">Kugou Music にサインイン</string>
     <string name="account_kugou_qr">Kugou Music のサインイン用QRコード</string>
     <string name="account_regenerate">再生成</string>

@@ -2861,7 +2861,7 @@ private fun DiscoveryCollectionDetail(
 
     tracks?.let { values ->
         val ranking = (collection as DiscoveryCollection.ProviderRanking).ranking
-                MeloXUnifiedSongListDetailScreen(
+        MeloXUnifiedSongListDetailScreen(
                     playlist = NeteasePlaylistSummary(
                         id = ranking.id.hashCode().toLong(),
                         name = collection.title,

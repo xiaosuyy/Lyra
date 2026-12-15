@@ -61,6 +61,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
@@ -125,6 +126,7 @@ fun NeteaseQrLoginScreen(
     targetSlot: PlaybackAccountSlot = PlaybackAccountSlot.Main,
 ) {
     val activityContext = LocalContext.current
+    val resources = LocalResources.current
     val context = activityContext.applicationContext
     val scope = rememberCoroutineScope()
     NeteaseQrDiag.install(context)
@@ -200,11 +202,11 @@ fun NeteaseQrLoginScreen(
                 withContext(Dispatchers.IO) { saveNeteaseQrToGallery(context, content) }
             }.onSuccess {
                 actionFailed = false
-                actionMessage = activityContext.getString(R.string.account_netease_qr_saved)
+                actionMessage = resources.getString(R.string.account_netease_qr_saved)
             }.onFailure { failure ->
                 actionFailed = true
                 actionMessage = failure.message
-                    ?: activityContext.getString(R.string.account_netease_qr_save_failed)
+                    ?: resources.getString(R.string.account_netease_qr_save_failed)
             }
             saving = false
         }
@@ -288,7 +290,7 @@ fun NeteaseQrLoginScreen(
             saveCurrentQr()
         } else {
             actionFailed = true
-            actionMessage = activityContext.getString(R.string.account_storage_denied)
+            actionMessage = resources.getString(R.string.account_storage_denied)
         }
     }
 
@@ -338,7 +340,7 @@ fun NeteaseQrLoginScreen(
                         escalateUa()
                         return@LaunchedEffect
                     }
-                    error = activityContext.getString(R.string.account_netease_qr_prepare_failed)
+                    error = resources.getString(R.string.account_netease_qr_prepare_failed)
                     return@LaunchedEffect
                 }
             }
@@ -363,7 +365,7 @@ fun NeteaseQrLoginScreen(
                 if (qrSession?.key != key) break // 已被刷新/取消
                 if (System.currentTimeMillis() > pollDeadline) {
                     NeteaseQrDiag.log("pollDeadline", "key=${key.take(8)}…")
-                    error = activityContext.getString(R.string.account_netease_qr_expired)
+                    error = resources.getString(R.string.account_netease_qr_expired)
                     return@LaunchedEffect
                 }
 
@@ -386,7 +388,7 @@ fun NeteaseQrLoginScreen(
                             "watchdogExhausted",
                             "trips=$watchdogTrips riskCooldown=${inRiskCooldown()}",
                         )
-                        error = activityContext.getString(R.string.account_netease_qr_prepare_failed)
+                        error = resources.getString(R.string.account_netease_qr_prepare_failed)
                         return@LaunchedEffect
                     }
                     watchdogTrips += 1
@@ -403,7 +405,7 @@ fun NeteaseQrLoginScreen(
                 NeteaseQrDiag.log("poll", "code=${snap.code} ${snap.probe}")
                 when (snap.code) {
                     0, 801 -> stateText = waitingText
-                    802 -> stateText = activityContext.getString(
+                    802 -> stateText = resources.getString(
                         R.string.account_qr_scanned_confirm,
                         netEaseName,
                     )
@@ -414,7 +416,7 @@ fun NeteaseQrLoginScreen(
                         // 这是把账号推进「24 小时冷却」最可能的一条路径 ——
                         // 比连点刷新严重得多，因为它不需要用户做任何事。
                         NeteaseQrDiag.log("expired", "key=${key.take(8)}…")
-                        error = activityContext.getString(R.string.account_netease_qr_expired)
+                        error = resources.getString(R.string.account_netease_qr_expired)
                         return@LaunchedEffect
                     }
                     803 -> {
@@ -463,7 +465,7 @@ fun NeteaseQrLoginScreen(
                             "code=${snap.code} stage=${snap.stage} err=${snap.err.take(160)}",
                         )
                         lastRiskAt.set(System.currentTimeMillis())
-                        error = activityContext.getString(R.string.account_netease_qr_risk_controlled)
+                        error = resources.getString(R.string.account_netease_qr_risk_controlled)
                         return@LaunchedEffect
                     }
                 }

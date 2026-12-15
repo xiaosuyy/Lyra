@@ -1,6 +1,7 @@
 package com.lladlam.melox.lan
 
 import android.content.Context
+import androidx.media3.common.util.UnstableApi
 import android.util.Log
 import java.util.concurrent.CopyOnWriteArraySet
 import androidx.compose.runtime.getValue
@@ -18,6 +19,7 @@ import org.json.JSONObject
  * Process-wide LAN hub. The playback service attaches the host implementation
  * and owns the server; UI code only needs this object.
  */
+@OptIn(UnstableApi::class)
 internal object MeloXLanRuntime {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     @Volatile private var host: MeloXLanHost? = null

@@ -39,6 +39,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -64,6 +65,7 @@ fun NeteaseLoginScreen(
     targetSlot: PlaybackAccountSlot = PlaybackAccountSlot.Main,
 ) {
     val activityContext = LocalContext.current
+    val resources = LocalResources.current
     val context = activityContext.applicationContext
     val phoneAuthClient = remember { NeteasePhoneAuthClient() }
     var useWebLogin by remember { mutableStateOf(false) }
@@ -120,7 +122,7 @@ fun NeteaseLoginScreen(
                     return@LaunchedEffect
                 }
                 verificationError = result.exceptionOrNull()?.message
-                    ?: activityContext.getString(R.string.account_login_verify_failed)
+                    ?: resources.getString(R.string.account_login_verify_failed)
                 handledCookie = null
             }
             delay(500)

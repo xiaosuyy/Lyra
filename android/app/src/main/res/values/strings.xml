@@ -408,7 +408,7 @@
     <string name="account_waiting_scan">Waiting for a scan…</string>
     <string name="account_kugou_scanned">Scanned. Confirm in Kugou Music.</string>
     <string name="account_qr_expired">QR code expired</string>
-    <string name="account_kugou_waiting_status">Waiting for Kugou Music to confirm (%1$s)</string>
+    <string name="account_kugou_waiting_status">Waiting for Kugou Music to confirm (%1$d)</string>
     <string name="account_login_kugou">Sign in to Kugou Music</string>
     <string name="account_kugou_qr">Kugou Music sign-in QR code</string>
     <string name="account_regenerate">Generate again</string>

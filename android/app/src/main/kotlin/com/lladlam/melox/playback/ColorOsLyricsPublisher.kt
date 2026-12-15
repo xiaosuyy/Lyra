@@ -12,6 +12,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Parcel
 import android.util.Log
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.MediaSession
 import androidx.media3.session.PlatformLyricsSessionAccess
 import com.lladlam.melox.R
@@ -26,6 +27,8 @@ private const val MAX_METADATA_BYTES = 512 * 1024
  * Publishes a `lyricInfo` JSON payload on the platform MediaSession so ColorOS
  * lockscreen lyrics can render. Ported from Mei_MeloX_Android.
  */
+@UnstableApi
+@OptIn(UnstableApi::class)
 internal class ColorOsLyricsPublisher(
     context: Context,
     session: MediaSession,

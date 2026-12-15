@@ -20,7 +20,12 @@
     <issue id="StringFormatInvalid" severity="error" />
 
     <!-- Security checks stay errors; opt-in exceptions are site-local. -->
-    <issue id="TrustAllX509TrustManager" severity="error" />
+    <!-- Error for our code; the one finding inside the commons-net
+         dependency jar (transitive, unused FTPS trust manager) is
+         path-ignored only, so any new site in app code still fails. -->
+    <issue id="TrustAllX509TrustManager" severity="error">
+        <ignore path=".*commons-net.*\.jar" />
+    </issue>
     <issue id="AllowAllHostnameVerifier" severity="error" />
     <issue id="MissingPermission" severity="error" />
     <issue id="NewApi" severity="error" />

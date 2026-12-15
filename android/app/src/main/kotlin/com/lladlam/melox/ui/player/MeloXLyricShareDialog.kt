@@ -32,6 +32,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import com.lladlam.melox.R
 import androidx.compose.ui.text.font.FontWeight
@@ -54,6 +55,7 @@ internal fun MeloXLyricShareDialog(
     visible: Boolean = true,
 ) {
     val context = LocalContext.current
+    val resources = LocalResources.current
     val foreground = MaterialTheme.colorScheme.onSurface
     val surfaceForeground = MaterialTheme.colorScheme.onSurface
     val scope = rememberCoroutineScope()
@@ -133,13 +135,13 @@ internal fun MeloXLyricShareDialog(
                         append(chosen.joinToString("\n") { it.text })
                         append("\n——《${state.title}》 · ${state.artist}")
                     }
-                    context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text), context.getString(R.string.lyric_share_title)))
+                    context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text), resources.getString(R.string.lyric_share_title)))
                 }
                 ShareButton(if (generating) stringResource(R.string.lyric_share_generating) else stringResource(R.string.lyric_share_image), Modifier.weight(1f), selected.isNotEmpty() && !generating, prominent = true) {
                     generating = true; error = null
                     scope.launch {
                         runCatching { shareLyricImage(context, state, selected.sorted().mapNotNull(lines::getOrNull)) }
-                            .onFailure { error = it.meloXUserMessage(context.getString(R.string.lyric_share_image_failed)) }
+                            .onFailure { error = it.meloXUserMessage(resources.getString(R.string.lyric_share_image_failed)) }
                         generating = false
                     }
                 }

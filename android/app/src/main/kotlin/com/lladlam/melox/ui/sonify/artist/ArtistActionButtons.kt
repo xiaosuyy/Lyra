@@ -46,6 +46,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -282,6 +283,7 @@ internal fun ArtistPlayButton(
     onClick: () -> Unit
 ) {
     val context = LocalContext.current
+    val resources = LocalResources.current
     Box(
         modifier = Modifier
             .size(64.dp)
@@ -305,7 +307,7 @@ internal fun ArtistPlayButton(
                 drawPath(button, color = contentColor)
             }
             .circleEdgeLight(contentColor.copy(alpha = 0.8f), 0.15.dp, 0.5.dp)
-            .semantics { contentDescription = context.getString(R.string.artist_play) }
+            .semantics { contentDescription = resources.getString(R.string.artist_play) }
             .alpha(if (enabled) 1f else 0.45f)
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
     )

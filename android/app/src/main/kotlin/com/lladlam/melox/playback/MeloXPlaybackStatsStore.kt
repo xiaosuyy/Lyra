@@ -99,8 +99,8 @@ object MeloXPlaybackStatsStore {
                 durationMs = durationMs.takeIf { it > 0L } ?: existing?.durationMs ?: 0L,
             ),
         ) + tracks)
-            .sortedByDescending { it.lastPlayedAt }
-            .take(MaxTrackStats)
+        .sortedByDescending { it.lastPlayedAt }
+        .take(MaxTrackStats)
             writeTracks(app, updated)
 
             val buckets = readBuckets(app).toMutableList()

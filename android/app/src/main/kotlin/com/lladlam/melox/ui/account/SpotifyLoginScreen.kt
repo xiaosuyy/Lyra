@@ -28,6 +28,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -47,6 +48,7 @@ import kotlinx.coroutines.launch
 @Composable
 fun SpotifyLoginScreen(onDismiss: () -> Unit, onLoggedIn: () -> Unit) {
     val activityContext = LocalContext.current
+    val resources = LocalResources.current
     val context = activityContext.applicationContext
     var error by remember { mutableStateOf<String?>(null) }
     var authorizing by remember { mutableStateOf(false) }
@@ -144,7 +146,7 @@ fun SpotifyLoginScreen(onDismiss: () -> Unit, onLoggedIn: () -> Unit) {
                         onLoggedIn()
                     }.onFailure {
                         authorizing = false
-                        error = it.meloXUserMessage(activityContext.getString(R.string.account_spotify_auth_failed))
+                        error = it.meloXUserMessage(resources.getString(R.string.account_spotify_auth_failed))
                     }
                 }
             },

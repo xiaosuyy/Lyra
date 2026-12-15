@@ -2,6 +2,7 @@ package com.lladlam.melox.lan
 
 import android.net.Uri
 import androidx.media3.common.C
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.BaseDataSource
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
@@ -21,6 +22,8 @@ import java.net.Socket
  * socket instead of the platform HTTP client. Non-relay URIs are forwarded to
  * the normal cached/resolving source.
  */
+@UnstableApi
+@OptIn(UnstableApi::class)
 internal class MeloXLanRelayDataSource(
     private val fallback: DataSource,
 ) : BaseDataSource(true) {
@@ -283,6 +286,8 @@ internal class MeloXLanRelayDataSource(
         }
     }
 
+    @UnstableApi
+    @OptIn(UnstableApi::class)
     class Factory(private val fallback: DataSource.Factory) : DataSource.Factory {
         override fun createDataSource(): DataSource = MeloXLanRelayDataSource(fallback.createDataSource())
     }
@@ -311,6 +316,7 @@ internal fun resolveLanRelayAddresses(host: String): List<java.net.InetAddress> 
  * barrier does not wait on a cold resolve+connect. Bytes live only in
  * memory, keyed by relay token + song id, and are consumed once.
  */
+@OptIn(UnstableApi::class)
 internal object MeloXLanRelayPrefixCache {
     private const val MAX_PREFIX_BYTES = 1024 * 1024
 

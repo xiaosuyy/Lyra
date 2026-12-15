@@ -32,6 +32,7 @@ import kotlinx.coroutines.launch
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -59,6 +60,7 @@ fun AppleMusicLoginScreen(
     onLoggedIn: () -> Unit,
 ) {
     val activityContext = LocalContext.current
+    val resources = LocalResources.current
     val context = activityContext.applicationContext
     val initial = remember { AppleMusicSessionStore.read(context) }
     var developerToken by remember { mutableStateOf(initial.developerToken) }
@@ -75,7 +77,7 @@ fun AppleMusicLoginScreen(
     ) { result ->
         val token = AppleMusicSdkBridge.extractMusicUserToken(result.data)?.trim()
         if (token.isNullOrBlank()) {
-            error = activityContext.getString(R.string.account_apple_no_token)
+            error = resources.getString(R.string.account_apple_no_token)
         } else {
             AppleMusicSessionStore.write(
                 context, developerToken.trim(), token, storefront.trim(),
@@ -143,9 +145,9 @@ fun AppleMusicLoginScreen(
                 }
                 if (intent == null) {
                     error = if (developerToken.isBlank()) {
-                        activityContext.getString(R.string.account_developer_token_required)
+                        resources.getString(R.string.account_developer_token_required)
                     } else {
-                        activityContext.getString(R.string.account_apple_sdk_missing)
+                        resources.getString(R.string.account_apple_sdk_missing)
                     }
                 } else {
                     officialAuthLauncher.launch(intent)
@@ -169,7 +171,7 @@ fun AppleMusicLoginScreen(
                 val userToken = musicUserToken.trim()
                 val sf = storefront.trim()
                 if (devToken.isBlank()) {
-                    error = activityContext.getString(R.string.account_developer_token_required)
+                    error = resources.getString(R.string.account_developer_token_required)
                 } else if (userToken.isBlank()) {
                     // A catalog probe cannot verify a missing user token;
                     // do not save/mark verified without one.

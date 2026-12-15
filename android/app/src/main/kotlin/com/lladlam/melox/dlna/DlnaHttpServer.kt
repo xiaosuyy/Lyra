@@ -2,6 +2,7 @@ package com.lladlam.melox.dlna
 
 import android.content.Context
 import android.net.Uri
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
 import com.lladlam.melox.core.network.BoundedLineResult
@@ -31,7 +32,7 @@ private const val MAX_DLNA_HEADER_BYTES = 16 * 1024
 private const val MAX_ARTWORK_BYTES = 4L * 1024 * 1024
 
 
-@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+@OptIn(UnstableApi::class)
 internal class DlnaHttpServer(
     private val context: Context, private val scope: CoroutineScope,
     private val source: DlnaMediaSource, private val peer: InetAddress,

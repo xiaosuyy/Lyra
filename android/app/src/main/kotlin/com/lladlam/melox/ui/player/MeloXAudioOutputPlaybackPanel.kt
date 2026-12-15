@@ -16,7 +16,6 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
@@ -335,7 +334,7 @@ private fun OutputPanelSlider(
     val valueState = rememberUpdatedState(value)
     // ★ 统一「按压放大 + 相对拖动」（与播放页进度条 / 音量条同一份交互状态）。
     val gesture = rememberMeloXRelativeSliderGesture()
-    BoxWithConstraints(
+    Box(
         Modifier.fillMaxWidth().height(32.dp)
             .meloXRelativeSliderPress(gesture, enabled)
             .semantics {

@@ -45,6 +45,7 @@ import com.lladlam.melox.R
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import androidx.media3.session.SessionCommand
+import androidx.media3.session.SessionError
 import androidx.media3.session.SessionResult
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
@@ -4805,11 +4806,11 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
 
     private fun handleNotificationAction(action: MeloXNotificationAction): ListenableFuture<SessionResult> = when (action) {
         MeloXNotificationAction.None -> Futures.immediateFuture(
-            SessionResult(SessionResult.RESULT_ERROR_NOT_SUPPORTED),
+            SessionResult(SessionError.ERROR_NOT_SUPPORTED),
         )
         MeloXNotificationAction.PlayMode -> {
             if (player?.currentMediaItem == null) {
-                Futures.immediateFuture(SessionResult(SessionResult.RESULT_ERROR_INVALID_STATE))
+                Futures.immediateFuture(SessionResult(SessionError.ERROR_INVALID_STATE))
             } else {
                 switchPlayModeCycle()
                 Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
@@ -4825,7 +4826,7 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
             val success = player?.currentMediaItem != null && requestFloatingLyricsPip()
             Futures.immediateFuture(
                 SessionResult(
-                    if (success) SessionResult.RESULT_SUCCESS else SessionResult.RESULT_ERROR_INVALID_STATE,
+                    if (success) SessionResult.RESULT_SUCCESS else SessionError.ERROR_INVALID_STATE,
                 ),
             )
         }
