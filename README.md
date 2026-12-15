@@ -39,7 +39,7 @@ The **Windows** and **Linux** editions are in their final verification stage. If
 - Recognition and lyrics: Bilibili title cleanup, two random audio-file fingerprint segments with 9-second retry, persisted recognition IDs, optional MediaProjection system-audio recognition, and a launcher shortcut.
 - Fixes: predictive-back fullscreen flash, tab-order alignment, default launch page, Messages crash, and Japanese copy shortened using Gramophone terminology.
 
-- Download and full notes: [GitHub Releases](https://github.com/MeloX-Third/MeloX-Android/releases/tag/0.7.5)
+- Download and full notes: [GitHub Releases](https://github.com/xiaosuyy/Lyra/releases/tag/1.2.0)
 - Version history: [CHANGELOG.md](CHANGELOG.md)
 - This release: [docs/releases/0.7.5.md](docs/releases/0.7.5.md)
 

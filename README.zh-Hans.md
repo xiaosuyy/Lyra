@@ -39,7 +39,7 @@
 - 识别与歌词：B站标题拆解、音频文件两段随机识别与 9 秒重试、识别 ID 持久化、录屏授权后的系统音频识别、桌面快捷方式。
 - 修复：预测式返回闪回全屏、标签栏排序错位、默认启动页、私信崩溃；日文翻译按 Gramophone 风格精简。
 
-- 下载与完整更新日志：[GitHub Releases](https://github.com/MeloX-Third/MeloX-Android/releases/tag/0.7.5)
+- 下载与完整更新日志：[GitHub Releases](https://github.com/xiaosuyy/Lyra/releases/tag/1.2.0)
 - 版本历史：[CHANGELOG.md](CHANGELOG.md)
 - 本次版本说明：[docs/releases/0.7.5.md](docs/releases/0.7.5.md)
 
