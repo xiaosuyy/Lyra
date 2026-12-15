@@ -204,7 +204,14 @@ jobs:
             -PmeloxVersionName="$RELEASE_VERSION" \
             -PmeloxVersionCode="$VERSION_CODE" \
             -PmeloxUpdateRepo=xiaosuyy/Lyra \
-            -PmeloxUpdateCheckIntervalMs=0
+            -PmeloxUpdateCheckIntervalMs=0 || {
+              echo '--- lint error categories ---'
+              grep -E 'Error:' app/build/reports/lint-results-release.txt 2>/dev/null \
+                | grep -oE '\[[A-Za-z]+\]$' | sort | uniq -c | sort -rn | head -40 || true
+              echo '--- lint errors (first 300) ---'
+              grep -E 'Error:' app/build/reports/lint-results-release.txt 2>/dev/null | head -300 || true
+              exit 1
+            }
 
       # Signing passwords travel via environment variables (read by
       # app/build.gradle.kts), never as -P arguments on the command line.
