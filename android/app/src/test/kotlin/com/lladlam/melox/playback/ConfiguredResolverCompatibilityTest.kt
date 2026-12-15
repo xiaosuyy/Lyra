@@ -13,7 +13,8 @@ class ConfiguredResolverCompatibilityTest {
     @Test fun configuredApiExpiryDoesNotDependOnReportedQualityFields() {
         for (label in listOf("Meting", "CHKSZ", "UNM")) {
             val result = ThirdPartyTrack("https://audio.test/song", sourceLabel = label)
-            assertEquals(130_000L, result.configuredResolverExpiry(10_000L))
+            // ResolverUrlTtlMs = 600_000 (raised from 120_000).
+            assertEquals(610_000L, result.configuredResolverExpiry(10_000L))
             assertNull(result.sourceQuality)
             assertNull(result.actualQuality)
         }

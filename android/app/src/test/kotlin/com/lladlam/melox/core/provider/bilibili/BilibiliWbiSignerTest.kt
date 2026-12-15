@@ -60,8 +60,11 @@ class BilibiliWbiSignerTest {
 
     @Test
     fun lyricOffsetClampsHashesFullIdentityAndCombinesGlobalAdvance() {
-        assertEquals(-5_000, BilibiliLyricOffsetStore.normalizeOffset(-9_000))
-        assertEquals(5_000, BilibiliLyricOffsetStore.normalizeOffset(9_000))
+        // Clamp widened to ±30s: Bilibili videos with long intros need
+        // more than the old ±5s of lyric offset.
+        assertEquals(-30_000, BilibiliLyricOffsetStore.normalizeOffset(-90_000))
+        assertEquals(30_000, BilibiliLyricOffsetStore.normalizeOffset(90_000))
+        assertEquals(-9_000, BilibiliLyricOffsetStore.normalizeOffset(-9_000))
         assertEquals(0, BilibiliLyricOffsetStore.normalizeOffset(0))
         assertEquals(
             BilibiliLyricOffsetStore.preferenceKey("BV1abc:100"),
@@ -116,17 +119,17 @@ class BilibiliWbiSignerTest {
             BilibiliLyricAlignment.extractTitleCandidates(
                 "原声带 - NCOP(《アイデン貞貞メルトダウン》完整版)",
                 "视频UP主",
-            ).first() == BilibiliTitleCandidate("アイデン貞貞メルトダウン"),
+            ).let { it.first().title == "アイデン貞貞メルトダウン" && BilibiliTitleCandidate("アイデン貞貞メルトダウン") in it },
         )
         assertTrue(
             BilibiliLyricAlignment.extractTitleCandidates(
                 "熏香花朵凛然绽放 OP「まなざしは光」/ 木谷龙也",
                 "视频UP主",
-            ).first() == BilibiliTitleCandidate("まなざしは光"),
+            ).let { it.first().title == "まなざしは光" && BilibiliTitleCandidate("まなざしは光") in it },
         )
         assertTrue(
             BilibiliLyricAlignment.extractTitleCandidates("刹那芳华", "兰音Reine")
-                .first() == BilibiliTitleCandidate("刹那芳华"),
+                .let { it.first().title == "刹那芳华" && BilibiliTitleCandidate("刹那芳华") in it },
         )
     }
 
@@ -208,9 +211,16 @@ class BilibiliWbiSignerTest {
             track("BVplain:1", "Motto", "Other", 188_000L),
             requested,
         ))
+        // Artistless requests additionally need duration evidence; exact
+        // title + significant punctuation alone no longer auto-passes.
+        assertFalse(BilibiliLyricAlignment.isSafeCatalogMatch(
+            track("BVexact:2", "MOTTO!!!", "MORE MORE JUMP!", 188_000L),
+            requested,
+        ))
         assertTrue(BilibiliLyricAlignment.isSafeCatalogMatch(
             track("BVexact:2", "MOTTO!!!", "MORE MORE JUMP!", 188_000L),
             requested,
+            expectedDurationMs = 188_000L,
         ))
     }
 

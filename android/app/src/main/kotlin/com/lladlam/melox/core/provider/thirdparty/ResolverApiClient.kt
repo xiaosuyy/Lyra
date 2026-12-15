@@ -67,11 +67,20 @@ internal class ResolverApiClient(
             val origin = request.tag(String::class.java)
             if (origin != null) {
                 val originUrl = origin.toHttpUrlOrNull()
-                val sameHost = originUrl?.host == request.url.host
+                // The restricted media client rewrites cleartext hosts to a
+                // synthetic alias before network interceptors run; judge the
+                // real destination it tagged, not the alias (comparing the
+                // alias against the origin made every cleartext request —
+                // including the initial same-host one — look like a
+                // cross-host redirect into unresolvable space).
+                val realUrl = request.tag(
+                    com.lladlam.melox.core.network.RestrictedHttpClient.RealUrlTag::class.java,
+                )?.url ?: request.url
+                val sameHost = originUrl?.host == realUrl.host
                 if (!sameHost) {
                     val guard = com.lladlam.melox.core.network.SsrfGuard
                     if (!guard.isAllowedResolvingUrl(
-                            request.url.toString(),
+                            realUrl.toString(),
                             com.lladlam.melox.core.network.SsrfGuard.Policy.PublicOnly)) {
                         throw IOException("resolver redirect to non-public host blocked")
                     }

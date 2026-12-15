@@ -124,7 +124,8 @@ class QishuiProviderTest {
         }.build()
         val api = QishuiApiClient({ session }, client)
         val qr = api.createQr()
-        assertEquals("https://bff-pc.qishui.com/light/invoke/scan_login?token=qr-token&os=Windows&computer_name=MeloX", qr.link)
+        // Unit-test Build.MODEL is empty, so the fallback name is the Lyra brand.
+        assertEquals("https://bff-pc.qishui.com/light/invoke/scan_login?token=qr-token&os=Windows&computer_name=Lyra", qr.link)
         assertEquals("", qr.image)
         val authorized = api.pollQr(qr.token)
         assertEquals("confirmed", authorized.status)

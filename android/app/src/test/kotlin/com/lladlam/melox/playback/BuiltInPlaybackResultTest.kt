@@ -63,7 +63,7 @@ class BuiltInPlaybackResultTest {
                 calls++
                 ThirdPartyTrack("https://configured.test/audio.mp3", sourceLabel = "fixture")
             },
-        )))
+        ), validatePlaybackUrl = false)) // fake host; probing is production behaviour, not under test here
         val result = builtInPlaybackResult(true) { throw NeteasePlaybackUnavailableException("official unavailable") }
         assertEquals(PlaybackResolution.SubscriptionRequired, result)
         val resolved = chain.resolve(track, com.lladlam.melox.core.music.model.AudioQualityTier.High,

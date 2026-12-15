@@ -38,8 +38,16 @@ class MeloXMeiScreenMigrationTest {
         assertTrue(actions.contains("MeloXSongWikiActivity.launch(context, song)"))
         assertTrue(account.contains("MeloXGlassSegmentedControl"))
         assertTrue(account.contains("AccountHero"))
-        assertTrue(artist.contains("ArtistHero"))
-        assertTrue(artist.contains("LazyRow"))
+        // Artist page migrated to the shared Sonify ArtistDetail (hero
+        // reflection + LazyColumn); the route screen only wires data in.
+        assertTrue(artist.contains("import com.lladlam.melox.ui.sonify.artist.ArtistDetail"))
+        assertTrue(artist.contains("ArtistDetail("))
+        val artistDetail = File(
+            "src/main/kotlin/com/lladlam/melox/ui/sonify/artist/ArtistDetail.kt",
+        ).readText()
+        assertTrue(artistDetail.contains("fun ArtistDetail("))
+        assertTrue(artistDetail.contains("LazyColumn("))
+        assertTrue(artistDetail.contains("ArtistHeroBakeRecipeVersion"))
     }
 
     @Test
@@ -50,7 +58,8 @@ class MeloXMeiScreenMigrationTest {
         assertTrue(podcast.contains("initialPodcastId: Long? = null"))
         assertTrue(podcast.contains("PodcastCategoryButton"))
         assertTrue(podcast.contains("MeloXPinnedListPage("))
-        assertTrue(podcast.contains("PlaybackCommands.playQueue(context, songs, selected.id)"))
+        // Queue is rotated so playback starts at the tapped program.
+        assertTrue(podcast.contains("PlaybackCommands.playQueue(context, rotated, selected.id)"))
         assertTrue(activity.contains("MeloXPodcastScreen("))
     }
 

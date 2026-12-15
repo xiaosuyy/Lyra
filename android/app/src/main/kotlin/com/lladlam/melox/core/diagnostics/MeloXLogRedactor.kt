@@ -61,13 +61,21 @@ object MeloXLogRedactor {
     // Cookie:/Authorization:/Set-Cookie: headers and cookie=<redacted>
     // assignments: the value runs to end of line (cookies contain "; "),
     // but stops before a recognisable log tail (status=/code=/… or " | ")
-    // and at a closing quote/brace that ends a JSON/map dump.
-    private const val LOG_TAIL =
-        "(?=\\s+(?:status|code|result|error|elapsed|duration|took)\\s*[=:]|\\s+\\|\\s|[\"'\\n}]|$)"
+    // and at a closing brace that ends a JSON/map dump.
+    // Header values may contain quoted strings (Digest username="…",
+    // response="…"): consume quoted segments whole. The tail for these two
+    // patterns must not treat a quote as a stop either — a lazy value would
+    // halt right before username="…" and leak the rest. JSON-quoted forms
+    // are already redacted above, so over-eating past a stray quote here is
+    // the safe direction.
+    private const val HEADER_VALUE =
+        "(?:[^\"'\\n}]|\"(?:\\\\.|[^\"\\\\])*\"|'(?:\\\\.|[^'\\\\])*')*?"
+    private const val HEADER_TAIL =
+        "(?=\\s+(?:status|code|result|error|elapsed|duration|took)\\s*[=:]|\\s+\\|\\s|[\\n}]|$)"
 
     private val HeaderLine = Regex(
         "(?i)\\b((?:[A-Za-z0-9]+[_-])*(?:cookie|authorization)" +
-            "(?:[_-][A-Za-z0-9]+|(?-i:[A-Z])[A-Za-z0-9]*)?\\s*[:=]\\s*)[^\"'\\n}]*?$LOG_TAIL",
+            "(?:[_-][A-Za-z0-9]+|(?-i:[A-Z])[A-Za-z0-9]*)?\\s*[:=]\\s*)$HEADER_VALUE$HEADER_TAIL",
     )
 
     private val AuthScheme = Regex(
@@ -76,7 +84,7 @@ object MeloXLogRedactor {
 
     // Digest carries username/realm/nonce/response=… params; eat them all,
     // but keep a recognisable log tail.
-    private val DigestAuth = Regex("(?i)\\b(Digest)\\s+[^\\n}]*?$LOG_TAIL")
+    private val DigestAuth = Regex("(?i)\\b(Digest)\\s+$HEADER_VALUE$HEADER_TAIL")
 
     // melox:// links carry song id + title/artist in the query and
     // melox-lan:// relay URIs carry a bearer token; drop the lot.

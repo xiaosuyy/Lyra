@@ -520,7 +520,8 @@ class MeloXUpdateClient(
             .filter { it.optString("name").endsWith(".apk", ignoreCase = true) }
             .toList()
         if (candidates.isEmpty()) return null
-        for (abi in Build.SUPPORTED_ABIS) {
+        // orEmpty: SUPPORTED_ABIS is null in the mockable unit-test jar.
+        for (abi in Build.SUPPORTED_ABIS.orEmpty()) {
             val aliases = AbiAliases[abi] ?: listOf(abi)
             val matched = candidates.filter { asset ->
                 val name = asset.optString("name")

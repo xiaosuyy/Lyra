@@ -29,6 +29,15 @@ internal object RestrictedHttpClient {
     private const val ALIAS_DOMAIN = "media-http.melox.invalid"
 
     /**
+     * Tag set on every request this client's network interceptor forwards,
+     * carrying the pre-alias URL. Downstream network interceptors (added by
+     * callers wrapping this client) otherwise only see the synthetic alias
+     * host for cleartext requests and cannot tell a same-host hop from a
+     * cross-host redirect, nor SSRF-check the real destination.
+     */
+    internal class RealUrlTag(val url: HttpUrl)
+
+    /**
      * @param publicOnly when true, DNS answers containing a non-public
      * address are rejected at connect time (initial host and every redirect
      * hop). Used for LX script HTTP, which must never reach the LAN or
@@ -108,6 +117,7 @@ internal object RestrictedHttpClient {
                 val sameOrigin = origin?.matches(realUrl) == true
                 val hostHeader = origin?.customHost?.takeIf { sameOrigin } ?: realUrl.hostHeader()
                 val builder = request.newBuilder().header("Host", hostHeader)
+                    .tag(RealUrlTag::class.java, RealUrlTag(realUrl))
                 if (origin != null && !sameOrigin) {
                     request.headers.names().filter(::isSensitiveHeader).forEach(builder::removeHeader)
                 }

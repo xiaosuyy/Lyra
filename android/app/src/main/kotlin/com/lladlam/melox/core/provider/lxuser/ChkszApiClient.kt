@@ -263,12 +263,17 @@ class ChkszApiClient(
             .addNetworkInterceptor { chain ->
                 val request = chain.request()
                 val origin = request.tag(String::class.java)?.toHttpUrlOrNull()
-                if (origin == null || origin.host == request.url.host) {
+                // Judge the real destination, not the restricted client's
+                // synthetic cleartext alias host (see ResolverApiClient).
+                val realUrl = request.tag(
+                    com.lladlam.melox.core.network.RestrictedHttpClient.RealUrlTag::class.java,
+                )?.url ?: request.url
+                if (origin == null || origin.host == realUrl.host) {
                     chain.proceed(request)
                 } else {
                     val guard = com.lladlam.melox.core.network.SsrfGuard
                     if (!guard.isAllowedResolvingUrl(
-                            request.url.toString(),
+                            realUrl.toString(),
                             com.lladlam.melox.core.network.SsrfGuard.Policy.PublicOnly)) {
                         throw java.io.IOException("CHKSZ redirect to non-public host blocked")
                     }

@@ -83,18 +83,64 @@ internal object SsrfGuard {
             // IPv6 literal; drop any zone id, the address itself decides.
             return runCatching { InetAddress.getByName(normalized.substringBefore('%')) }.getOrNull()
         }
-        val parts = normalized.split('.')
-        val numeric = parts.all { part ->
+        if (!isNumericHost(normalized)) return null
+        return parseNumericIpv4(normalized)
+    }
+
+    /** True for inet_aton-style numeric hosts (dotted, short, decimal, hex, octal). */
+    private fun isNumericHost(normalized: String): Boolean =
+        normalized.split('.').all { part ->
             part.matches(Regex("0[xX][0-9a-fA-F]+")) || part.matches(Regex("[0-9]+"))
         }
-        if (!numeric) return null
-        return runCatching { InetAddress.getByName(normalized) }.getOrNull()
+
+    /**
+     * Parse a numeric IPv4 host with inet_aton semantics ourselves.
+     * [InetAddress.getByName] must not be trusted here: on the JVM it treats
+     * `2130706433` / `0x7f000001` / `127.1` as DNS names (lookup fails, the
+     * caller then waved the host through) and reads `0177.0.0.1` as decimal
+     * 177.0.0.1, while Android's resolver interprets all of them as
+     * 127.0.0.1. Returns null for out-of-range forms; callers must treat a
+     * numeric host that does not parse as blocked, never as a DNS name.
+     */
+    private fun parseNumericIpv4(normalized: String): InetAddress? {
+        val parts = normalized.split('.')
+        if (parts.size !in 1..4) return null
+        val values = parts.map { part ->
+            val value = when {
+                part.startsWith("0x") || part.startsWith("0X") ->
+                    part.drop(2).toLongOrNull(16)
+                part.length > 1 && part[0] == '0' -> part.toLongOrNull(8)
+                else -> part.toLongOrNull(10)
+            } ?: return null
+            if (value !in 0..0xFFFF_FFFFL) return null
+            value
+        }
+        // inet_aton: leading parts are single bytes, the last part fills
+        // every remaining byte (127.1 == 127.0.0.1, 2130706433 == 127.0.0.1).
+        if (values.dropLast(1).any { it > 255 }) return null
+        val tailBytes = 4 - (values.size - 1)
+        if (values.last() >= (1L shl (8 * tailBytes))) return null
+        val bytes = ByteArray(4)
+        values.dropLast(1).forEachIndexed { index, value -> bytes[index] = value.toByte() }
+        var tail = values.last()
+        for (index in 3 downTo values.size - 1) {
+            bytes[index] = (tail and 0xFF).toByte()
+            tail = tail shr 8
+        }
+        return runCatching { InetAddress.getByAddress(bytes) }.getOrNull()
     }
 
     /** Host-level literal/localhost check; DNS names pass and need a resolving check. */
     fun isAllowedLiteralHost(host: String?, policy: Policy): Boolean {
         if (host.isNullOrBlank() || isLocalhostName(host)) return false
-        val literal = literalAddress(host) ?: return true
+        val normalized = host.trim().removeSurrounding("[", "]").trimEnd('.')
+        val literal = literalAddress(host)
+        if (literal == null) {
+            // A numeric-looking host that failed to parse (overflow, bad
+            // octal, too many parts) is blocked, not waved through as a
+            // DNS name some resolver might still interpret as an address.
+            return ':' !in normalized && !isNumericHost(normalized)
+        }
         return isAllowedAddress(literal, policy)
     }
 

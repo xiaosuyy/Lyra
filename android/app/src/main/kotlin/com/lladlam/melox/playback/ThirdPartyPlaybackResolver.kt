@@ -372,16 +372,24 @@ class ThirdPartyPlaybackResolver private constructor(
                     if (!isPlayableUrl(rawResult.url)) continue
                     // Resolver-supplied Cookie/Authorization never travel over
                     // cleartext HTTP to the player either.
-                    val result = rawResult.copy(
-                        requestHeaders = com.lladlam.melox.core.network.SsrfGuard
-                            .stripSensitiveHeaders(rawResult.url, rawResult.requestHeaders),
-                    )
+                    val strippedHeaders = com.lladlam.melox.core.network.SsrfGuard
+                        .stripSensitiveHeaders(rawResult.url, rawResult.requestHeaders)
                     // A source that already probed this exact URL+headers
                     // (LX) is not probed a second time; if header stripping
                     // changed the request, the earlier probe no longer
                     // describes it and the race probes again.
-                    val alreadyProbed = result.probed &&
-                        result.requestHeaders == rawResult.requestHeaders
+                    val alreadyProbed = rawResult.probed &&
+                        strippedHeaders == rawResult.requestHeaders
+                    // Self-reported actualQuality is not proof (a resolver
+                    // claiming Lossless for a 128k stream must not beat a
+                    // known native tier). Only an already-probed result
+                    // (LX/plugin, tier measured from bytes) keeps its tier;
+                    // otherwise it is nulled here and the race probe may
+                    // re-prove a tier from total bytes/duration.
+                    val result = rawResult.copy(
+                        requestHeaders = strippedHeaders,
+                        actualQuality = if (alreadyProbed) rawResult.actualQuality else null,
+                    )
                     items += BatchItem(
                         racer, result,
                         needsProbe = validatePlaybackUrl && !alreadyProbed,

@@ -80,9 +80,9 @@ class ResolverApiClientTest {
             override fun source(): BufferedSource = throw AssertionError("Audio must not be read in resolver")
             override fun close() = Unit
         } }, requests))
-        assertEquals("https://resolver.test/api.php?server=netease&type=url&id=123&br=320&level=exhigh",
+        assertEquals("https://resolver.test/api.php?server=netease&type=url&source=netease&types=url&id=123&br=320&level=exhigh",
             api.resolve(settings, track, AudioQualityTier.High))
-        assertEquals("https://resolver.test/api.php?server=netease&type=url&id=123&br=320&level=exhigh",
+        assertEquals("https://resolver.test/api.php?server=netease&type=url&source=netease&types=url&id=123&br=320&level=exhigh",
             api.test(settings, track, AudioQualityTier.High).url)
         assertEquals(2, requests.get())
     }

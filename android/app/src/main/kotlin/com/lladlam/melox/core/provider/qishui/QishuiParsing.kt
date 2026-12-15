@@ -111,10 +111,16 @@ internal object QishuiParsing {
         // reliably turn them into clear streams.
         val modelEncrypted = text(model, "spade_a").isNotBlank() ||
             text(player, "spade_a").isNotBlank()
-        // Spade is per-variant: a model-level spade_a must not veto
-        // plaintext variants that carry no spade_a of their own.
+        // A model/player-level spade_a is the encryption key for the
+        // whole variant list: variants carry no spade_a of their own
+        // even when their bytes are encrypted, so its presence means
+        // there is no clear stream here at all. (Per-variant spade_a
+        // is also honoured below for payloads that do carry it.)
+        if (modelEncrypted) {
+            return AudioResult.Failed(AudioFailure.Encrypted)
+        }
         val clearVariants = variants.filter { text(it, "spade_a").isBlank() }
-        if (clearVariants.isEmpty() && (modelEncrypted || variants.isNotEmpty())) {
+        if (clearVariants.isEmpty() && variants.isNotEmpty()) {
             return AudioResult.Failed(AudioFailure.Encrypted)
         }
         val candidates = clearVariants.mapNotNull { variant ->

@@ -44,7 +44,14 @@ class MeloXTrackJsonTest {
             ),
         )
         values.forEach { original ->
-            assertEquals(original, MeloXTrackJson.decode(MeloXTrackJson.encode(original)))
+            // Kuwo only ever delivers ~128 kbps: persistence deliberately
+            // clamps a catalogue Lossless claim to Standard/128k.
+            val expected = if (original.id.sourceId.builtIn == MusicSource.Kuwo) {
+                original.copy(bestQuality = AudioQualityTier.Standard, bestBitrate = 128_000)
+            } else {
+                original
+            }
+            assertEquals(expected, MeloXTrackJson.decode(MeloXTrackJson.encode(original)))
         }
     }
 

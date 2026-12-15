@@ -154,14 +154,23 @@ class PluginMusicProvider(val manifest: PluginManifest, private val runtime: Plu
         allowForeignTrack: Boolean = false,
         allowExternalMedia: Boolean = false,
     ): PlaybackResolution {
-        // Plugin failures are classified, fallback-eligible resolutions —
-        // never a raw IOException/IllegalArgument escaping into the playback
+        // Plugin runtime failures are classified, fallback-eligible
+        // resolutions — never a raw IOException escaping into the playback
         // chain, where it would dead-end the queue instead of letting the
-        // resolver try another source or skip the track.
+        // resolver try another source or skip the track. Host-side contract
+        // validation (capability, track ownership, media URL/header/
+        // credential policy) is different: it throws IllegalArgumentException
+        // exactly like lyrics()/searchSongs(), so a plugin returning a
+        // forbidden URL is a loud contract violation, not a silent
+        // "unavailable" indistinguishable from a missing track. Callers in
+        // the playback chain already guard per-source (PluginResolverSource
+        // runCatching, provider error classification).
         return try {
             resolveAudioChecked(capability, method, track, quality, allowForeignTrack, allowExternalMedia)
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
+        } catch (contract: IllegalArgumentException) {
+            throw contract
         } catch (error: Throwable) {
             when (PluginErrors.code(error)) {
                 "LOGIN_REQUIRED", "AUTH_EXPIRED", "AUTH_POLICY_CHANGED" ->
@@ -260,21 +269,24 @@ class PluginMusicProvider(val manifest: PluginManifest, private val runtime: Plu
     }
 
     private fun checkTrack(track: MusicTrack) { require(track.id.sourceId == sourceId) { "track belongs to another source" } }
-    private suspend fun validateMediaUrl(url: String, allowExternalMedia: Boolean) {
+    private fun validateMediaUrl(url: String, allowExternalMedia: Boolean) {
         PluginResultValidator.validateUrlSyntax(url)
         val uri = java.net.URI(url)
         if (allowExternalMedia) {
             require(uri.scheme in setOf("http", "https") && uri.port in setOf(-1, 80, 443)) { "resolver media URL is not playable" }
             // External resolver URLs are internet CDN links: loopback,
-            // private and link-local hosts are SSRF, including hostnames
-            // that resolve into those ranges. The later media fetch
-            // re-resolves, so a rebinding residual remains there; the
-            // playback probe re-checks at connect time via guarded DNS.
+            // private and link-local literal hosts are SSRF and rejected
+            // here. Hostnames are deliberately NOT resolved at this point:
+            // a resolve-time DNS answer proves nothing about the later
+            // connect (rebinding TOCTOU), adds a network round-trip to
+            // every resolution, and rejects playable URLs whenever DNS is
+            // briefly unavailable. The authoritative check is the guarded
+            // DNS of the public-only media client at connect time
+            // (requiresPublicOnlyClient), which also covers redirect hops.
             val guard = com.lladlam.melox.core.network.SsrfGuard
-            val allowed = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                guard.isAllowedResolvingUrl(url, com.lladlam.melox.core.network.SsrfGuard.Policy.PublicOnly)
-            }
-            require(allowed) { "resolver media URL host is not public" }
+            require(
+                guard.isAllowedLiteralUrl(url, com.lladlam.melox.core.network.SsrfGuard.Policy.PublicOnly),
+            ) { "resolver media URL host is not public" }
         } else {
             require(uri.scheme == "https" && uri.host in manifest.networkDomains && uri.port in setOf(-1, 443)) { "media permission denied" }
         }

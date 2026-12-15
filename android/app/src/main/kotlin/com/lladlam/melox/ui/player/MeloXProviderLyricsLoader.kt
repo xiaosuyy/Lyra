@@ -1945,7 +1945,7 @@ internal fun lyricTitleIdentity(title: String): LyricTitleIdentity {
         else -> LyricTrackVersion.Original
     }
     val versionPattern = Regex(
-        "(?i)(?:[（(【\\[]?\\s*(?:dj(?:\\s+version)?|[^）)】\\]]*remix|(?<![a-z])live(?![a-z])|现场版?|演唱会版?|音乐节版?|(?<![a-z])acoustic(?![a-z])|不插电版?|(?<![a-z])demo(?![a-z])|试听版|instrumental|伴奏版?|纯音乐|off\\s*vocal|karaoke)\\s*[）)】\\]]?)",
+        "(?i)(?:[（(【\\[]?\\s*(?:dj(?:\\s+version|\\s*版)?|[^）)】\\]]*remix\\s*版?|(?<![a-z])live(?![a-z])\\s*版?|现场版?|演唱会版?|音乐节版?|(?<![a-z])acoustic(?![a-z])\\s*版?|不插电版?|(?<![a-z])demo(?![a-z])\\s*版?|试听版|instrumental\\s*版?|伴奏版?|纯音乐|off\\s*vocal|karaoke)\\s*[）)】\\]]?)",
     )
     // Base title: bracketed credits/annotations ("(feat. X)", "(Official
     // Video)", "【动态歌词】", "(2024 Remaster)") and unbracketed feat/prod

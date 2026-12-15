@@ -18,7 +18,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** Locks the documented order: current source → cross-provider → third-party. */
+/** Locks the documented order: playback fast third-party race → slow cross-provider; download chain cross-provider first. */
 class PlaybackFallbackOrderTest {
     @Test
     fun crossProviderFollowsNeteaseQqKugouQishuiAndSkipsCurrentSource() {
@@ -97,7 +97,7 @@ class PlaybackFallbackOrderTest {
     }
 
     @Test
-    fun crossProviderWinsBeforeThirdParty() {
+    fun crossProviderWinsBeforeThirdPartyWhenPreferred() {
         val calls = mutableListOf<String>()
         val qq = FakeProvider(MusicSource.QQMusic, mutableListOf(), playable = false)
         val netease = FakeProvider(MusicSource.Netease, mutableListOf())
@@ -108,6 +108,11 @@ class PlaybackFallbackOrderTest {
                 registryProvider = { registry },
             ),
             thirdParty = thirdParty(calls),
+            // Download chain order: cross-provider before third-party.
+            // (Playback order is the reverse: fast third-party race first,
+            // locked by thirdPartyRunsOnlyAfterCrossProviderFailed's chain
+            // and the fast-stage design in PlaybackFallbackChain.)
+            preferCrossProvider = true,
         )
 
         val result = chain.resolve(track(MusicSource.QQMusic), AudioQualityTier.High, membershipFailure = true)
@@ -165,6 +170,9 @@ class PlaybackFallbackOrderTest {
             sources = listOf(
                 ThirdPartySource { _, _ -> ThirdPartyTrack("https://third.example/song", sourceLabel = "test") },
             ),
+            // Fake host: URL probing (intentional in production) would
+            // reject it; this test locks gating, not probing.
+            validatePlaybackUrl = false,
         )
 
         val result = resolver.resolve(track(MusicSource.Qishui), AudioQualityTier.High, membershipFailure = true)
@@ -197,11 +205,13 @@ class PlaybackFallbackOrderTest {
     fun apiUrlExpirySurvivesTheFallbackChain() {
         val chain = PlaybackFallbackChain(null, ThirdPartyPlaybackResolver({ true }, { false }, listOf(
             ThirdPartySource { _, _ -> ThirdPartyTrack("https://third.example/audio", sourceLabel = "Meting") },
-        )))
+        ), validatePlaybackUrl = false))
         val before = System.currentTimeMillis()
         val expires = chain.resolve(track(MusicSource.Netease), AudioQualityTier.High, false)?.expiresAtEpochMs
         val after = System.currentTimeMillis()
-        assertTrue(expires != null && expires in (before + 120_000L)..(after + 120_000L))
+        // ResolverUrlTtlMs is 600s (raised from 120s: signed URLs routinely
+        // outlive two minutes and re-resolving burned quota).
+        assertTrue(expires != null && expires in (before + 600_000L)..(after + 600_000L))
     }
 
     @Test
@@ -394,6 +404,9 @@ class PlaybackFallbackOrderTest {
                 ThirdPartyTrack("https://third.example/song", sourceLabel = "test")
             },
         ),
+        // Fake host: production probing would reject it; these tests lock
+        // stage order/gating, not URL validation.
+        validatePlaybackUrl = false,
     )
 
     private fun track(source: MusicSource) = MusicTrack(
