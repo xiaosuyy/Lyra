@@ -823,8 +823,9 @@ fun LibraryScreen(
                 }
             }.exceptionOrNull()
             if (failure != null) {
-                errorMessage = failure.meloXUserMessage("移除失败")
-                MeloXToast.show(context, errorMessage)
+                val message = failure.meloXUserMessage("移除失败")
+                errorMessage = message
+                MeloXToast.show(context, message)
             } else {
                 val remaining = extra.songs.filterNot { it.id == song.id }
                 val removedCount = extra.songs.size - remaining.size

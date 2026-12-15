@@ -106,8 +106,9 @@ internal class LyricsNotificationArtwork {
             }
             bitmap = decoded
         }
+        val ready: Bitmap = decoded ?: return
         mainHandler.post {
-            if (synchronized(lock) { gen == generation }) onDecoded(decoded)
+            if (synchronized(lock) { gen == generation }) onDecoded(ready)
         }
     }
 

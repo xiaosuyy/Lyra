@@ -293,6 +293,9 @@ private fun SearchDetailDestination.hasHeroOverlay(): Boolean = when (this) {
     is SearchDetailDestination.Netease -> value.kind == MeloXSearchKind.Playlists
     is SearchDetailDestination.Provider ->
         value is ProviderSearchDestination.Playlist || value is ProviderSearchDestination.Album
+    // Local/cloud playlists render in the generic detail below (songs are
+    // already resolved on-device); no hero morph.
+    is SearchDetailDestination.LocalPlaylist -> false
 }
 
 /**
@@ -1939,6 +1942,9 @@ private fun SearchCollectionDetail(
                 return
             }
         }
+        // Local/cloud playlist: fall through to the generic detail below,
+        // which seeds its song list from destination.value.songs.
+        is SearchDetailDestination.LocalPlaylist -> Unit
     }
     val context = LocalContext.current
     val appContext = context.applicationContext

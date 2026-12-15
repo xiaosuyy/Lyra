@@ -158,7 +158,7 @@ internal object MeloXPlaybackQueueStore {
                 scheduleLocked()
                 return
             }
-            ++writeGeneration.also { latestPositionGeneration = it }
+            (++writeGeneration).also { latestPositionGeneration = it }
         }
         writer.execute {
             // Generation check: a newer position write, a newer full-queue

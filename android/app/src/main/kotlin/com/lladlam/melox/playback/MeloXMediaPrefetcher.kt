@@ -42,6 +42,15 @@ internal class MeloXMediaPrefetcher(
      * degraded bytes into the shared cache either.
      */
     private val dataSourceFactory: androidx.media3.datasource.DataSource.Factory,
+    /**
+     * CacheDataSource factory for [CacheWriter] (which requires the
+     * concrete type, not the routing DataSource wrapper above).
+     * Preview/degraded/downloaded items are already skipped before the
+     * writer is created, so writing through the cache directly here
+     * cannot pin bypass bytes.
+     */
+    private val cacheDataSourceFactory:
+        androidx.media3.datasource.cache.CacheDataSource.Factory,
     private val cache: SimpleCache,
     /**
      * Mirrors the CacheDataSource cache-key factory. Default (bare URI) only
@@ -376,7 +385,7 @@ internal class MeloXMediaPrefetcher(
         // playback. Cancelling leaves correct metadata + resumable spans.
         val writerRef = java.util.concurrent.atomic.AtomicReference<CacheWriter?>()
         val writer = CacheWriter(
-            dataSourceFactory.createDataSource(),
+            cacheDataSourceFactory.createDataSource(),
             spec,
             null,
             CacheWriter.ProgressListener { _, cached, _ ->

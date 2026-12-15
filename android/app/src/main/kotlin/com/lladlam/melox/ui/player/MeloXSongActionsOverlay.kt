@@ -999,7 +999,7 @@ fun MeloXSongActionsOverlay(
                                 // exists (and is actually passed) for NetEase.
                                 ActionItem(
                                     if (createOnNetease) "创建位置：网易云歌单" else "创建位置：本地歌单",
-                                    "⇄",
+                                    MeloXSymbol.Switch,
                                 ) {
                                     if (NeteaseSessionStore.containsMusicU(NeteaseSessionStore.readCookie(app))) {
                                         createOnNetease = !createOnNetease
@@ -1010,7 +1010,7 @@ fun MeloXSongActionsOverlay(
                                 if (createOnNetease) {
                                     ActionItem(
                                         if (newPlaylistPrivate) stringResource(R.string.player_playlist_private) else stringResource(R.string.player_playlist_public),
-                                        if (newPlaylistPrivate) "▣" else "◎",
+                                        if (newPlaylistPrivate) MeloXSymbol.Person else MeloXSymbol.Explore,
                                     ) { newPlaylistPrivate = !newPlaylistPrivate }
                                 }
                                 ActionItem(stringResource(R.string.player_create_and_add), MeloXSymbol.Check) {

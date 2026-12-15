@@ -1629,6 +1629,7 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
         mediaPrefetcher = MeloXMediaPrefetcher(
             analysisDirectory = java.io.File(cacheDir, "automix_analysis"),
             dataSourceFactory = cacheRoutingFactory,
+            cacheDataSourceFactory = cached,
             cache = playbackCache,
             cacheKeyFactory = { spec ->
                 spec.key?.takeIf { it.isNotBlank() }

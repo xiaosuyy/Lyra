@@ -511,7 +511,7 @@ class ProviderPlaybackResolver(
                 runCatching {
                     runBlocking(Dispatchers.IO) {
                         kotlinx.coroutines.withTimeout(SPOTIFY_TOKEN_REFRESH_TIMEOUT_MS) {
-                            spotifySessionRefresher.invoke()
+                            spotifySessionRefresher?.invoke()
                         }
                     }
                 }.onFailure { Log.w(TAG, "Spotify token refresh failed: ${it.javaClass.simpleName}") }

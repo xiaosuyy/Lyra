@@ -344,9 +344,13 @@ internal class MeloXLanAudioProxy(
         output.write("Content-Length: $length\r\n".toByteArray())
         if (partial) output.write("Content-Range: bytes $start-$end/$total\r\n".toByteArray())
         output.write("Connection: close\r\n\r\n".toByteArray())
-        RandomAccessFile(file, "r").use { input ->
-            input.seek(start)
-            streamCapped(token, input, output, length)
+        RandomAccessFile(file, "r").use { raf ->
+            raf.seek(start)
+            // Channels.newInputStream reads from the channel's current
+            // position (== start after seek) and advances it as it reads.
+            java.nio.channels.Channels.newInputStream(raf.channel).use { input ->
+                streamCapped(token, input, output, length)
+            }
         }
         output.flush()
     }

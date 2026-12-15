@@ -73,7 +73,7 @@ internal object PlaylistCsvExporter {
         // tab/CR before them) would execute as a spreadsheet formula when
         // the CSV is opened in Excel/Sheets. Prefix with a single quote,
         // the standard inert marker.
-        if (normalized.firstOrNull() in charArrayOf('=', '+', '-', '@', '\t')) {
+        if (normalized.firstOrNull()?.let { it in charArrayOf('=', '+', '-', '@', '\t') } == true) {
             normalized = "'" + normalized
         }
         return "\"" + normalized.replace("\"", "\"\"") + "\""
