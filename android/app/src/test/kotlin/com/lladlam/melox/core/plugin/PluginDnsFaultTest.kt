@@ -10,7 +10,7 @@ class PluginDnsFaultTest {
     @Test fun publicToPrivateRebindingIsRejectedOnTheNextLookup() {
         val public = InetAddress.getByName("8.8.8.8")
         var answers = listOf(public)
-        val dns = PluginPublicDns(setOf("api.example.com")) { answers }
+        val dns = PluginPublicDns(setOf("api.example.com"), resolve = { answers })
         assertEquals(listOf(public), dns.lookup("api.example.com"))
         for (bad in listOf("127.0.0.1", "10.1.2.3", "169.254.169.254", "::1", "fd00::1", "fe80::1", "2001:db8::1")) {
             answers = listOf(public, InetAddress.getByName(bad))
@@ -21,7 +21,7 @@ class PluginDnsFaultTest {
     }
     @Test fun undeclaredHostsNeverReachResolverAndEmptyAnswersFailClosed() {
         var calls = 0
-        val dns = PluginPublicDns(setOf("api.example.com")) { calls++; emptyList() }
+        val dns = PluginPublicDns(setOf("api.example.com"), resolve = { calls++; emptyList() })
         assertThrows(IllegalArgumentException::class.java) { dns.lookup("evil.example.com") }
         assertEquals(0, calls)
         assertThrows(UnknownHostException::class.java) { dns.lookup("api.example.com") }
