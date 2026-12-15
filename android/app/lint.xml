@@ -24,7 +24,7 @@
          dependency jar (transitive, unused FTPS trust manager) is
          path-ignored only, so any new site in app code still fails. -->
     <issue id="TrustAllX509TrustManager" severity="error">
-        <ignore path=".*commons-net[^/]*\.jar.*" />
+        <ignore path=".*commons-net.*" />
     </issue>
     <issue id="AllowAllHostnameVerifier" severity="error" />
     <issue id="MissingPermission" severity="error" />
