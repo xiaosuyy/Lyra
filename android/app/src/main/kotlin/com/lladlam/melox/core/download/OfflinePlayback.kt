@@ -252,7 +252,7 @@ object OfflinePlayback {
             MeloXMediaCache.keysForUri(cache.keys, uri)
                 .filter { needle in it }
                 .firstOrNull { key ->
-                    val length = cache.getContentLength(key)
+                    val length = MeloXMediaCache.contentLength(cache, key)
                     length > 0L && cache.isCached(key, 0L, length)
                 } ?: canonical
         }.getOrNull()
@@ -279,7 +279,7 @@ object OfflinePlayback {
             ?: return false
         return runCatching {
             val cache = MeloXMediaCache.get(context.applicationContext)
-            val length = cache.getContentLength(key)
+            val length = MeloXMediaCache.contentLength(cache, key)
             length > 0L && cache.isCached(key, 0L, length)
         }.getOrDefault(false)
     }

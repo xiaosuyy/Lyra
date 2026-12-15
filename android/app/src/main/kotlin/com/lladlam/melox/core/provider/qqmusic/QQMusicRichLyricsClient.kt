@@ -77,6 +77,7 @@ class QQMusicRichLyricsClient(
         // romanization), so returning the first translation-bearing document
         // used to discard romanization another profile had already provided.
         val candidates = mutableListOf<LyricsDocument>()
+        val failures = mutableListOf<String>()
         fun consider(document: LyricsDocument?) {
             if (document != null && document.lines.any { it.syllables.isNotEmpty() }) {
                 candidates += document

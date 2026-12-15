@@ -253,7 +253,7 @@ private fun PluginCatalogContent(
                 }
                 com.lladlam.melox.ui.glass.MeloXIosListRow(title = title, onClick = { collection = value }, leading = {
                     // Row cover geometry is shared (52dp/8dp); hero/grid covers elsewhere keep their own.
-                    if (artwork != null) coil3.compose.MeloXAsyncImage(model = artwork, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.size(MeloXRowCover.size).clip(RoundedCornerShape(MeloXRowCover.radius)))
+                    if (artwork != null) MeloXAsyncImage(model = artwork, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.size(MeloXRowCover.size).clip(RoundedCornerShape(MeloXRowCover.radius)))
                 })
             }
         }

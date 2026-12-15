@@ -2982,6 +2982,16 @@ private fun AutoMixSettings(context: android.content.Context) {
             Text(stringResource(R.string.settings_smart_queue_rule_background))
         }
     }
+}
+
+@Composable
+private fun AnalysisCacheSettings(context: android.content.Context) {
+    var showClearConfirmation by remember { mutableStateOf(false) }
+    SettingsGlassGroup {
+        SettingsActionButton(stringResource(R.string.settings_clear_analysis_cache)) {
+            showClearConfirmation = true
+        }
+    }
     MeloXGlassDialog(visible = showClearConfirmation, onDismiss = { showClearConfirmation = false }) {
         MeloXGlassDialogScaffold(
             title = stringResource(R.string.settings_clear_analysis_cache_confirm),
@@ -4431,6 +4441,19 @@ private fun StorageSettings(context: android.content.Context) {
         )
         }
     }
+}
+
+private data class MeloXStorageUsage(
+    val downloads: Long = 0L,
+    val networkCache: Long = 0L,
+    val playbackCache: Long = 0L,
+    val temporary: Long = 0L,
+    val localData: Long = 0L,
+    val deviceTotal: Long = 0L,
+    val deviceAvailable: Long = 0L,
+) {
+    val managed: Long get() = downloads + networkCache + playbackCache + temporary + localData
+    val reclaimable: Long get() = networkCache + playbackCache + temporary
 }
 
 @Composable

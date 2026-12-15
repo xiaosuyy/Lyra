@@ -172,12 +172,12 @@ internal fun MeloXPlaylistActionsOverlay(
             busy = busy,
         ) {
             Text("重命名云端歌单", fontWeight = FontWeight.Bold)
-            OutlinedTextField(
+            MeloXGlassTextField(
                 value = cloudRenameText,
                 onValueChange = { cloudRenameText = it },
                 singleLine = true,
                 enabled = !busy,
-                label = { Text(stringResource(R.string.player_playlist_name)) },
+                placeholder = { Text(stringResource(R.string.player_playlist_name)) },
                 modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
             )
             if (cloudRenameText.trim().length > 40) {

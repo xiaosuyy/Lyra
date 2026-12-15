@@ -5,6 +5,8 @@ import com.lladlam.melox.core.audio.MeloXNetworkQualityPolicy
 import androidx.annotation.OptIn
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.database.StandaloneDatabaseProvider
+import androidx.media3.datasource.cache.Cache
+import androidx.media3.datasource.cache.ContentMetadata
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
 import java.io.File
@@ -16,6 +18,15 @@ import java.security.MessageDigest
 object MeloXMediaCache {
     @Volatile
     private var cache: SimpleCache? = null
+
+    /**
+     * Known content length for [key], or -1 when unknown. Media3's Cache
+     * has no getContentLength(key); the length lives in the resource's
+     * ContentMetadata (ContentMetadata.getContentLength).
+     */
+    fun contentLength(cache: Cache, key: String): Long =
+        runCatching { ContentMetadata.getContentLength(cache.getContentMetadata(key)) }
+            .getOrDefault(-1L)
 
     fun get(context: Context): SimpleCache = cache ?: synchronized(this) {
         cache ?: SimpleCache(

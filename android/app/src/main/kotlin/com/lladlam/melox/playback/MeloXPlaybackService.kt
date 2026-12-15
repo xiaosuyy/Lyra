@@ -725,7 +725,7 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
                     .remove(Player.COMMAND_CHANGE_MEDIA_ITEMS)
                     .remove(Player.COMMAND_SET_SHUFFLE_MODE)
                     .remove(Player.COMMAND_SET_REPEAT_MODE)
-                    .remove(Player.COMMAND_SET_PLAYBACK_SPEED)
+                    .remove(Player.COMMAND_SET_SPEED_AND_PITCH)
                     .remove(Player.COMMAND_SEEK_TO_MEDIA_ITEM)
                     .build()
                 result.setAvailablePlayerCommands(playerCommands)
@@ -803,7 +803,7 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
                     Player.COMMAND_SET_MEDIA_ITEM,
                     Player.COMMAND_CHANGE_MEDIA_ITEMS,
                     Player.COMMAND_SET_REPEAT_MODE,
-                    Player.COMMAND_SET_PLAYBACK_SPEED,
+                    Player.COMMAND_SET_SPEED_AND_PITCH,
                     Player.COMMAND_SEEK_TO_MEDIA_ITEM,
                     -> return SessionResult.RESULT_ERROR_NOT_SUPPORTED
                 }
@@ -1575,7 +1575,7 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
                         MeloXMediaCache.keysForUri(playbackCache.keys, uri.toString())
                             .filter { accountNeedle in it }
                             .any { key ->
-                                val length = playbackCache.getContentLength(key)
+                                val length = MeloXMediaCache.contentLength(playbackCache, key)
                                 length > 0L && playbackCache.isCached(key, 0L, length)
                             }
                     }.getOrDefault(false)
@@ -1709,7 +1709,7 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
             MeloXMediaCache.keysForUri(playbackCache.keys, uri)
                 .filter { needle in it }
                 .firstOrNull { key ->
-                    val length = playbackCache.getContentLength(key)
+                    val length = MeloXMediaCache.contentLength(playbackCache, key)
                     length > 0L && playbackCache.isCached(key, 0L, length)
                 } ?: cacheKeyForUri(uri)
         }
