@@ -3,6 +3,7 @@ package com.lladlam.melox.core.music.provider
 import android.content.Context
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.core.content.edit
+import com.lladlam.melox.core.music.model.optJsonString
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -117,14 +118,14 @@ object MeloXFollowedArtistsStore {
         return buildList {
             for (index in 0 until array.length()) {
                 val value = array.optJSONObject(index) ?: continue
-                val name = value.optString("name").trim()
+                val name = value.optJsonString("name").orEmpty()
                 if (name.isEmpty()) continue
                 add(
                     Entry(
-                        sourceValue = value.optString("source").ifBlank { "manual" },
-                        resourceId = value.optString("id"),
+                        sourceValue = value.optJsonString("source") ?: "manual",
+                        resourceId = value.optJsonString("id").orEmpty(),
                         name = name,
-                        artworkUrl = value.optString("artwork").takeIf(String::isNotBlank),
+                        artworkUrl = value.optJsonString("artwork"),
                         addedAtMs = value.optLong("addedAt", 0L),
                     ),
                 )

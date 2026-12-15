@@ -3,6 +3,7 @@ package com.lladlam.melox.core.sync.webdav
 import android.content.Context
 import com.lladlam.melox.core.music.model.MeloXTrackJson
 import com.lladlam.melox.core.music.model.MusicTrack
+import com.lladlam.melox.core.music.model.optJsonString
 import com.lladlam.melox.core.music.provider.MeloXFollowedArtistsStore
 import com.lladlam.melox.core.music.provider.MeloXUnifiedFavorites
 import com.lladlam.melox.core.music.provider.TrackAggregation
@@ -46,10 +47,10 @@ internal object WebDavSyncPayload {
             // 渠道必须与 Lyra normalizedChannelId 一致（youtubeMusic -> youtube_music），
             // 否则身份 key 与官方快照对不上，合并会造出重复歌曲。
             val channel = WebDavLyraCodec.normalizeChannel(
-                json.optString("channelId"),
-                json.optString("album"),
+                json.optJsonString("channelId"),
+                json.optJsonString("album"),
             ) ?: "netease"
-            val audio = json.optString("audioId").takeIf(String::isNotBlank)
+            val audio = json.optJsonString("audioId")
                 ?: json.optLong("id").takeIf { it != 0L }?.toString()
                 ?: "0"
             "${WebDavLyraCodec.songIdOf(channel, audio)}|$channel|"
@@ -186,7 +187,7 @@ internal object WebDavSyncPayload {
         val recentPlays = MeloXRecentPlayStore.entries(context).mapNotNull { entry ->
             WebDavLyraCodec.entryLyraKey(entry) ?: return@mapNotNull null
             val songJson = runCatching { JSONObject(entry.standardJson.orEmpty()) }.getOrNull()
-            val song = if (songJson != null && songJson.optString("name").isNotBlank()) {
+            val song = if (songJson != null && songJson.optJsonString("name") != null) {
                 LyraSong(songJson)
             } else {
                 entry.toMusicTrack()?.let { LyraSong(WebDavLyraCodec.encodeSong(it, 0L)) } ?: return@mapNotNull null
@@ -465,12 +466,12 @@ internal object WebDavSyncPayload {
 
     private fun songChannel(songJson: JSONObject): String =
         WebDavLyraCodec.normalizeChannel(
-            songJson.optString("channelId"),
-            songJson.optString("album"),
+            songJson.optJsonString("channelId"),
+            songJson.optJsonString("album"),
         ) ?: "netease"
 
     private fun songAudio(songJson: JSONObject): String =
-        songJson.optString("audioId").takeIf(String::isNotBlank)
+        songJson.optJsonString("audioId")
             ?: songJson.optLong("id").takeIf { it != 0L }?.toString()
             ?: "0"
 
@@ -535,7 +536,7 @@ internal object WebDavSyncPayload {
                 }
                 playlists += LyraPlaylist(
                     id = value.optLong("id", 0L),
-                    name = value.optString("name"),
+                    name = value.optJsonString("name").orEmpty(),
                     songs = songs,
                     createdAt = value.optLong("createdAt", 0L),
                     modifiedAt = value.optLong("modifiedAt", 0L),
@@ -550,9 +551,9 @@ internal object WebDavSyncPayload {
                 val value = array.optJSONObject(index) ?: continue
                 favoritePlaylists += LyraFavoritePlaylist(
                     id = value.optLong("id", 0L),
-                    name = value.optString("name"),
-                    source = value.optString("source"),
-                    coverUrl = value.optString("coverUrl").takeIf(String::isNotBlank),
+                    name = value.optJsonString("name").orEmpty(),
+                    source = value.optJsonString("source").orEmpty(),
+                    coverUrl = value.optJsonString("coverUrl"),
                     isDeleted = value.optBoolean("isDeleted", false),
                     addedTime = value.optLong("addedTime", 0L),
                     modifiedAt = value.optLong("modifiedAt", 0L),
@@ -568,7 +569,7 @@ internal object WebDavSyncPayload {
                 recentPlays += LyraRecentPlay(
                     song = LyraSong(song),
                     playedAt = value.optLong("playedAt", 0L),
-                    deviceId = value.optString("deviceId"),
+                    deviceId = value.optJsonString("deviceId").orEmpty(),
                     resumePositionMs = value.optLong("resumePositionMs", 0L),
                 )
             }
@@ -581,10 +582,10 @@ internal object WebDavSyncPayload {
                 val songId = value.optLong("songId", 0L)
                 // album 位 = Lyra identity 渠道 hint，与歌曲 stableKey 的 channel
                 // 用同一套规范化（"youtubeMusic" -> "youtube_music" 等）。
-                val album = WebDavLyraCodec.normalizeChannel(value.optString("album")) ?: "netease"
+                val album = WebDavLyraCodec.normalizeChannel(value.optJsonString("album")) ?: "netease"
                 if (songId == 0L) continue
                 val deletedAt = value.optLong("deletedAt", 0L)
-                val deviceId = value.optString("deviceId")
+                val deviceId = value.optJsonString("deviceId").orEmpty()
                 result["${songIdOf(album, songId.toString())}|$album|"] =
                     LyraTombstone(songId, album, deletedAt, deviceId)
             }
@@ -594,15 +595,15 @@ internal object WebDavSyncPayload {
         root.optJSONArray("playbackStats")?.let { array ->
             for (index in 0 until array.length()) {
                 val value = array.optJSONObject(index) ?: continue
-                val key = value.optString("identityKey").takeIf(String::isNotBlank) ?: continue
+                val key = value.optJsonString("identityKey") ?: continue
                 playbackStats += LyraTrackStat(
                     identityKey = key,
-                    name = value.optString("name"),
-                    artist = value.optString("artist"),
-                    album = value.optString("album"),
+                    name = value.optJsonString("name").orEmpty(),
+                    artist = value.optJsonString("artist").orEmpty(),
+                    album = value.optJsonString("album").orEmpty(),
                     playCount = value.optInt("playCount", 0),
                     lastPlayedAt = value.optLong("lastPlayedAt", 0L),
-                    coverUrl = value.optString("coverUrl").takeIf(String::isNotBlank),
+                    coverUrl = value.optJsonString("coverUrl"),
                     durationMs = value.optLong("durationMs", 0L),
                 )
             }
@@ -611,23 +612,23 @@ internal object WebDavSyncPayload {
         root.optJSONArray("playbackStatBuckets")?.let { array ->
             for (index in 0 until array.length()) {
                 val value = array.optJSONObject(index) ?: continue
-                val key = value.optString("identityKey").takeIf(String::isNotBlank) ?: continue
+                val key = value.optJsonString("identityKey") ?: continue
                 buckets += LyraStatBucket(
                     dayStartAt = value.optLong("dayStartAt", 0L),
                     identityKey = key,
-                    name = value.optString("name"),
-                    artist = value.optString("artist"),
-                    album = value.optString("album"),
+                    name = value.optJsonString("name").orEmpty(),
+                    artist = value.optJsonString("artist").orEmpty(),
+                    album = value.optJsonString("album").orEmpty(),
                     playCount = value.optInt("playCount", 0),
-                    coverUrl = value.optString("coverUrl").takeIf(String::isNotBlank),
+                    coverUrl = value.optJsonString("coverUrl"),
                     durationMs = value.optLong("durationMs", 0L),
                 )
             }
         }
         return LyraSyncData(
-            version = root.optString("version", WebDavLyraCodec.SYNC_DATA_VERSION),
-            deviceId = root.optString("deviceId"),
-            deviceName = root.optString("deviceName"),
+            version = root.optJsonString("version") ?: WebDavLyraCodec.SYNC_DATA_VERSION,
+            deviceId = root.optJsonString("deviceId").orEmpty(),
+            deviceName = root.optJsonString("deviceName").orEmpty(),
             lastModified = root.optLong("lastModified", 0L),
             playlists = playlists,
             favoritePlaylists = favoritePlaylists,
@@ -637,9 +638,9 @@ internal object WebDavSyncPayload {
             playbackStatsClearedAt = root.optLong("playbackStatsClearedAt", 0L),
             playbackStatBuckets = buckets,
             playlistSongDeletions = decodeTombstones("playlistSongDeletions"),
-            profileDisplayName = root.optString("profileDisplayName"),
-            profileAvatarBase64 = root.optString("profileAvatarBase64")
-                .takeIf { it.isNotBlank() && it.length <= WebDavAccountProfileStore.MaxAvatarBase64Chars }
+            profileDisplayName = root.optJsonString("profileDisplayName").orEmpty(),
+            profileAvatarBase64 = root.optJsonString("profileAvatarBase64")
+                ?.takeIf { it.length <= WebDavAccountProfileStore.MaxAvatarBase64Chars }
                 .orEmpty(),
             profileUpdatedAt = root.optLong("profileUpdatedAt", 0L),
         )

@@ -1,5 +1,7 @@
 package com.lladlam.melox.playback
 
+import com.lladlam.melox.core.music.model.optJsonString
+
 import android.content.Context
 import android.net.Uri
 import android.os.Bundle
@@ -78,33 +80,33 @@ internal object MeloXPlaybackQueueStore {
         val items = buildList {
             for (index in 0 until array.length()) {
                 val value = array.optJSONObject(index) ?: continue
-                val id = value.optString("id").takeIf(String::isNotBlank) ?: continue
+                val id = value.optJsonString("id") ?: continue
                 val extras = Bundle().apply {
-                    value.optString("origin").takeIf(String::isNotBlank)?.let {
+                    value.optJsonString("origin")?.let {
                         putString(PlaybackCommands.QUEUE_ORIGIN_KEY, it)
                     }
                     putInt(
                         PlaybackCommands.QUEUE_ORIGINAL_INDEX_KEY,
                         value.optInt("originalIndex", -1),
                     )
-                    value.optString("entryId").takeIf(String::isNotBlank)?.let {
+                    value.optJsonString("entryId")?.let {
                         putString(PlaybackCommands.QUEUE_ENTRY_ID_KEY, it)
                     }
                     putLong(PlaybackTrackIdentity.DurationMsExtra, value.optLong("durationMs", 0L))
-                    value.optString("standardTrack").takeIf(String::isNotBlank)?.let { putString(PlaybackTrackIdentity.TrackJsonExtra, it) }
-                    value.optString("source").takeIf(String::isNotBlank)?.let { putString(PlaybackTrackIdentity.SourceExtra, it) }
-                    value.optString("resourceId").takeIf(String::isNotBlank)?.let { putString(PlaybackTrackIdentity.ResourceIdExtra, it) }
+                    value.optJsonString("standardTrack")?.let { putString(PlaybackTrackIdentity.TrackJsonExtra, it) }
+                    value.optJsonString("source")?.let { putString(PlaybackTrackIdentity.SourceExtra, it) }
+                    value.optJsonString("resourceId")?.let { putString(PlaybackTrackIdentity.ResourceIdExtra, it) }
                 }
                 add(
                     MediaItem.Builder()
                         .setMediaId(id)
-                        .apply { value.optString("uri").takeIf(String::isNotBlank)?.let { setUri(Uri.parse(it)) } }
+                        .apply { value.optJsonString("uri")?.let { setUri(Uri.parse(it)) } }
                         .setMediaMetadata(
                             MediaMetadata.Builder()
-                                .setTitle(value.optString("title"))
-                                .setArtist(value.optString("artist"))
-                                .setAlbumTitle(value.optString("album"))
-                                .apply { value.optString("artwork").takeIf(String::isNotBlank)?.let { setArtworkUri(Uri.parse(it)) } }
+                                .setTitle(value.optJsonString("title").orEmpty())
+                                .setArtist(value.optJsonString("artist").orEmpty())
+                                .setAlbumTitle(value.optJsonString("album").orEmpty())
+                                .apply { value.optJsonString("artwork")?.let { setArtworkUri(Uri.parse(it)) } }
                                 .setExtras(extras)
                                 .build(),
                         )

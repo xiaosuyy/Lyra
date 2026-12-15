@@ -107,6 +107,29 @@ internal sealed interface SonifyLibraryRoute {
     data class Playlist(val target: SonifyPlaylistTarget) : SonifyLibraryRoute
 }
 
+/** 稳定页面标识：只随真正换页变化，内容字段原地更新时不触发转场动画。 */
+internal val SonifyLibraryRoute.contentKey: String
+    get() = when (this) {
+        SonifyLibraryRoute.Hub -> "hub"
+        SonifyLibraryRoute.DailyRecommendations -> "daily"
+        SonifyLibraryRoute.CollectedAlbums -> "collected-albums"
+        is SonifyLibraryRoute.Album ->
+            "album:${target.neteaseAlbumId ?: target.providerAlbum?.id?.value ?: "${target.title}|${target.artistText}"}"
+        SonifyLibraryRoute.OnlineArtists -> "online-artists"
+        SonifyLibraryRoute.LibraryArtists -> "library-artists"
+        is SonifyLibraryRoute.Artist ->
+            "artist:${target.providerArtist?.id?.value ?: target.name}|${target.neteaseArtistId.orEmpty()}"
+        SonifyLibraryRoute.Playlists -> "playlists"
+        SonifyLibraryRoute.OnlinePlaylists -> "online-playlists"
+        SonifyLibraryRoute.LocalSongs -> "local-songs"
+        SonifyLibraryRoute.RecentSongs -> "recent-songs"
+        SonifyLibraryRoute.DownloadProgress -> "download-progress"
+        is SonifyLibraryRoute.Playlist ->
+            "playlist:${target.localPlaylistKey ?: target.summary.id}"
+    }
+
+private fun Long?.orEmpty(): String = this?.toString().orEmpty()
+
 internal fun MeloXAlbumSummary.asSonifyTarget(): SonifyAlbumTarget = SonifyAlbumTarget(
     title = name,
     artistText = artistText,

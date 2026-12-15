@@ -14,6 +14,7 @@ import com.lladlam.melox.core.music.model.MusicTrack
 import com.lladlam.melox.core.music.model.PlaybackResolution
 import com.lladlam.melox.core.music.model.ProviderTrackMetadata
 import com.lladlam.melox.core.music.model.TrackAvailability
+import com.lladlam.melox.core.music.model.optJsonString
 import java.io.IOException
 import java.security.MessageDigest
 import java.util.Base64
@@ -120,7 +121,7 @@ class KugouApiClient(
             .mapNotNull(candidates::optJSONObject)
             .maxByOrNull { it.optInt("score", 0) }
             ?: return LyricsDocument(emptyList())
-        val id = candidate.optString("id").ifBlank { candidate.optLong("id", 0L).toString() }
+        val id = candidate.optJsonString("id") ?: candidate.optLong("id", 0L).takeIf { it > 0L }?.toString().orEmpty()
         val accessKey = candidate.optString("accesskey")
             .ifBlank { candidate.optString("access_key") }
         if (id.isBlank() || id == "0" || accessKey.isBlank()) return LyricsDocument(emptyList())

@@ -1,5 +1,7 @@
 package com.lladlam.melox.core.provider.applemusic
 
+import com.lladlam.melox.core.music.model.optJsonString
+
 import android.text.Html
 import com.lladlam.melox.core.lyrics.LyricLine
 import com.lladlam.melox.core.lyrics.LyricsDocument
@@ -280,14 +282,14 @@ class AppleMusicApiClient(
     }
 
     private fun parseTrack(value: JSONObject): MusicTrack? {
-        val id = value.optString("id").takeIf(String::isNotBlank) ?: return null
+        val id = value?.optJsonString("id") ?: return null
         val attributes = value.optJSONObject("attributes") ?: return null
-        val title = attributes.optString("name").takeIf(String::isNotBlank) ?: return null
+        val title = attributes?.optJsonString("name") ?: return null
         val preview = attributes.optJSONArray("previews")?.optJSONObject(0)?.optString("url")
             ?.takeIf(String::isNotBlank)
         val artwork = artworkUrl(attributes.optJSONObject("artwork"))
         val artistName = attributes.optString("artistName").ifBlank { "未知歌手" }
-        val albumName = attributes.optString("albumName").takeIf(String::isNotBlank)
+        val albumName = attributes?.optJsonString("albumName")
         val storefront = sessionProvider().storefront
         val audioTraits = attributes.optJSONArray("audioTraits")?.let { traits ->
             (0 until traits.length()).mapNotNull { index -> traits.optString(index).takeIf(String::isNotBlank) }
@@ -318,14 +320,14 @@ class AppleMusicApiClient(
     }
 
     private fun parsePlaylist(value: JSONObject): MusicPlaylistSummary? {
-        val id = value.optString("id").takeIf(String::isNotBlank) ?: return null
+        val id = value?.optJsonString("id") ?: return null
         val attributes = value.optJSONObject("attributes") ?: return null
-        val title = attributes.optString("name").takeIf(String::isNotBlank) ?: return null
+        val title = attributes?.optJsonString("name") ?: return null
         return MusicPlaylistSummary(
             id = MusicResourceId(MusicSource.AppleMusic, id),
             title = title,
             artworkUrl = artworkUrl(attributes.optJSONObject("artwork")),
-            creatorName = attributes.optString("curatorName").takeIf(String::isNotBlank),
+            creatorName = attributes?.optJsonString("curatorName"),
             description = attributes.optJSONObject("description")?.optString("standard")
                 ?.takeIf(String::isNotBlank),
             trackCount = attributes.optInt("trackCount").takeIf { it > 0 },
@@ -333,23 +335,23 @@ class AppleMusicApiClient(
     }
 
     private fun parseAlbum(value: JSONObject): MusicAlbumSummary? {
-        val id = value.optString("id").takeIf(String::isNotBlank) ?: return null
+        val id = value?.optJsonString("id") ?: return null
         val attributes = value.optJSONObject("attributes") ?: return null
-        val title = attributes.optString("name").takeIf(String::isNotBlank) ?: return null
+        val title = attributes?.optJsonString("name") ?: return null
         return MusicAlbumSummary(
             id = MusicResourceId(MusicSource.AppleMusic, id),
             title = title,
             artworkUrl = artworkUrl(attributes.optJSONObject("artwork")),
             artists = listOf(MusicArtistRef(name = attributes.optString("artistName").ifBlank { "未知歌手" })),
-            releaseDate = attributes.optString("releaseDate").takeIf(String::isNotBlank),
+            releaseDate = attributes?.optJsonString("releaseDate"),
             trackCount = attributes.optInt("trackCount").takeIf { it > 0 }?.toLong(),
         )
     }
 
     private fun parseArtist(value: JSONObject): MusicArtistSummary? {
-        val id = value.optString("id").takeIf(String::isNotBlank) ?: return null
+        val id = value?.optJsonString("id") ?: return null
         val attributes = value.optJSONObject("attributes") ?: return null
-        val name = attributes.optString("name").takeIf(String::isNotBlank) ?: return null
+        val name = attributes?.optJsonString("name") ?: return null
         return MusicArtistSummary(
             id = MusicResourceId(MusicSource.AppleMusic, id),
             name = name,
@@ -358,7 +360,7 @@ class AppleMusicApiClient(
     }
 
     private fun artworkUrl(artwork: JSONObject?): String? {
-        val template = artwork?.optString("url")?.takeIf(String::isNotBlank) ?: return null
+        val template = artwork?.optJsonString("url") ?: return null
         return template.replace("{w}", "800").replace("{h}", "800").replace("{f}", "jpg")
     }
 

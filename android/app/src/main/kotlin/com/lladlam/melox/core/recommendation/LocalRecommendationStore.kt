@@ -1,5 +1,7 @@
 package com.lladlam.melox.core.recommendation
 
+import com.lladlam.melox.core.music.model.optJsonString
+
 import android.content.Context
 import androidx.compose.runtime.mutableStateOf
 import org.json.JSONArray
@@ -107,15 +109,15 @@ object LocalRecommendationStore {
     }.getOrDefault(emptyList())
 
     internal fun decodeCandidate(item: JSONObject): com.lladlam.melox.core.music.model.MusicTrack? {
-        val source = com.lladlam.melox.core.music.model.SourceId.parse(item.optString("source")) ?: return null
-        val id = item.optString("id").takeIf(String::isNotBlank) ?: return null
+        val source = item.optJsonString("source")?.let(com.lladlam.melox.core.music.model.SourceId::parse) ?: return null
+        val id = item.optJsonString("id") ?: return null
         val identity = com.lladlam.melox.core.music.model.MusicResourceId(source, id)
         item.optJSONObject("track")?.let {
             return com.lladlam.melox.core.music.model.MeloXTrackJson.decode(it)?.takeIf { track -> track.id == identity }
         }
-        return com.lladlam.melox.core.music.model.MusicTrack(identity, item.optString("title"),
-            listOf(com.lladlam.melox.core.music.model.MusicArtistRef(name = item.optString("artist"))),
-            artworkUrl = item.optString("artwork").takeIf(String::isNotBlank),
+        return com.lladlam.melox.core.music.model.MusicTrack(identity, item.optJsonString("title").orEmpty(),
+            listOf(com.lladlam.melox.core.music.model.MusicArtistRef(name = item.optJsonString("artist").orEmpty())),
+            artworkUrl = item.optJsonString("artwork"),
             durationMs = item.optLong("durationMs").takeIf { it > 0L },
             availability = com.lladlam.melox.core.music.model.TrackAvailability.Playable)
     }

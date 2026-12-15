@@ -1,5 +1,7 @@
 package com.lladlam.melox.core.provider.spotify
 
+import com.lladlam.melox.core.music.model.optJsonString
+
 import android.content.Context
 import com.lladlam.melox.core.music.model.MusicAccountSummary
 import com.lladlam.melox.core.music.model.MusicAlbumDetail
@@ -33,13 +35,13 @@ import org.json.JSONObject
 
 internal object SpotifyJsonMapper {
     fun track(value: JSONObject): MusicTrack? {
-        val id = value.optString("id").takeIf(String::isNotBlank) ?: return null
-        val title = value.optString("name").takeIf(String::isNotBlank) ?: return null
+        val id = value?.optJsonString("id") ?: return null
+        val title = value?.optJsonString("name") ?: return null
         val albumObject = value.optJSONObject("album")
         val artwork = imageUrl(albumObject?.optJSONArray("images"))
-        val album = albumObject?.optString("name")?.takeIf(String::isNotBlank)?.let { name ->
+        val album = albumObject?.optJsonString("name")?.let { name ->
             MusicAlbumRef(
-                id = albumObject.optString("id").takeIf(String::isNotBlank)
+                id = albumObject?.optJsonString("id")
                     ?.let { MusicResourceId(MusicSource.Spotify, it) },
                 name = name,
                 artworkUrl = artwork,
@@ -64,8 +66,8 @@ internal object SpotifyJsonMapper {
     }
 
     fun playlist(value: JSONObject): MusicPlaylistSummary? {
-        val id = value.optString("id").takeIf(String::isNotBlank) ?: return null
-        val title = value.optString("name").takeIf(String::isNotBlank) ?: return null
+        val id = value?.optJsonString("id") ?: return null
+        val title = value?.optJsonString("name") ?: return null
         val count = value.optJSONObject("items")?.optInt("total")
             ?: value.optJSONObject("tracks")?.optInt("total")
         return MusicPlaylistSummary(
@@ -73,27 +75,27 @@ internal object SpotifyJsonMapper {
             title = title,
             artworkUrl = imageUrl(value.optJSONArray("images")),
             creatorName = value.optJSONObject("owner")?.optString("display_name")?.takeIf(String::isNotBlank),
-            description = value.optString("description").takeIf(String::isNotBlank),
+            description = value?.optJsonString("description"),
             trackCount = count?.takeIf { it >= 0 },
         )
     }
 
     fun album(value: JSONObject): MusicAlbumSummary? {
-        val id = value.optString("id").takeIf(String::isNotBlank) ?: return null
-        val title = value.optString("name").takeIf(String::isNotBlank) ?: return null
+        val id = value?.optJsonString("id") ?: return null
+        val title = value?.optJsonString("name") ?: return null
         return MusicAlbumSummary(
             id = MusicResourceId(MusicSource.Spotify, id),
             title = title,
             artworkUrl = imageUrl(value.optJSONArray("images")),
             artists = artists(value.optJSONArray("artists")),
-            releaseDate = value.optString("release_date").takeIf(String::isNotBlank),
+            releaseDate = value?.optJsonString("release_date"),
             trackCount = value.optLong("total_tracks").takeIf { it > 0L },
         )
     }
 
     fun artist(value: JSONObject): MusicArtistSummary? {
-        val id = value.optString("id").takeIf(String::isNotBlank) ?: return null
-        val name = value.optString("name").takeIf(String::isNotBlank) ?: return null
+        val id = value?.optJsonString("id") ?: return null
+        val name = value?.optJsonString("name") ?: return null
         return MusicArtistSummary(
             id = MusicResourceId(MusicSource.Spotify, id),
             name = name,
@@ -105,9 +107,9 @@ internal object SpotifyJsonMapper {
         track(value.optJSONObject("item") ?: value.optJSONObject("track") ?: value)
 
     private fun artists(values: JSONArray?): List<MusicArtistRef> = values.objects().mapNotNull { value ->
-        value.optString("name").takeIf(String::isNotBlank)?.let { name ->
+        value?.optJsonString("name")?.let { name ->
             MusicArtistRef(
-                id = value.optString("id").takeIf(String::isNotBlank)
+                id = value?.optJsonString("id")
                     ?.let { MusicResourceId(MusicSource.Spotify, it) },
                 name = name,
             )
@@ -129,7 +131,7 @@ class SpotifyApiClient(
 
     suspend fun accountSummary(): MusicAccountSummary = withContext(Dispatchers.IO) {
         val root = get("me")
-        val id = root.optString("id").takeIf(String::isNotBlank)
+        val id = root?.optJsonString("id")
             ?: throw IOException("Spotify 账号响应缺少 id")
         SpotifySessionStore.updateAccountId(appContext, id)
         MusicAccountSummary(
@@ -137,7 +139,7 @@ class SpotifyApiClient(
             id = id,
             displayName = root.optString("display_name").ifBlank { id },
             avatarUrl = root.optJSONArray("images")?.optJSONObject(0)?.optString("url")?.takeIf(String::isNotBlank),
-            subtitle = root.optString("product").takeIf(String::isNotBlank),
+            subtitle = root?.optJsonString("product"),
         )
     }
 
@@ -174,7 +176,7 @@ class SpotifyApiClient(
             val root = get("me/playlists", mapOf("limit" to "50", "offset" to offset.toString()))
             val chunk = root.optJSONArray("items").objects()
             writable += chunk.filter { item ->
-                item.optBoolean("collaborative") || item.optJSONObject("owner")?.optString("id") == accountId
+                item.optBoolean("collaborative") || item.optJSONObject("owner")?.optJsonString("id") == accountId
             }.mapNotNull(SpotifyJsonMapper::playlist)
             offset += chunk.size
             val total = root.optLong("total").coerceAtLeast(0L)
@@ -281,7 +283,13 @@ class SpotifyApiClient(
     suspend fun createPlaylist(name: String): MusicPlaylistSummary = withContext(Dispatchers.IO) {
         val created = request("POST", "me/playlists", JSONObject().put("name", name.ifBlank { "New playlist" }))
         SpotifyJsonMapper.playlist(created)
-            ?: MusicPlaylistSummary(MusicResourceId(MusicSource.Spotify, created.optString("id")), name)
+            ?: MusicPlaylistSummary(
+                MusicResourceId(
+                    MusicSource.Spotify,
+                    created.optJsonString("id") ?: throw IOException("Spotify 歌单响应缺少 id"),
+                ),
+                name,
+            )
     }
 
     suspend fun renamePlaylist(playlist: MusicPlaylistSummary, name: String) = withContext(Dispatchers.IO) {

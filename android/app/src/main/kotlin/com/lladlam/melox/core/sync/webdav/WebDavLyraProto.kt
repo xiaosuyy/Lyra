@@ -3,6 +3,7 @@ package com.lladlam.melox.core.sync.webdav
 import kotlinx.serialization.protobuf.ProtoBuf
 import kotlinx.serialization.protobuf.ProtoNumber
 import kotlinx.serialization.Serializable
+import com.lladlam.melox.core.music.model.optJsonString
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
@@ -236,19 +237,19 @@ internal object WebDavLyraProto {
 
     private fun protoSongFromJson(json: JSONObject): Song? {
         val channel = WebDavLyraCodec.normalizeChannel(
-            json.optString("channelId"),
-            json.optString("album"),
+            json.optJsonString("channelId"),
+            json.optJsonString("album"),
         ) ?: "netease"
-        val audio = json.optString("audioId").takeIf(String::isNotBlank)
+        val audio = json.optJsonString("audioId")
             ?: json.optLong("id").takeIf { it != 0L }?.toString()
             ?: return null
         return Song(
             id = WebDavLyraCodec.songIdOf(channel, audio),
-            name = json.optString("name"),
-            artist = json.optString("artist"),
-            album = json.optString("album"),
+            name = json.optJsonString("name").orEmpty(),
+            artist = json.optJsonString("artist").orEmpty(),
+            album = json.optJsonString("album").orEmpty(),
             durationMs = json.optLong("durationMs", 0L),
-            coverUrl = json.optString("coverUrl").takeIf(String::isNotBlank),
+            coverUrl = json.optJsonString("coverUrl"),
             addedAt = json.optLong("addedAt", 0L),
             channelId = channel,
             audioId = audio,

@@ -13,6 +13,8 @@
  */
 package com.lladlam.melox.ui.sonify
 
+import com.lladlam.melox.core.music.model.optJsonString
+
 import android.content.Context
 import android.content.SharedPreferences
 import androidx.compose.runtime.MutableState
@@ -55,7 +57,7 @@ internal class ArtistPresentationStore(
             root.optJSONArray("palettes")?.let { array ->
                 for (i in 0 until array.length()) {
                     val item = array.optJSONObject(i) ?: continue
-                    val key = item.optString("key")
+                    val key = item.optJsonString("key").orEmpty()
                     if (key.isNotBlank() && item.has("rgb")) {
                         palettes[key] = mutableStateOf(item.optInt("rgb"))
                     }
@@ -64,7 +66,7 @@ internal class ArtistPresentationStore(
             root.optJSONArray("albumSongCounts")?.let { array ->
                 for (i in 0 until array.length()) {
                     val item = array.optJSONObject(i) ?: continue
-                    val id = item.optString("id")
+                    val id = item.optJsonString("id").orEmpty()
                     val count = item.optInt("count")
                     if (id.isNotBlank() && count > 0) albumSongCounts[id] = count
                 }
@@ -72,16 +74,16 @@ internal class ArtistPresentationStore(
             root.optJSONArray("artistPaletteKeys")?.let { array ->
                 for (i in 0 until array.length()) {
                     val item = array.optJSONObject(i) ?: continue
-                    val key = item.optString("key")
-                    val value = item.optString("value")
+                    val key = item.optJsonString("key").orEmpty()
+                    val value = item.optJsonString("value").orEmpty()
                     if (key.isNotBlank() && value.isNotBlank()) artistPaletteKeys[key] = value
                 }
             }
             root.optJSONArray("follows")?.let { array ->
                 for (i in 0 until array.length()) {
                     val item = array.optJSONObject(i) ?: continue
-                    val id = item.optString("id")
-                    val account = item.optString("account")
+                    val id = item.optJsonString("id").orEmpty()
+                    val account = item.optJsonString("account").orEmpty()
                     if (id.isNotBlank()) {
                         follows[id to account] = Follow(item.optBoolean("value"), item.optLong("at"))
                     }

@@ -12,6 +12,7 @@ import com.lladlam.melox.core.music.model.MusicArtistRef
 import com.lladlam.melox.core.music.model.MusicResourceId
 import com.lladlam.melox.core.music.model.MusicSource
 import com.lladlam.melox.core.music.model.MusicTrack
+import com.lladlam.melox.core.music.model.optJsonString
 import com.lladlam.melox.core.music.model.PlaybackResolution
 import com.lladlam.melox.core.music.model.ProviderTrackMetadata
 import com.lladlam.melox.core.music.provider.DownloadCapability
@@ -490,18 +491,18 @@ class MeloXProviderDownloadStore private constructor(context: Context) {
             for (index in 0 until array.length()) {
                 try {
                 val json = array.getJSONObject(index)
-                val source = com.lladlam.melox.core.music.model.SourceId.parse(json.optString("source")) ?: continue
-                val id = json.optString("id").takeIf(String::isNotBlank) ?: continue
-                val fileName = json.optString("fileName").takeIf(String::isNotBlank) ?: continue
+                val source = json.optJsonString("source")?.let(com.lladlam.melox.core.music.model.SourceId::parse) ?: continue
+                val id = json.optJsonString("id") ?: continue
+                val fileName = json.optJsonString("fileName") ?: continue
                 if (!fileName.matches(Regex("[a-f0-9]{64}\\.(mp3|m4a|ogg|audio)"))) continue
                 val track = json.optJSONObject("track")?.let { com.lladlam.melox.core.music.model.MeloXTrackJson.decode(it) } ?: MusicTrack(
                     id = MusicResourceId(source, id),
-                    title = json.optString("title", "未知歌曲"),
-                    artists = json.optString("artists").split(" / ").filter(String::isNotBlank)
+                    title = json.optJsonString("title") ?: "未知歌曲",
+                    artists = json.optJsonString("artists").orEmpty().split(" / ").filter(String::isNotBlank)
                         .map { name -> MusicArtistRef(name = name) },
-                    album = json.optString("album").takeIf(String::isNotBlank)
+                    album = json.optJsonString("album")
                         ?.let { name -> MusicAlbumRef(name = name) },
-                    artworkUrl = json.optString("artworkUrl").takeIf(String::isNotBlank),
+                    artworkUrl = json.optJsonString("artworkUrl"),
                     durationMs = json.optLong("durationMs").takeIf { it > 0L },
                     providerMetadata = if (source.builtIn == MusicSource.Spotify) {
                         ProviderTrackMetadata.Spotify(id)
@@ -512,11 +513,11 @@ class MeloXProviderDownloadStore private constructor(context: Context) {
                 if (file.isFile) add(
                     MeloXProviderDownloadedSong(
                         track = track,
-                        quality = AudioQualityTier.entries.firstOrNull { it.name == json.optString("quality") }
+                        quality = AudioQualityTier.entries.firstOrNull { it.name == json.optJsonString("quality") }
                             ?: AudioQualityTier.Standard,
                         fileName = fileName,
                         byteCount = file.length(),
-                        format = json.optString("format").takeIf(String::isNotBlank),
+                        format = json.optJsonString("format"),
                         bitrate = json.optInt("bitrate").takeIf { it > 0 },
                         downloadedAt = json.optLong("downloadedAt"),
                     ),

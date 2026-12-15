@@ -1,5 +1,7 @@
 package com.lladlam.melox.playback
 
+import com.lladlam.melox.core.music.model.cleanTrackId
+
 import android.net.Uri
 import androidx.media3.common.MediaItem
 import com.lladlam.melox.core.music.model.MusicResourceId
@@ -37,7 +39,9 @@ object PlaybackTrackIdentity {
     else "$Prefix${id.sourceId.value}:${Uri.encode(id.value)}"
 
     fun decode(mediaId: String): MusicResourceId? {
-        SourceResourceUri.decode(mediaId)?.let { return MusicResourceId(it.first, it.second) }
+        SourceResourceUri.decode(mediaId)?.let {
+            return it.second.cleanTrackId()?.let { value -> MusicResourceId(it.first, value) }
+        }
         mediaId.toLongOrNull()?.takeIf { it > 0L }?.let {
             return MusicResourceId(MusicSource.Netease, it.toString())
         }
@@ -48,8 +52,8 @@ object PlaybackTrackIdentity {
         val source = MusicSource.entries.firstOrNull {
             it.storageValue == payload.substring(0, separator)
         } ?: return null
-        val value = percentDecode(payload.substring(separator + 1)).trim()
-        return value.takeIf(String::isNotBlank)?.let { MusicResourceId(source, it) }
+        val value = percentDecode(payload.substring(separator + 1)).cleanTrackId()
+        return value?.let { MusicResourceId(source, it) }
     }
 
 
@@ -88,7 +92,7 @@ object PlaybackTrackIdentity {
             // Explicit source is authoritative even if the extras are malformed.
             // A numeric mediaId must not turn an unknown provider into NetEase.
             val source = SourceId.parse(sourceValue) ?: return null
-            return resourceId?.takeIf(String::isNotBlank)?.let { MusicResourceId(source, it) }
+            return resourceId?.cleanTrackId()?.let { MusicResourceId(source, it) }
         }
         return decode(mediaId)
     }

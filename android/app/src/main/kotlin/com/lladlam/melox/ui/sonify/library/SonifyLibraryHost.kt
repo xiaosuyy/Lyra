@@ -301,18 +301,21 @@ internal fun SonifyLibraryHost(
                 val songs = localProvider.aggregationTracks(page = 1, pageSize = 1000)
                     .items
                     .map(MeloXLegacyUiBridge::track)
-                val byFileKey = songs.associateBy { it.providerTrack?.id?.value }
                 val playlists = localMusicRepository.playlists().map { playlist ->
+                    val tracks = localProvider.resolvedPlaylistTracks(playlist)
+                    val songs = tracks.map(MeloXLegacyUiBridge::track)
                     SonifyPlaylistTarget(
                         summary = NeteasePlaylistSummary(
                             id = localPlaylistLegacyId(playlist.id),
                             name = playlist.name,
-                            coverUrl = null,
-                            trackCount = playlist.trackKeys.size,
+                            coverUrl = songs.firstNotNullOfOrNull { song ->
+                                song.artworkUrl?.takeIf(String::isNotBlank)
+                            },
+                            trackCount = songs.size,
                             creatorName = "本地",
                             isMeloXLocal = true,
                         ),
-                        providedSongs = playlist.trackKeys.mapNotNull(byFileKey::get),
+                        providedSongs = songs,
                         localPlaylistKey = playlist.id,
                     )
                 }
@@ -483,6 +486,7 @@ internal fun SonifyLibraryHost(
                     meloXPageExit(toRight = true)).using(null)
             }
         },
+        contentKey = { route -> route.contentKey },
         label = "SonifyLibraryPage",
     ) { route ->
         CompositionLocalProvider(
@@ -871,12 +875,53 @@ internal fun SonifyLibraryHost(
 
         is SonifyLibraryRoute.Playlist -> {
             val provided = route.target.providedSongs
+            val localPlaylistKey = route.target.localPlaylistKey
             if (provided != null) {
                 MeloXUnifiedSongListDetailScreen(
                     playlist = route.target.summary,
                     songs = provided,
                     onBack = { pop() },
                     source = if (route.target.summary.isMeloXLocal) null else MusicSource.Local,
+                    onRemoveFromPlaylist = localPlaylistKey?.let { key ->
+                        { song ->
+                            song.providerTrack?.let { track ->
+                                scope.launch {
+                                    runCatching {
+                                        withContext(Dispatchers.IO) {
+                                            localProvider.removeTrackFromPlaylist(
+                                                track,
+                                                com.lladlam.melox.core.music.model.MusicPlaylistSummary(
+                                                    id = com.lladlam.melox.core.music.model.MusicResourceId(MusicSource.Local, key),
+                                                    title = route.target.summary.name,
+                                                    trackCount = route.target.summary.trackCount,
+                                                ),
+                                            )
+                                        }
+                                    }
+                                    val index = stack.indexOfLast {
+                                        it is SonifyLibraryRoute.Playlist && it.target.localPlaylistKey == key
+                                    }
+                                    if (index >= 0) {
+                                        val currentRoute = stack[index] as SonifyLibraryRoute.Playlist
+                                        val target = currentRoute.target
+                                        val remaining = target.providedSongs?.filterNot { it.id == song.id }
+                                        stack[index] = currentRoute.copy(
+                                            target = target.copy(
+                                                summary = target.summary.copy(
+                                                    trackCount = (target.summary.trackCount - 1).coerceAtLeast(0),
+                                                    coverUrl = remaining?.firstNotNullOfOrNull { item ->
+                                                        item.artworkUrl?.takeIf(String::isNotBlank)
+                                                    },
+                                                ),
+                                                providedSongs = remaining,
+                                            ),
+                                        )
+                                    }
+                                    localSongsRevision++
+                                }
+                            }
+                        }
+                    },
                 )
             } else {
                 MeloXUnifiedPlaylistDetailScreen(

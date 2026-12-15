@@ -6,6 +6,8 @@ import com.lladlam.melox.core.music.model.MusicArtistRef
 import com.lladlam.melox.core.music.model.MusicResourceId
 import com.lladlam.melox.core.music.model.MusicTrack
 import com.lladlam.melox.core.music.model.TrackAvailability
+import com.lladlam.melox.core.music.model.cleanTrackId
+import com.lladlam.melox.core.music.model.optJsonString
 import org.json.JSONArray
 import org.json.JSONObject
 import java.security.MessageDigest
@@ -49,7 +51,7 @@ object WebDavLyraCodec {
      * "Netease..."）。仍为空返回 null，由调用方决定默认值。
      */
     fun normalizeChannel(rawChannelId: String?, albumHint: String? = null): String? {
-        val channel = rawChannelId?.trim()?.takeIf(String::isNotBlank)
+        val channel = rawChannelId?.trim()?.cleanTrackId()
             ?.lowercase(java.util.Locale.US)
             ?.let(::normalizeChannelAlias)
         if (channel != null) return channel
@@ -124,8 +126,8 @@ object WebDavLyraCodec {
     fun identityOf(track: MusicTrack): Pair<Long, String>? {
         val channel = dataClassOf(track)
         if (channel == "local") return null
-        val audio = audioIdOf(track)
-        if (audio.isBlank()) return null
+        val audio = audioIdOf(track).cleanTrackId()
+            ?: return null
         return songIdOf(channel, audio) to channel
     }
 
@@ -136,12 +138,12 @@ object WebDavLyraCodec {
 
     /** 最近播放条目 -> Lyra stableKey；来源不明（本地文件等）返回 null。 */
     internal fun entryLyraKey(entry: com.lladlam.melox.playback.MeloXRecentPlayStore.Entry): String? {
-        val channel = entry.sourceValue?.trim()?.takeIf(String::isNotBlank)
+        val channel = entry.sourceValue?.trim()?.cleanTrackId()
             ?.let(::lyraChannelOf)
             ?: return null
         if (channel == "local") return null
-        val audio = entry.resourceId?.trim()?.takeIf(String::isNotBlank)
-            ?: entry.mediaId.trim().takeIf(String::isNotBlank)
+        val audio = entry.resourceId?.cleanTrackId()
+            ?: entry.mediaId.trim().cleanTrackId()
             ?: return null
         return "${songIdOf(channel, audio)}|$channel|"
     }
@@ -159,7 +161,7 @@ object WebDavLyraCodec {
     ): MusicTrack? {
         val channel = normalizeChannel(channelId, album) ?: "netease"
         if (channel == "local") return null
-        val audio = audioId?.takeIf(String::isNotBlank)
+        val audio = audioId?.trim()?.cleanTrackId()
             ?: protoId.takeIf { it != 0L }?.toString()
             ?: return null
         val sourceId = parseChannelLenient(meloXSourceValueOf(channel)) ?: return null
@@ -209,21 +211,21 @@ object WebDavLyraCodec {
 
     /** SyncSong JSON -> MeloX track（优先用 matchedSongId 里的 MeloX 原始 JSON）。 */
     fun decodeSong(value: JSONObject): MusicTrack? {
-        val rawMeloX = value.optString("matchedSongId").takeIf(String::isNotBlank)
+        val rawMeloX = value.optJsonString("matchedSongId")
         if (rawMeloX != null) {
             runCatching { MeloXTrackJson.decode(JSONObject(rawMeloX)) }.getOrNull()?.let { decoded ->
                 return repairLegacyChannel(decoded)
             }
         }
-        val name = value.optString("name")
-        val artist = value.optString("artist")
-        val album = value.optString("album")
-        val channel = normalizeChannel(value.optString("channelId"), album) ?: "netease"
+        val name = value.optJsonString("name").orEmpty()
+        val artist = value.optJsonString("artist").orEmpty()
+        val album = value.optJsonString("album").orEmpty()
+        val channel = normalizeChannel(value.optJsonString("channelId"), album) ?: "netease"
         if (channel == "local") return null
-        val audio = value.optString("audioId").takeIf(String::isNotBlank)
+        val audio = value.optJsonString("audioId")
             ?: value.optLong("id").takeIf { it != 0L }?.toString()
             ?: return null
-        val cover = value.optString("coverUrl").takeIf(String::isNotBlank)
+        val cover = value.optJsonString("coverUrl")
         val sourceId = parseChannelLenient(meloXSourceValueOf(channel)) ?: return null
         return MusicTrack(
             id = MusicResourceId(sourceId, audio),

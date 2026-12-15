@@ -11,6 +11,8 @@ import com.lladlam.melox.core.music.model.MusicResourceId
 import com.lladlam.melox.core.music.model.MusicTrack
 import com.lladlam.melox.core.music.model.TrackDedupe
 import com.lladlam.melox.core.music.model.SourceId
+import com.lladlam.melox.core.music.model.cleanTrackId
+import com.lladlam.melox.core.music.model.optJsonString
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -52,8 +54,8 @@ internal object MeloXRecentPlayStore {
             standardJson?.let { raw ->
                 runCatching { MeloXTrackJson.decode(JSONObject(raw)) }.getOrNull()?.let { return it }
             }
-            val sourceId = sourceValue?.let(SourceId::parse) ?: return null
-            val resource = resourceId?.takeIf(String::isNotBlank) ?: return null
+            val sourceId = sourceValue?.cleanTrackId()?.let(SourceId::parse) ?: return null
+            val resource = resourceId?.cleanTrackId() ?: return null
             return MusicTrack(
                 id = MusicResourceId(sourceId, resource),
                 title = title.ifBlank { "未知歌曲" },
@@ -154,9 +156,9 @@ internal object MeloXRecentPlayStore {
         val identity = PlaybackTrackIdentity.decode(item.mediaId)
         val entry = Entry(
             mediaId = item.mediaId,
-            sourceValue = extras?.getString(PlaybackTrackIdentity.SourceExtra)
+            sourceValue = extras?.getString(PlaybackTrackIdentity.SourceExtra)?.cleanTrackId()
                 ?: identity?.sourceId?.value,
-            resourceId = extras?.getString(PlaybackTrackIdentity.ResourceIdExtra)
+            resourceId = extras?.getString(PlaybackTrackIdentity.ResourceIdExtra)?.cleanTrackId()
                 ?: identity?.value,
             title = extras?.getString(PlaybackTrackIdentity.TitleExtra)
                 ?.takeIf(String::isNotBlank)
@@ -171,7 +173,7 @@ internal object MeloXRecentPlayStore {
                 ?.takeIf(String::isNotBlank)
                 ?: metadata.artworkUri?.toString(),
             durationMs = extras?.getLong(PlaybackTrackIdentity.DurationMsExtra, 0L) ?: 0L,
-            standardJson = extras?.getString(PlaybackTrackIdentity.TrackJsonExtra),
+            standardJson = extras?.getString(PlaybackTrackIdentity.TrackJsonExtra)?.cleanTrackId(),
             playedAtMs = System.currentTimeMillis(),
             resumePositionMs = resumePositionMs.coerceAtLeast(0L),
         )
@@ -235,18 +237,18 @@ internal object MeloXRecentPlayStore {
         return buildList {
             for (index in 0 until array.length()) {
                 val value = array.optJSONObject(index) ?: continue
-                val mediaId = value.optString("mediaId").takeIf(String::isNotBlank) ?: continue
+                val mediaId = value.optJsonString("mediaId") ?: continue
                 add(
                     Entry(
                         mediaId = mediaId,
-                        sourceValue = value.optString("source").takeIf(String::isNotBlank),
-                        resourceId = value.optString("resourceId").takeIf(String::isNotBlank),
-                        title = value.optString("title"),
-                        artist = value.optString("artist"),
-                        album = value.optString("album"),
-                        artworkUrl = value.optString("artwork").takeIf(String::isNotBlank),
+                        sourceValue = value.optJsonString("source"),
+                        resourceId = value.optJsonString("resourceId"),
+                        title = value.optJsonString("title").orEmpty(),
+                        artist = value.optJsonString("artist").orEmpty(),
+                        album = value.optJsonString("album").orEmpty(),
+                        artworkUrl = value.optJsonString("artwork"),
                         durationMs = value.optLong("durationMs", 0L),
-                        standardJson = value.optString("standard").takeIf(String::isNotBlank),
+                        standardJson = value.optJsonString("standard"),
                         playedAtMs = value.optLong("playedAt", 0L),
                         resumePositionMs = value.optLong("resumeAt", 0L),
                     ),

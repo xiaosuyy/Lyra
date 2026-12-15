@@ -26,6 +26,7 @@ import com.lladlam.melox.core.lyrics.LyricsDocument
 import com.lladlam.melox.core.music.model.MusicPlaylistDetail
 import com.lladlam.melox.core.music.model.MusicPlaylistSummary
 import com.lladlam.melox.core.music.model.TrackDedupe
+import com.lladlam.melox.playback.MeloXRecentPlayStore
 import java.util.UUID
 
 class LocalProvider(context: Context) : MusicProvider, SearchCapability, PlaybackCapability,
@@ -122,10 +123,40 @@ class LocalProvider(context: Context) : MusicProvider, SearchCapability, Playbac
             )
         }
         val local = repository.playlists().firstOrNull { it.id == playlist.id.value }
-        val tracks = local?.trackKeys.orEmpty()
-            .mapNotNull(repository::track)
-            .map { it.toMusicTrack() }
+        val tracks = local?.let { resolvedPlaylistTracks(it) }.orEmpty()
         return MusicPlaylistDetail(playlist.copy(trackCount = tracks.size), tracks, tracks.size.toLong())
+    }
+
+    /** 自建歌单曲目：本地曲库记录优先，其次跨源快照，最后兜底恢复旧版遗留的在线歌曲 key。 */
+    fun resolvedPlaylistTracks(playlist: LocalPlaylist): List<MusicTrack> {
+        val localByKey = repository.tracks().associateBy { it.fileKey }
+        var recovered: Map<String, MusicTrack>? = null
+        fun recover(key: String): MusicTrack? {
+            val map = recovered ?: buildMap {
+                MeloXRecentPlayStore.entries(appContext).forEach { entry ->
+                    val resourceId = entry.resourceId ?: return@forEach
+                    if (resourceId in this) return@forEach
+                    val track = entry.toMusicTrack() ?: return@forEach
+                    put(resourceId, track)
+                }
+                MeloXUnifiedFavorites.tracks(appContext).forEach {
+                    if (it.id.value !in this) put(it.id.value, it)
+                }
+            }.also { recovered = it }
+            return map[key] ?: key.toLongOrNull()?.takeIf { it > 0L }?.let { id ->
+                MusicTrack(
+                    id = MusicResourceId(MusicSource.Netease, key),
+                    title = "未知歌曲",
+                    artists = listOf(MusicArtistRef(name = "未知歌手")),
+                    providerMetadata = ProviderTrackMetadata.Netease(id),
+                )
+            }
+        }
+        return playlist.trackKeys.mapNotNull { key ->
+            localByKey[key]?.toMusicTrack()
+                ?: playlist.trackSnapshots[key]
+                ?: recover(key)
+        }
     }
 
     override suspend fun addTrackToPlaylist(track: MusicTrack, playlist: MusicPlaylistSummary) {
@@ -140,6 +171,7 @@ class LocalProvider(context: Context) : MusicProvider, SearchCapability, Playbac
                 trackKeys = (current.trackKeys + track.id.value).distinct(),
                 // 记录重加时间：晚于删除墓碑的歌会复活（同步语义），并清掉本机墓碑。
                 trackAddedAt = current.trackAddedAt + (track.id.value to System.currentTimeMillis()),
+                trackSnapshots = current.trackSnapshots + (track.id.value to track),
             ),
         )
         repository.clearPlaylistSongTombstone(playlist.id.value, track.id.value)
@@ -171,7 +203,10 @@ class LocalProvider(context: Context) : MusicProvider, SearchCapability, Playbac
             return
         }
         repository.playlists().firstOrNull { it.id == playlist.id.value }?.let {
-            repository.savePlaylist(it.copy(trackKeys = it.trackKeys.filterNot { key -> key == track.id.value }))
+            repository.savePlaylist(it.copy(
+                trackKeys = it.trackKeys.filterNot { key -> key == track.id.value },
+                trackSnapshots = it.trackSnapshots - track.id.value,
+            ))
             // 记歌单内删歌墓碑：同步后另一台设备不把这首歌加回来。
             // （reorderPlaylistTrack 同样走 filterNot 但立即重加同 key，不能记。）
             repository.recordPlaylistSongTombstone(it.id, track.id.value)

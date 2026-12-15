@@ -2224,6 +2224,7 @@ internal fun MeloXUnifiedSongListDetailScreen(
     artworkSharedKey: String? = null,
     source: MusicSource? = null,
     onRefresh: (() -> Unit)? = null,
+    onRemoveFromPlaylist: ((SearchSong) -> Unit)? = null,
 ) {
     val context = LocalContext.current.applicationContext
     val client = remember(context) {
@@ -2240,6 +2241,7 @@ internal fun MeloXUnifiedSongListDetailScreen(
         providedSongs = songs,
         providedSource = source,
         onRefreshProvidedSongs = onRefresh,
+        onRemoveFromPlaylist = onRemoveFromPlaylist,
         artworkSharedKey = artworkSharedKey,
     )
     }
@@ -2404,6 +2406,7 @@ private fun MeloXPlaylistDetailScreen(
     providedSongs: List<SearchSong>? = null,
     providedSource: MusicSource? = null,
     onRefreshProvidedSongs: (() -> Unit)? = null,
+    onRemoveFromPlaylist: ((SearchSong) -> Unit)? = null,
     /**
      * 网易云系统歌单「我喜欢的音乐」的 id（来自资料库快照 `likedPlaylistId`）。
      * 它既不能删除也不能取消订阅，详情页据此隐藏收藏按钮。（2026-10-07）
@@ -3191,6 +3194,7 @@ private fun MeloXPlaylistDetailScreen(
                             },
                             onPlayNext = { PlaybackCommands.playNext(context, song) },
                             onPlayLast = { PlaybackCommands.addToQueue(context, song) },
+                            onRemoveFromPlaylist = onRemoveFromPlaylist?.let { remove -> { remove(song) } },
                         )
                         if (song.id != filteredSongs.lastOrNull()?.id) {
                             HorizontalDivider(
@@ -3731,6 +3735,7 @@ private fun MeloXPlaylistTrackRow(
     onMore: () -> Unit,
     onPlayNext: () -> Unit,
     onPlayLast: () -> Unit,
+    onRemoveFromPlaylist: (() -> Unit)? = null,
 ) {
     var showMoreMenu by remember(song.id) { mutableStateOf(false) }
     var shareData by remember(song.id) { mutableStateOf<MusicShareData?>(null) }
@@ -3767,7 +3772,7 @@ private fun MeloXPlaylistTrackRow(
         moreMenu = {
             MeloXSongActionsMenu(
                 expanded = showMoreMenu,
-                actions = listOf(
+                actions = listOfNotNull(
                     MeloXSongActionMenuItem(stringResource(R.string.player_play_next), MeloXSymbol.Next) {
                         onPlayNext()
                     },
@@ -3777,6 +3782,16 @@ private fun MeloXPlaylistTrackRow(
                     MeloXSongActionMenuItem(stringResource(R.string.player_system_share), MeloXSymbol.Share) {
                         showMoreMenu = false
                         shareData = MusicShareManager.dataFor(song)
+                    },
+                    onRemoveFromPlaylist?.let { remove ->
+                        MeloXSongActionMenuItem(
+                            "从此歌单中移除",
+                            MeloXSymbol.Trash,
+                            tint = MaterialTheme.colorScheme.error,
+                        ) {
+                            showMoreMenu = false
+                            remove()
+                        }
                     },
                     MeloXSongActionMenuItem(stringResource(R.string.player_more_actions), MeloXSymbol.MoreVertical) {
                         onMore()

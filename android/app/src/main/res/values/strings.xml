@@ -161,6 +161,7 @@
     <string name="player_cancel_sleep">Cancel timer</string>
     <string name="player_loading_playlists">Loading playlists</string>
     <string name="player_new_playlist">New playlist</string>
+    <string name="player_local_playlists">Local playlists</string>
     <string name="player_rename_playlist">Rename</string>
     <string name="player_move_up">Move up</string>
     <string name="player_move_down">Move down</string>

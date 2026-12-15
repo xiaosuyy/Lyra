@@ -76,16 +76,16 @@ internal object MeloXTrackJson {
     }
 
     fun decode(value: JSONObject): MusicTrack? {
-        val source = SourceId.parse(value.optString("source")) ?: return null
-        val id = value.optString("id").takeIf(String::isNotBlank) ?: return null
-        val title = value.optString("title").takeIf(String::isNotBlank) ?: return null
+        val source = value.optJsonString("source")?.let(SourceId::parse) ?: return null
+        val id = value.optJsonString("id") ?: return null
+        val title = value.optJsonString("title") ?: return null
         val artists = value.optJSONArray("artists")?.let { array ->
             buildList {
                 for (index in 0 until array.length()) {
                     val item = array.optJSONObject(index) ?: continue
-                    val name = item.optString("name").takeIf(String::isNotBlank) ?: continue
-                    val artistSource = item.optString("artistSource").takeIf(String::isNotBlank)
-                    val artistId = item.optString("artistId").takeIf(String::isNotBlank)
+                    val name = item.optJsonString("name") ?: continue
+                    val artistSource = item.optJsonString("artistSource")
+                    val artistId = item.optJsonString("artistId")
                     add(
                         MusicArtistRef(
                             id = artistSource?.let { sourceValue ->
@@ -98,15 +98,15 @@ internal object MeloXTrackJson {
             }
         }.orEmpty()
         val albumValue = value.optJSONObject("album")
-        val album = albumValue?.optString("name")?.takeIf(String::isNotBlank)?.let { name ->
-            val albumSource = albumValue.optString("albumSource").takeIf(String::isNotBlank)
-            val albumId = albumValue.optString("albumId").takeIf(String::isNotBlank)
+        val album = albumValue?.optJsonString("name")?.let { name ->
+            val albumSource = albumValue.optJsonString("albumSource")
+            val albumId = albumValue.optJsonString("albumId")
             MusicAlbumRef(
                 id = albumSource?.let { sourceValue ->
                     SourceId.parse(sourceValue)
                 }?.let { albumSourceValue -> MusicResourceId(albumSourceValue, albumId ?: return@let null) },
                 name = name,
-                artworkUrl = albumValue.optString("artworkUrl").takeIf(String::isNotBlank),
+                artworkUrl = albumValue.optJsonString("artworkUrl"),
             )
         }
         return MusicTrack(
@@ -114,13 +114,13 @@ internal object MeloXTrackJson {
             title = title,
             artists = artists.ifEmpty { listOf(MusicArtistRef(name = "未知歌手")) },
             album = album,
-            artworkUrl = value.optString("artwork").takeIf(String::isNotBlank) ?: album?.artworkUrl,
+            artworkUrl = value.optJsonString("artwork") ?: album?.artworkUrl,
             durationMs = value.optLong("durationMs", 0L).takeIf { it > 0L },
             availability = runCatching {
-                TrackAvailability.valueOf(value.optString("availability"))
+                TrackAvailability.valueOf(value.optJsonString("availability").orEmpty())
             }.getOrDefault(TrackAvailability.Unknown),
             bestQuality = runCatching {
-                AudioQualityTier.valueOf(value.optString("bestQuality"))
+                AudioQualityTier.valueOf(value.optJsonString("bestQuality").orEmpty())
             }.getOrNull(),
             bestBitrate = value.optInt("bestBitrate", 0).takeIf { it > 0 },
             providerMetadata = decodeMetadata(value.optJSONObject("metadata")),
@@ -217,31 +217,31 @@ internal object MeloXTrackJson {
         return when (value.optString("type")) {
             "netease" -> value.optLong("numericId", 0L).takeIf { it > 0L }
                 ?.let { ProviderTrackMetadata.Netease(it) } ?: ProviderTrackMetadata.Empty
-            "qq" -> value.optString("songMid").takeIf(String::isNotBlank)?.let { songMid ->
+            "qq" -> value.optJsonString("songMid")?.let { songMid ->
                 ProviderTrackMetadata.QQMusic(
                     songMid = songMid,
-                    mediaMid = value.optString("mediaMid").takeIf(String::isNotBlank),
+                    mediaMid = value.optJsonString("mediaMid"),
                     numericSongId = value.optLong("numericSongId", 0L).takeIf { it > 0L },
                 )
             } ?: ProviderTrackMetadata.Empty
-            "kugou" -> value.optString("hash").takeIf(String::isNotBlank)?.let { hash ->
+            "kugou" -> value.optJsonString("hash")?.let { hash ->
                 ProviderTrackMetadata.Kugou(
                     hash = hash,
                     albumAudioId = value.optLong("albumAudioId", 0L).takeIf { it > 0L },
-                    albumId = value.optString("albumId").takeIf(String::isNotBlank),
+                    albumId = value.optJsonString("albumId"),
                 )
             } ?: ProviderTrackMetadata.Empty
             "kuwo" -> value.optLong("mid", 0L).takeIf { it > 0L }
                 ?.let { ProviderTrackMetadata.Kuwo(it) } ?: ProviderTrackMetadata.Empty
-            "apple" -> value.optString("catalogId").takeIf(String::isNotBlank)?.let { catalogId ->
+            "apple" -> value.optJsonString("catalogId")?.let { catalogId ->
                 ProviderTrackMetadata.AppleMusic(
                     catalogId = catalogId,
-                    storefront = value.optString("storefront").ifBlank { "us" },
-                    previewUrl = value.optString("previewUrl").takeIf(String::isNotBlank),
+                    storefront = value.optJsonString("storefront") ?: "us",
+                    previewUrl = value.optJsonString("previewUrl"),
                 )
             } ?: ProviderTrackMetadata.Empty
             "bilibili" -> {
-                val bvid = value.optString("bvid").takeIf(String::isNotBlank)
+                val bvid = value.optJsonString("bvid")
                 val cid = value.optLong("cid", 0L).takeIf { it > 0L }
                 if (bvid == null || cid == null) ProviderTrackMetadata.Empty else {
                     ProviderTrackMetadata.Bilibili(
@@ -252,21 +252,21 @@ internal object MeloXTrackJson {
                     )
                 }
             }
-            "spotify" -> value.optString("trackId").takeIf(String::isNotBlank)?.let { trackId ->
+            "spotify" -> value.optJsonString("trackId")?.let { trackId ->
                 ProviderTrackMetadata.Spotify(
                     trackId = trackId,
-                    isrc = value.optString("isrc").takeIf(String::isNotBlank),
+                    isrc = value.optJsonString("isrc"),
                 )
             } ?: ProviderTrackMetadata.Empty
-            "youtube" -> value.optString("videoId").takeIf(String::isNotBlank)?.let { videoId ->
+            "youtube" -> value.optJsonString("videoId")?.let { videoId ->
                 ProviderTrackMetadata.YouTube(
                     videoId = videoId,
-                    setVideoId = value.optString("setVideoId").takeIf(String::isNotBlank),
+                    setVideoId = value.optJsonString("setVideoId"),
                 )
             } ?: ProviderTrackMetadata.Empty
             "local" -> {
-                val contentUri = value.optString("contentUri").takeIf(String::isNotBlank)
-                val fileKey = value.optString("fileKey").takeIf(String::isNotBlank)
+                val contentUri = value.optJsonString("contentUri")
+                val fileKey = value.optJsonString("fileKey")
                 if (contentUri == null || fileKey == null) ProviderTrackMetadata.Empty else {
                     ProviderTrackMetadata.Local(contentUri = contentUri, fileKey = fileKey)
                 }

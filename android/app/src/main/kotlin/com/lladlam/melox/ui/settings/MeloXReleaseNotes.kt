@@ -16,12 +16,16 @@ internal object MeloXReleaseNotesCatalog {
     }
 
     private val chineseEntries = listOf(
-        "修复歌单中同一首歌出现多次（如 WebDAV 同步歌单）时，打开歌单详情闪退的问题。",
-        "搜索结果、专辑详情、批量下载与播放记录等列表同样修复，重复曲目可正常显示。",
+        "修复打开部分歌单后自动播放第一首时卡住、无法播放的问题。",
+        "修复本地自建歌单添加在线歌曲后详情空白的问题，并自动使用歌曲封面作为歌单封面。",
+        "播放详情“更多”中所有音源均支持添加到歌单。",
+        "本地歌单左滑支持“从此歌单中移除”，移除歌曲不再触发页面转场动画。",
     )
 
     private val englishEntries = listOf(
-        "Fixed a crash when opening a playlist that contains the same track more than once (common in synced WebDAV playlists).",
-        "Search results, album details, batch download and play history lists were hardened the same way, so duplicate tracks display normally.",
+        "Fixed some playlists getting stuck when auto-playing the first track after opening.",
+        "Fixed local playlists appearing blank after adding online tracks, and added automatic covers from song artwork.",
+        "All sources now offer Add to playlist in the player More menu.",
+        "Local playlists now support Remove from this playlist via swipe, without an unwanted page transition.",
     )
 }

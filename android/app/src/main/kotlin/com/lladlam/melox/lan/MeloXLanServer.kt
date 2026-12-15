@@ -1,5 +1,7 @@
 package com.lladlam.melox.lan
 
+import com.lladlam.melox.core.music.model.optJsonString
+
 import android.util.Log
 import com.lladlam.melox.core.network.readBoundedLine
 import java.io.BufferedReader
@@ -505,7 +507,7 @@ internal class MeloXLanServer(
         }
 
         fun sendRequest(value: JSONObject): String? {
-            val id = value.optString("id").ifBlank { java.util.UUID.randomUUID().toString() }
+            val id = value.optJsonString("id") ?: java.util.UUID.randomUUID().toString()
             value.put("id", id).put("type", "request")
             return if (send(value)) id else null
         }

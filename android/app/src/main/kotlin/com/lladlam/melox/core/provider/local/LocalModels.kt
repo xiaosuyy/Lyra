@@ -1,6 +1,7 @@
 package com.lladlam.melox.core.provider.local
 
 import com.lladlam.melox.core.lyrics.LyricsDocument
+import com.lladlam.melox.core.music.model.MusicTrack
 
 data class LocalTrackRecord(
     val fileKey: String,
@@ -39,4 +40,6 @@ data class LocalPlaylist(
      * 语义一致。旧数据 / 缺失的 key 视为 0（墓碑恒胜）。
      */
     val trackAddedAt: Map<String, Long> = emptyMap(),
+    /** 跨源歌曲的完整快照（key → track），在线歌曲加入本地自建歌单后靠它落库与恢复。 */
+    val trackSnapshots: Map<String, MusicTrack> = emptyMap(),
 )

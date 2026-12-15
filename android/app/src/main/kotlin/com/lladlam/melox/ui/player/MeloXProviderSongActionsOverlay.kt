@@ -142,8 +142,15 @@ internal fun MeloXProviderSongActionsOverlay(
     val canDownload = identity.sourceId.builtIn != MusicSource.Local &&
         (downloadCapability != null || playbackCapability != null)
     val downloadStore = remember { MeloXProviderDownloadStore.get(context) }
-    val playlistWriteCapability = provider as? PlaylistWriteCapability
-    val playlistSyncCapability = provider as? PlaylistSyncCapability
+    val localPlaylistProvider = remember(context) {
+        registry[MusicSource.Local] as? com.lladlam.melox.core.provider.local.LocalProvider
+    }
+    val playlistWriteCapability = (provider as? PlaylistWriteCapability)?.takeIf {
+        identity.sourceId.builtIn != MusicSource.Local
+    }
+    val playlistSyncCapability = (provider as? PlaylistSyncCapability)?.takeIf {
+        identity.sourceId.builtIn != MusicSource.Local
+    }
     val accountManager = remember { ProviderAccountManager(context) }
     val providerLoggedIn = remember(identity.sourceId, visible, generation) {
         identity.sourceId.builtIn?.let { accountManager.state(it).loggedIn } ?: (provider != null)
@@ -172,6 +179,8 @@ internal fun MeloXProviderSongActionsOverlay(
     var favoriteKnownState by remember(identity) { mutableStateOf<Boolean?>(null) }
     var favoriteWorking by remember(identity) { mutableStateOf(false) }
     var writablePlaylists by remember(identity) { mutableStateOf<List<MusicPlaylistSummary>>(emptyList()) }
+    var localPlaylists by remember(identity) { mutableStateOf<List<MusicPlaylistSummary>>(emptyList()) }
+    var createPlaylistLocally by remember(identity) { mutableStateOf(true) }
     var showCreatePlaylist by remember(identity, visible, page) { mutableStateOf(false) }
     var newPlaylistName by androidx.compose.runtime.saveable.rememberSaveable(identity, visible, page) { mutableStateOf("") }
     var playlistsLoading by remember(identity) { mutableStateOf(false) }
@@ -288,35 +297,57 @@ internal fun MeloXProviderSongActionsOverlay(
                                             modifier = Modifier.weight(1f),
                                         )
                                     }
-                                    if (playlistWriteCapability != null) {
-                                        MeloXQuickActionTile(
-                                            label = if (providerLoggedIn) stringResource(R.string.player_add_to_playlist) else stringResource(R.string.player_login_for_playlist, identity.sourceId.displayName),
-                                            symbol = MeloXSymbol.AddToPlaylist,
-                                            onClick = {
-                                                page = ProviderSongActionPage.Playlists
-                                                playlistsLoading = true
-                                                actionStatus = null
-                                                actionError = null
-                                                scope.launch {
+                                    MeloXQuickActionTile(
+                                        label = stringResource(R.string.player_add_to_playlist),
+                                        symbol = MeloXSymbol.AddToPlaylist,
+                                        onClick = {
+                                            page = ProviderSongActionPage.Playlists
+                                            playlistsLoading = true
+                                            actionStatus = null
+                                            actionError = null
+                                            scope.launch {
+                                                val localProvider = localPlaylistProvider
+                                                runCatching {
+                                                    withContext(Dispatchers.IO) {
+                                                        if (localProvider != null) {
+                                                            loadAllMusicPages(key = { it.id }) { p ->
+                                                                localProvider.writablePlaylists(page = p, pageSize = 50)
+                                                            }
+                                                        } else {
+                                                            emptyList()
+                                                        }
+                                                    }
+                                                }.onSuccess { playlists ->
+                                                    localPlaylists = playlists
+                                                }.onFailure { failure ->
+                                                    localPlaylists = emptyList()
+                                                    actionError = failure.message ?: context.getString(R.string.player_writable_playlists_failed)
+                                                }
+                                                val providerCapability = playlistWriteCapability
+                                                if (providerCapability != null && providerLoggedIn) {
                                                     runCatching {
                                                         withContext(Dispatchers.IO) {
                                                             loadAllMusicPages(key = { it.id }) { p ->
-                                                                playlistWriteCapability.writablePlaylists(page = p, pageSize = 50)
+                                                                providerCapability.writablePlaylists(page = p, pageSize = 50)
                                                             }
                                                         }
                                                     }.onSuccess { playlists ->
                                                         writablePlaylists = playlists
-                                                        if (playlists.isEmpty()) actionError = context.getString(R.string.player_no_user_playlists)
+                                                        if (playlists.isEmpty() && localPlaylists.isEmpty()) {
+                                                            actionError = context.getString(R.string.player_no_user_playlists)
+                                                        }
                                                     }.onFailure { failure ->
                                                         writablePlaylists = emptyList()
                                                         actionError = failure.message ?: context.getString(R.string.player_writable_playlists_failed)
                                                     }
-                                                    playlistsLoading = false
+                                                } else {
+                                                    writablePlaylists = emptyList()
                                                 }
-                                            },
-                                            modifier = Modifier.weight(1f),
-                                        )
-                                    }
+                                                playlistsLoading = false
+                                            }
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                    )
                                 }
                                 // 下载中实时进度条（B站 / QQ 等三方音源，播哪个下哪个）。
                                 val providerProgressNow = downloadStore.downloadProgress["${identity.sourceId.value}:${identity.value}"]
@@ -488,41 +519,87 @@ internal fun MeloXProviderSongActionsOverlay(
                             }
 
                             ProviderSongActionPage.Playlists -> {
+                                ProviderActionItem(
+                                    title = stringResource(R.string.player_new_playlist),
+                                    symbol = "＋",
+                                    enabled = !playlistWriteWorking,
+                                ) {
+                                    createPlaylistLocally = true
+                                    newPlaylistName = ""
+                                    showCreatePlaylist = true
+                                }
                                 if (playlistSyncCapability != null && providerLoggedIn) {
                                     ProviderActionItem(
-                                        title = stringResource(R.string.player_new_playlist),
+                                        title = "${stringResource(R.string.player_new_playlist)} · ${identity.sourceId.displayName}",
                                         symbol = "＋",
                                         enabled = !playlistWriteWorking,
                                     ) {
+                                        createPlaylistLocally = false
                                         newPlaylistName = ""
                                         showCreatePlaylist = true
                                     }
                                 }
-                                when {
-                                    playlistsLoading -> ProviderActionItem(stringResource(R.string.player_loading_writable), "…", enabled = false) {}
-                                    writablePlaylists.isEmpty() -> ProviderActionItem(stringResource(R.string.player_no_writable), "—", enabled = false) {}
-                                    else -> writablePlaylists.forEach { playlist ->
-                                        ProviderActionItem(
-                                            title = playlist.title,
-                                            symbol = "▣",
-                                            enabled = !playlistWriteWorking,
-                                        ) {
-                                            val capability = playlistWriteCapability ?: return@ProviderActionItem
-                                            playlistWriteWorking = true
-                                            actionError = null
-                                            actionStatus = null
-                                            scope.launch {
-                                                runCatching {
-                                                    capability.addTrackToPlaylist(actionTrack, playlist)
-                                                }.onSuccess {
-                                                    actionStatus = context.getString(R.string.player_added_to_playlist, playlist.title)
-                                                    page = ProviderSongActionPage.Main
-                                                }.onFailure { failure ->
-                                                    actionError = failure.message ?: context.getString(R.string.player_add_playlist_failed)
+                                if (playlistsLoading) {
+                                    ProviderActionItem(stringResource(R.string.player_loading_writable), "…", enabled = false) {}
+                                } else {
+                                    if (localPlaylists.isNotEmpty()) {
+                                        PageHeading(stringResource(R.string.player_local_playlists))
+                                        localPlaylists.forEach { playlist ->
+                                            ProviderActionItem(
+                                                title = playlist.title,
+                                                symbol = "▣",
+                                                enabled = !playlistWriteWorking,
+                                            ) {
+                                                val provider = localPlaylistProvider ?: return@ProviderActionItem
+                                                playlistWriteWorking = true
+                                                actionError = null
+                                                actionStatus = null
+                                                scope.launch {
+                                                    runCatching {
+                                                        withContext(Dispatchers.IO) {
+                                                            provider.addTrackToPlaylist(actionTrack, playlist)
+                                                        }
+                                                    }.onSuccess {
+                                                        actionStatus = context.getString(R.string.player_added_to_playlist, playlist.title)
+                                                        page = ProviderSongActionPage.Main
+                                                    }.onFailure { failure ->
+                                                        actionError = failure.message ?: context.getString(R.string.player_add_playlist_failed)
+                                                    }
+                                                    playlistWriteWorking = false
                                                 }
-                                                playlistWriteWorking = false
                                             }
                                         }
+                                    }
+                                    if (writablePlaylists.isNotEmpty()) {
+                                        PageHeading(identity.sourceId.displayName)
+                                        writablePlaylists.forEach { playlist ->
+                                            ProviderActionItem(
+                                                title = playlist.title,
+                                                symbol = "▣",
+                                                enabled = !playlistWriteWorking,
+                                            ) {
+                                                val capability = playlistWriteCapability ?: return@ProviderActionItem
+                                                playlistWriteWorking = true
+                                                actionError = null
+                                                actionStatus = null
+                                                scope.launch {
+                                                    runCatching {
+                                                        withContext(Dispatchers.IO) {
+                                                            capability.addTrackToPlaylist(actionTrack, playlist)
+                                                        }
+                                                    }.onSuccess {
+                                                        actionStatus = context.getString(R.string.player_added_to_playlist, playlist.title)
+                                                        page = ProviderSongActionPage.Main
+                                                    }.onFailure { failure ->
+                                                        actionError = failure.message ?: context.getString(R.string.player_add_playlist_failed)
+                                                    }
+                                                    playlistWriteWorking = false
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if (localPlaylists.isEmpty() && writablePlaylists.isEmpty()) {
+                                        ProviderActionItem(stringResource(R.string.player_no_writable), "—", enabled = false) {}
                                     }
                                 }
                                 ProviderActionItem(stringResource(R.string.player_back), "‹") { page = ProviderSongActionPage.Main }
@@ -592,8 +669,6 @@ internal fun MeloXProviderSongActionsOverlay(
                                     MeloXGlassButton(
                                         onClick = {
                                             if (playlistWriteWorking) return@MeloXGlassButton
-                                            val sync = playlistSyncCapability ?: return@MeloXGlassButton
-                                            val write = playlistWriteCapability ?: return@MeloXGlassButton
                                             val name = newPlaylistName.trim().ifBlank {
                                                 context.getString(R.string.player_new_playlist)
                                             }
@@ -603,9 +678,21 @@ internal fun MeloXProviderSongActionsOverlay(
                                             scope.launch {
                                                 runCatching {
                                                     withContext(Dispatchers.IO) {
-                                                        val created = sync.createPlaylist(name)
-                                                        write.addTrackToPlaylist(actionTrack, created)
-                                                        created
+                                                        if (createPlaylistLocally) {
+                                                            val local = localPlaylistProvider
+                                                                ?: error("本地歌单不可用")
+                                                            val created = local.createPlaylist(name)
+                                                            local.addTrackToPlaylist(actionTrack, created)
+                                                            created
+                                                        } else {
+                                                            val sync = playlistSyncCapability
+                                                                ?: error("当前音源不支持创建歌单")
+                                                            val write = playlistWriteCapability
+                                                                ?: error("当前音源不支持添加歌曲到歌单")
+                                                            val created = sync.createPlaylist(name)
+                                                            write.addTrackToPlaylist(actionTrack, created)
+                                                            created
+                                                        }
                                                     }
                                                 }.onSuccess { created ->
                                                     showCreatePlaylist = false

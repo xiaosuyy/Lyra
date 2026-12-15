@@ -1,5 +1,7 @@
 package com.lladlam.melox.core.provider.lxuser
 
+import com.lladlam.melox.core.music.model.optJsonString
+
 import android.content.Context
 import java.io.File
 import org.json.JSONArray
@@ -20,18 +22,18 @@ object LxUserSourceStore {
         return buildList {
             for (index in 0 until json.length()) {
                 val item = json.optJSONObject(index) ?: continue
-                val id = item.optString("id")
+                val id = item.optJsonString("id") ?: continue
                 if (id.isBlank()) continue
                 add(
                     LxUserSourceRecord(
                         id = id,
                         metadata = LxUserScriptMetadata(
-                            name = item.optString("name").takeIf(String::isNotBlank),
-                            version = item.optString("version").takeIf(String::isNotBlank),
-                            author = item.optString("author").takeIf(String::isNotBlank),
-                            description = item.optString("description").takeIf(String::isNotBlank),
-                            homepage = item.optString("homepage").takeIf(String::isNotBlank),
-                            expirationTime = item.optString("expirationTime").takeIf(String::isNotBlank),
+                            name = item.optJsonString("name"),
+                            version = item.optJsonString("version"),
+                            author = item.optJsonString("author"),
+                            description = item.optJsonString("description"),
+                            homepage = item.optJsonString("homepage"),
+                            expirationTime = item.optJsonString("expirationTime"),
                         ),
                     ),
                 )

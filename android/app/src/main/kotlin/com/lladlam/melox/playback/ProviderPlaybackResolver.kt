@@ -10,6 +10,7 @@ import androidx.media3.datasource.ResolvingDataSource
 import com.lladlam.melox.core.audio.MeloXPlaybackUnavailableException
 import com.lladlam.melox.core.audio.MusicQualityRuntime
 import com.lladlam.melox.core.music.model.AudioQualityTier
+import com.lladlam.melox.core.music.model.cleanTrackId
 import com.lladlam.melox.core.music.model.MusicResourceId
 import com.lladlam.melox.core.music.model.MusicSource
 import com.lladlam.melox.core.music.model.MusicTrack
@@ -168,8 +169,8 @@ class ProviderPlaybackResolver(
             ?: throw IOException("Invalid MeloX provider source: $uri")
         val resourceValue = uri.pathSegments.getOrNull(1)
             ?.let(Uri::decode)
-            ?.takeIf(String::isNotBlank)
-            ?: throw IOException("Invalid MeloX provider track ID: $uri")
+            ?.cleanTrackId()
+            ?: throw MeloXPlaybackUnavailableException("歌曲音源标识无效")
         val id = MusicResourceId(source, resourceValue)
         // 本地绑定/已下载文件拥有最高优先级，绕过在线 URL 缓存，绑定与解绑均即时生效。
         localSourceProvider(id)?.let { local ->
@@ -378,7 +379,7 @@ class ProviderPlaybackResolver(
     private fun providerMetadata(uri: Uri, id: MusicResourceId): ProviderTrackMetadata = when (id.source) {
         MusicSource.Netease -> ProviderTrackMetadata.Netease(
             numericId = id.value.toLongOrNull()
-                ?: throw IOException("Invalid NetEase track ID: ${id.value}"),
+                ?: throw MeloXPlaybackUnavailableException("歌曲音源标识无效：${id.value}"),
         )
         MusicSource.QQMusic -> ProviderTrackMetadata.QQMusic(
             songMid = id.value,
@@ -394,7 +395,7 @@ class ProviderPlaybackResolver(
         )
         MusicSource.Kuwo -> ProviderTrackMetadata.Kuwo(
             mid = id.value.toLongOrNull()
-                ?: throw IOException("Invalid Kuwo track ID: ${id.value}"),
+                ?: throw MeloXPlaybackUnavailableException("歌曲音源标识无效：${id.value}"),
         )
         MusicSource.AppleMusic -> ProviderTrackMetadata.AppleMusic(
             catalogId = id.value,
@@ -403,7 +404,7 @@ class ProviderPlaybackResolver(
         )
         MusicSource.Bilibili -> {
             val (bvid, cid) = com.lladlam.melox.core.provider.bilibili.BilibiliProvider.parseIdentity(id.value)
-                ?: throw IOException("Invalid Bilibili track ID")
+                ?: throw MeloXPlaybackUnavailableException("歌曲音源标识无效")
             ProviderTrackMetadata.Bilibili(bvid, cid)
         }
         MusicSource.Spotify -> ProviderTrackMetadata.Spotify(

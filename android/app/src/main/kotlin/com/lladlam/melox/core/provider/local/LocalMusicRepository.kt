@@ -1,5 +1,8 @@
 package com.lladlam.melox.core.provider.local
 
+import com.lladlam.melox.core.music.model.optJsonString
+import com.lladlam.melox.core.music.model.MeloXTrackJson
+
 import android.content.Context
 import com.lladlam.melox.core.lyrics.LyricLine
 import com.lladlam.melox.core.lyrics.LyricQuality
@@ -56,7 +59,10 @@ class LocalMusicRepository(context: Context) {
         playlists()
             .filter { fileKey in it.trackKeys }
             .forEach {
-                savePlaylist(it.copy(trackKeys = it.trackKeys.filterNot { key -> key == fileKey }))
+                savePlaylist(it.copy(
+                    trackKeys = it.trackKeys.filterNot { key -> key == fileKey },
+                    trackSnapshots = it.trackSnapshots - fileKey,
+                ))
                 recordPlaylistSongTombstone(it.id, fileKey)
             }
     }
@@ -143,14 +149,23 @@ class LocalMusicRepository(context: Context) {
     @Synchronized
     fun playlists(): List<LocalPlaylist> = readArray("playlists").mapNotNull { value ->
         val item = value as? JSONObject ?: return@mapNotNull null
-        val id = item.optString("id").takeIf(String::isNotBlank) ?: return@mapNotNull null
+        val id = item.optJsonString("id") ?: return@mapNotNull null
         val keys = item.optJSONArray("trackKeys")?.let { array ->
-            buildList { for (index in 0 until array.length()) add(array.optString(index)) }
+            buildList { for (index in 0 until array.length()) add(array.optJsonString(index) ?: continue) }
         }.orEmpty()
         val addedAt = item.optJSONObject("trackAddedAt")?.let { obj ->
             buildMap { obj.keys().forEach { key -> put(key, obj.optLong(key)) } }
         }.orEmpty()
-        LocalPlaylist(id, item.optString("name").ifBlank { "本地歌单" }, keys, addedAt)
+        val snapshots = item.optJSONObject("trackSnapshots")?.let { obj ->
+            buildMap {
+                obj.keys().forEach { key ->
+                    val encoded = obj.optJSONObject(key) ?: return@forEach
+                    val track = runCatching { MeloXTrackJson.decode(encoded) }.getOrNull()
+                    if (track != null) put(key, track)
+                }
+            }
+        }.orEmpty()
+        LocalPlaylist(id, item.optJsonString("name").orEmpty().ifBlank { "本地歌单" }, keys, addedAt, snapshots)
     }
 
     @Synchronized
@@ -180,18 +195,23 @@ class LocalMusicRepository(context: Context) {
         if (playlist.id in tombstones) writePlaylistTombstones(tombstones - playlist.id)
         val updated = playlists().filterNot { it.id == playlist.id } + playlist
         val array = JSONArray()
-        updated.forEach { value ->
-            val addedAt = JSONObject()
-            value.trackAddedAt.forEach { (key, at) -> addedAt.put(key, at) }
-            array.put(
-                JSONObject()
-                    .put("id", value.id)
-                    .put("name", value.name)
-                    .put("trackKeys", JSONArray(value.trackKeys))
-                    .put("trackAddedAt", addedAt),
-            )
-        }
+        updated.forEach { value -> array.put(encodePlaylist(value)) }
         preferences.edit().putString("playlists", array.toString()).apply()
+    }
+
+    private fun encodePlaylist(value: LocalPlaylist): JSONObject {
+        val addedAt = JSONObject()
+        value.trackAddedAt.forEach { (key, at) -> addedAt.put(key, at) }
+        val snapshots = JSONObject()
+        value.trackSnapshots.forEach { (key, track) ->
+            snapshots.put(key, MeloXTrackJson.encode(track))
+        }
+        return JSONObject()
+            .put("id", value.id)
+            .put("name", value.name)
+            .put("trackKeys", JSONArray(value.trackKeys))
+            .put("trackAddedAt", addedAt)
+            .put("trackSnapshots", snapshots)
     }
 
     /**
@@ -204,21 +224,14 @@ class LocalMusicRepository(context: Context) {
             writePlaylistTombstones(playlistTombstones().toMutableMap().also { it[id] = System.currentTimeMillis() })
         }
         val array = JSONArray()
-        playlists().filterNot { it.id == id }.forEach { value ->
-            array.put(
-                JSONObject()
-                    .put("id", value.id)
-                    .put("name", value.name)
-                    .put("trackKeys", JSONArray(value.trackKeys)),
-            )
-        }
+        playlists().filterNot { it.id == id }.forEach { value -> array.put(encodePlaylist(value)) }
         preferences.edit().putString("playlists", array.toString()).apply()
     }
 
     @Synchronized
     fun scanRoots(): List<LocalScanRoot> = readArray("roots").mapNotNull { value ->
         val item = value as? JSONObject ?: return@mapNotNull null
-        val uri = item.optString("uri").takeIf(String::isNotBlank) ?: return@mapNotNull null
+        val uri = item.optJsonString("uri") ?: return@mapNotNull null
         LocalScanRoot(uri, item.optInt("flags", 0))
     }
 
@@ -268,26 +281,26 @@ class LocalMusicRepository(context: Context) {
 
     private fun decodeTrack(value: Any): LocalTrackRecord? {
         val item = value as? JSONObject ?: return null
-        val key = item.optString("fileKey").takeIf(String::isNotBlank) ?: return null
+        val key = item.optJsonString("fileKey") ?: return null
         return LocalTrackRecord(
             fileKey = key,
-            contentUri = item.optString("contentUri"),
-            displayName = item.optString("displayName"),
-            title = item.optString("title"),
-            artist = item.optString("artist"),
-            album = item.optString("album"),
+            contentUri = item.optJsonString("contentUri").orEmpty(),
+            displayName = item.optJsonString("displayName").orEmpty(),
+            title = item.optJsonString("title").orEmpty(),
+            artist = item.optJsonString("artist").orEmpty(),
+            album = item.optJsonString("album").orEmpty(),
             durationMs = item.optLong("durationMs"),
-            mimeType = item.optString("mimeType").takeIf(String::isNotBlank),
+            mimeType = item.optJsonString("mimeType"),
             sizeBytes = item.optLong("sizeBytes"),
             lastModifiedMs = item.optLong("lastModifiedMs"),
-            sourceRootUri = item.optString("sourceRootUri").takeIf(String::isNotBlank),
-            artworkUri = item.optString("artworkUri").takeIf(String::isNotBlank),
+            sourceRootUri = item.optJsonString("sourceRootUri"),
+            artworkUri = item.optJsonString("artworkUri"),
             isFavorite = item.optBoolean("isFavorite"),
             recognizedNeteaseId = item.optLong("recognizedNeteaseId").takeIf { it > 0L },
-            recognizedTitle = item.optString("recognizedTitle").takeIf(String::isNotBlank),
-            recognizedArtist = item.optString("recognizedArtist").takeIf(String::isNotBlank),
-            recognizedAlbum = item.optString("recognizedAlbum").takeIf(String::isNotBlank),
-            recognizedArtworkUrl = item.optString("recognizedArtworkUrl").takeIf(String::isNotBlank),
+            recognizedTitle = item.optJsonString("recognizedTitle"),
+            recognizedArtist = item.optJsonString("recognizedArtist"),
+            recognizedAlbum = item.optJsonString("recognizedAlbum"),
+            recognizedArtworkUrl = item.optJsonString("recognizedArtworkUrl"),
             cachedLyrics = item.optJSONObject("cachedLyrics")?.let(LocalLyricsCodec::decodeLyrics),
         )
     }

@@ -1,5 +1,7 @@
 package com.lladlam.melox.lan
 
+import com.lladlam.melox.core.music.model.optJsonString
+
 import android.content.Context
 import android.os.Build
 import com.lladlam.melox.core.model.SearchSong
@@ -65,10 +67,10 @@ data class MeloXLanPlayback(
             value ?: return MeloXLanPlayback()
             return MeloXLanPlayback(
                 playing = value.optBoolean("playing"),
-                title = value.optString("title"),
-                artist = value.optString("artist"),
-                album = value.optString("album"),
-                artworkUrl = value.optString("artworkUrl").takeIf(String::isNotBlank),
+                title = value.optJsonString("title").orEmpty(),
+                artist = value.optJsonString("artist").orEmpty(),
+                album = value.optJsonString("album").orEmpty(),
+                artworkUrl = value.optJsonString("artworkUrl"),
                 positionMs = value.optLong("positionMs").coerceAtLeast(0L),
                 durationMs = value.optLong("durationMs").coerceAtLeast(0L),
                 volume = value.optInt("volume", 100).coerceIn(0, 100),
@@ -123,8 +125,8 @@ data class MeloXLanTrack(
     companion object {
         fun fromJson(value: JSONObject?): MeloXLanTrack? {
             value ?: return null
-            val source = value.optString("source").takeIf(String::isNotBlank) ?: return null
-            val id = value.optString("id").takeIf(String::isNotBlank) ?: return null
+            val source = value.optJsonString("source") ?: return null
+            val id = value.optJsonString("id") ?: return null
             return MeloXLanTrack(
                 source = source,
                 id = id,
