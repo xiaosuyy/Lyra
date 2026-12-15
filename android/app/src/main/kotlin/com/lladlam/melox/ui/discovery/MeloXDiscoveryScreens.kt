@@ -39,6 +39,7 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed as gridItemsIndexed
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -2278,7 +2279,7 @@ private fun CollectionGrid(
                 }
             }
         }
-        itemsIndexed(values.drop(1), key = { index, collection -> "collection-rest-$index-${collection.key}" }) { _, collection ->
+        gridItemsIndexed(values.drop(1), key = { index, collection -> "collection-rest-$index-${collection.key}" }) { _, collection ->
             // ⚠ 同 `CollectionRow`：占位高度打在 `AnimatedVisibility` 外面的 `Box` 上，
             //   exit dispose 后该 item 仍占 254dp，下方 section 不再上跳（详见 `CollectionRow` 注释）。
                 Box(Modifier.animateItem().fillMaxWidth().height(254.dp)) {
