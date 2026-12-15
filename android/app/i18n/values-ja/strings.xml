@@ -1202,7 +1202,7 @@
     <string name="settings_about_sponsor_amount_18">CNY 18</string>
     <string name="settings_about_sponsors_note">Lyra Android を支援してくださる皆様に感謝します。</string>
     <string name="settings_about_exporting">ログを書き出し中…</string>
-    <string name="settings_about_export">Lyra のログをすべて書き出す</string>
+    <string name="settings_about_export">ログを書き出す</string>
     <string name="settings_about_exported">現在の Lyra プロセスのログを書き出しました（%1$d 行）</string>
     <string name="settings_about_export_failed">ログを書き出せませんでした</string>
     <string name="settings_about_export_title">Lyra のログをすべて書き出す</string>

@@ -16,16 +16,16 @@ internal object MeloXReleaseNotesCatalog {
     }
 
     private val chineseEntries = listOf(
-        "本地歌单分享支持导出 CSV：包含歌单名、曲名、艺人与专辑。",
-        "导出文件可被主流歌单迁移工具识别，重建同名歌单。",
-        "在线歌单分享保持不变；空歌单会提示「歌单还没有歌曲」。",
+        "设置 → 关于 新增「导出日志」按钮：一键把当前进程日志、崩溃现场与设备信息保存到本地。",
+        "导出内容新增主线程卡顿（疑似 ANR）线程堆栈。",
+        "导出内容新增系统回填的进程退出原因：原生崩溃、ANR、被信号终止、内存不足被回收等。",
         "本版本为最后一次更新，如无重大 bug 将不再更新。",
     )
 
     private val englishEntries = listOf(
-        "Local playlists can now be shared as CSV with playlist name, track, artist and album.",
-        "The exported file can be imported by mainstream playlist transfer tools to rebuild the same playlists.",
-        "Online playlist sharing is unchanged, and empty playlists show a notice.",
+        "Settings → About now has an Export logs button that saves the current process log, crash reports and device info to a local file.",
+        "Exported logs now include main-thread stall (suspected ANR) stack traces.",
+        "Exported logs now include system-reported process exit reasons: native crash, ANR, killed by signal, low-memory reclaim and more.",
         "This is the final update; no further versions unless a major bug appears.",
     )
 }

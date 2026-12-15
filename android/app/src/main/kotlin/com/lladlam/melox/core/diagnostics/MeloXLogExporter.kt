@@ -65,6 +65,18 @@ object MeloXLogExporter {
                 appendLine(crashReports)
                 appendLine()
             }
+            val anrReports = runCatching { MeloXProcessDiagnostics.readRecentAnrReports(context, limit = 1) }.getOrDefault("")
+            if (anrReports.isNotBlank()) {
+                appendLine("=== 主线程卡顿现场（疑似 ANR） ===")
+                appendLine(anrReports)
+                appendLine()
+            }
+            val exitReports = runCatching { MeloXProcessDiagnostics.readRecentExitReports(context, limit = 2) }.getOrDefault("")
+            if (exitReports.isNotBlank()) {
+                appendLine("=== 系统回填的进程退出记录 ===")
+                appendLine(exitReports)
+                appendLine()
+            }
             appendLine("=== 当前 Lyra 进程日志 ===")
             val lines = logcat?.text.orEmpty().lineSequence().filter(String::isNotBlank).toList()
             if (lines.isEmpty()) {
@@ -115,11 +127,29 @@ object MeloXLogExporter {
             // `MeloXCrashRecorder` 直接落盘，因此是**唯一可靠**的崩溃来源，放在最前面。
             val crashReports = MeloXCrashRecorder.readRecentReports(context, limit = 3)
             appendLine("崩溃现场记录：${MeloXCrashRecorder.reportCount(context)} 份（此处最多附最近 3 份）")
+            val anrReports = runCatching { MeloXProcessDiagnostics.readRecentAnrReports(context, limit = 3) }.getOrDefault("")
+            val exitReports = runCatching { MeloXProcessDiagnostics.readRecentExitReports(context, limit = 5) }.getOrDefault("")
+            appendLine("主线程卡顿记录（疑似 ANR）：${MeloXProcessDiagnostics.anrReportCount(context)} 份（此处最多附最近 3 份）")
+            appendLine("系统进程退出记录（原生崩溃/ANR/内存不足等回填）：${MeloXProcessDiagnostics.exitReportCount(context)} 份（此处最多附最近 5 份）")
             appendLine()
             if (crashReports.isNotBlank()) {
                 appendLine("以下为最近崩溃的完整堆栈（含崩溃时玻璃是否在渲染）：")
                 appendLine()
                 append(crashReports)
+                appendLine()
+                appendLine()
+            }
+            if (anrReports.isNotBlank()) {
+                appendLine("以下为主线程卡顿（疑似 ANR）时抓取的主线程与全部线程堆栈：")
+                appendLine()
+                append(anrReports)
+                appendLine()
+                appendLine()
+            }
+            if (exitReports.isNotBlank()) {
+                appendLine("以下为系统回填的进程退出记录（上一次进程为何退出，含原生崩溃/ANR/被信号终止/低内存回收）：")
+                appendLine()
+                append(exitReports)
                 appendLine()
                 appendLine()
             }

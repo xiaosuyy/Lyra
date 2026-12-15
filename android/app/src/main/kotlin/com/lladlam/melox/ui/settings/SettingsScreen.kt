@@ -4387,6 +4387,19 @@ private fun AboutSettings(context: android.content.Context) {
     var release by remember { mutableStateOf<MeloXRelease?>(null) }
     var updateStatus by remember { mutableStateOf<String?>(null) }
     var downloadSource by remember { mutableStateOf(githubRouting.selectedSource()) }
+    var exportingLogs by remember { mutableStateOf(false) }
+    var exportLogsStatus by remember { mutableStateOf<String?>(null) }
+    val exportLogsLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("text/plain"),
+    ) { uri ->
+        if (uri != null) scope.launch {
+            exportingLogs = true
+            runCatching { withContext(Dispatchers.IO) { MeloXLogExporter.exportRecentLogs(context, uri) } }
+                .onSuccess { exportLogsStatus = context.getString(R.string.settings_about_exported, it.lineCount) }
+                .onFailure { exportLogsStatus = context.getString(R.string.settings_about_export_failed) }
+            exportingLogs = false
+        }
+    }
 
     SettingsGlassGroup {
         Column(Modifier.padding(18.dp)) {
@@ -4407,6 +4420,19 @@ private fun AboutSettings(context: android.content.Context) {
             val commit = BuildConfig.GIT_SHA.take(7)
             if (commit.isNotBlank()) SettingsValueRow("构建 commit", commit)
         }
+    }
+    Spacer(Modifier.height(10.dp))
+    SettingsActionButton(
+        if (exportingLogs) stringResource(R.string.settings_about_exporting) else stringResource(R.string.settings_about_export),
+    ) {
+        if (!exportingLogs) {
+            val stamp = java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US).format(java.util.Date())
+            exportLogsLauncher.launch("Lyra-logs-${BuildConfig.VERSION_NAME}-$stamp.txt")
+        }
+    }
+    exportLogsStatus?.let { message ->
+        Spacer(Modifier.height(10.dp))
+        Text(message, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = .58f))
     }
     Spacer(Modifier.height(14.dp))
     SettingsToggleRow(context, stringResource(R.string.settings_about_auto_update), "update_auto_check", true, stringResource(R.string.settings_about_auto_update_note))

@@ -11,6 +11,7 @@ import com.lladlam.melox.core.network.MeloXHttpClient
 import com.lladlam.melox.core.audio.MusicQualityPreferences
 import com.lladlam.melox.core.audio.MusicQualityRuntime
 import com.lladlam.melox.core.diagnostics.MeloXCrashRecorder
+import com.lladlam.melox.core.diagnostics.MeloXProcessDiagnostics
 import com.lladlam.melox.ui.animation.MeloXSystemScale
 import com.lladlam.melox.ui.player.ArtworkDynamicPaletteProvider
 
@@ -27,6 +28,8 @@ class MeloXApplication : Application() {
         //    它随小米超级岛那批（b67a94c）一起改，与本地播放器 UI 冲突太大，单独摘会
         //    缺方法定义。需要小米适配时再连同 b67a94c 一起合。
         MeloXCrashStore.install(this)
+        // ANR 看门狗 + 系统进程退出原因回填（原生崩溃/ANR/低内存被杀），导出日志时一并带出。
+        MeloXProcessDiagnostics.install(this)
         MusicQualityRuntime.selected = MusicQualityPreferences.read(this)
         MeloXHttpClient.initialize(this)
         coil3.SingletonImageLoader.setSafe { context -> coil3.ImageLoader.Builder(context).components {

@@ -1296,7 +1296,7 @@
     <string name="settings_about_sponsor_amount_18">CNY 18</string>
     <string name="settings_about_sponsors_note">Thank you to everyone supporting Lyra Android.</string>
     <string name="settings_about_exporting">Exporting logs…</string>
-    <string name="settings_about_export">Export all Lyra logs</string>
+    <string name="settings_about_export">Export logs</string>
     <string name="settings_about_exported">Exported the current Lyra process log (%1$d lines)</string>
     <string name="settings_about_export_failed">Couldn\'t export logs</string>
     <string name="settings_about_export_title">Export all Lyra logs</string>

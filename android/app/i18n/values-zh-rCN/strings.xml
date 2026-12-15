@@ -1259,7 +1259,7 @@
     <string name="settings_about_sponsor_amount_18">CNY 18</string>
     <string name="settings_about_sponsors_note">感谢每一位支持Lyra的朋友。</string>
     <string name="settings_about_exporting">正在导出日志…</string>
-    <string name="settings_about_export">导出 Lyra 全部日志</string>
+    <string name="settings_about_export">导出日志</string>
     <string name="settings_about_exported">已导出 Lyra 当前进程日志（%1$d 行）</string>
     <string name="settings_about_export_failed">日志导出失败</string>
     <string name="settings_about_export_title">导出 Lyra 全部日志</string>

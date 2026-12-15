@@ -35,15 +35,13 @@ internal object PlaylistCsvExporter {
             FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", File(dir, fileName))
         }
         val send = Intent(Intent.ACTION_SEND).apply {
-            // "text/csv" resolves to almost no share targets on stock builds;
-            // the payload is still the .csv stream, so advertise text/plain to
-            // reach chat apps, mail and Bluetooth file transfer.
-            type = "text/plain"
+            // Advertise the real file type: text/plain made "save to device"
+            // targets write EXTRA_TEXT (just the playlist name) into a .txt and
+            // drop the attachment. No text extras here for the same reason.
+            type = "text/csv"
             putExtra(Intent.EXTRA_STREAM, uri)
-            putExtra(Intent.EXTRA_TITLE, fileName)
             putExtra(Intent.EXTRA_SUBJECT, fileName)
-            putExtra(Intent.EXTRA_TEXT, playlistName)
-            clipData = ClipData.newUri(context.contentResolver, "lyra-playlist", uri)
+            clipData = ClipData.newUri(context.contentResolver, fileName, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         context.packageManager.queryIntentActivities(send, 0).forEach { target ->

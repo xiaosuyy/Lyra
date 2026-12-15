@@ -1200,7 +1200,7 @@
     <string name="settings_about_sponsor_amount_18">CNY 18</string>
     <string name="settings_about_sponsors_note">感謝每一位支持彌樂的朋友。</string>
     <string name="settings_about_exporting">正在匯出日誌…</string>
-    <string name="settings_about_export">匯出 Lyra 全部日誌</string>
+    <string name="settings_about_export">匯出日誌</string>
     <string name="settings_about_exported">已匯出 Lyra 目前處理程序的日誌（%1$d 行）</string>
     <string name="settings_about_export_failed">日誌匯出失敗</string>
     <string name="settings_about_export_title">匯出 Lyra 全部日誌</string>
