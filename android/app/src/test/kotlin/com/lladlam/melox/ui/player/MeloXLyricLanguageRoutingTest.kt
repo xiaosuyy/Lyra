@@ -25,12 +25,18 @@ class MeloXLyricLanguageRoutingTest {
 
     @Test
     fun aChineseOnlyProviderDoesNotMasqueradeAsAnEnglishTranslation() {
-        val line = LyricLine(0, text = "Original", translation = "中文翻译", romanization = "romanization")
+        // Main lyric is Japanese, so an English translation is genuinely
+        // needed; the provider's Chinese translation must be dropped rather
+        // than shown as if it were English. (A Latin-script main line such
+        // as "Original" no longer exercises this path: detection now needs
+        // real English evidence, and same-language routing would drop the
+        // translation for the wrong reason.)
+        val line = LyricLine(0, text = "君を愛してる", translation = "中文翻译", romanization = "romanization")
         val result = applyLyricTranslationPreference(
             LyricsDocument(listOf(line), source = LyricSource.Netease),
             MeloXLyricPreference.fromSetting("en"),
         )
-        assertEquals("I love you and I will never let you go", result.lines.single().text)
+        assertEquals("君を愛してる", result.lines.single().text)
         assertEquals(null, result.lines.single().translation)
         assertEquals("romanization", result.lines.single().romanization)
     }
@@ -41,7 +47,7 @@ class MeloXLyricLanguageRoutingTest {
         val result = applyLyricTranslationPreference(document, MeloXLyricPreference.fromSetting("en"))
         // 2026-11-15: when the main lyric already is in the listener's language,
         // a translation would only repeat it, so it is not shown at all.
-        assertEquals("Original", result.lines.single().text)
+        assertEquals("I love you and I will never let you go", result.lines.single().text)
         assertEquals(null, result.lines.single().translation)
     }
 }

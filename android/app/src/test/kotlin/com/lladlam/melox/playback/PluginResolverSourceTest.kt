@@ -40,16 +40,24 @@ class PluginResolverSourceTest {
 
     @Test
     fun resolverPluginRunsBeforeLxSourcesAndMapsHeadersAndExpiry() {
-        val calls = mutableListOf<String>()
         val pluginSource = PluginResolverSource({ listOf(plugin()) })
+        // Third-party sources race in parallel (first verified result
+        // wins); there is no sequential configured -> plugin -> LX order
+        // any more. The LX racer is deliberately slow so the plugin's
+        // mapped result is the one that must win, headers/expiry intact.
         val resolver = ThirdPartyPlaybackResolver(
             enabledProvider = { true },
             membershipOnlyProvider = { false },
             sources = listOf(
-                ThirdPartySource { _, _ -> calls += "configured"; null },
+                ThirdPartySource { _, _ -> null },
                 pluginSource,
-                ThirdPartySource { _, _ -> calls += "lx"; ThirdPartyTrack("https://lx.example/audio", sourceLabel = "lx:test") },
+                ThirdPartySource { _, _ ->
+                    Thread.sleep(1_500)
+                    ThirdPartyTrack("https://lx.example/audio", sourceLabel = "lx:test")
+                },
             ),
+            // Fake hosts; URL probing is production behaviour, not under test.
+            validatePlaybackUrl = false,
         )
 
         val result = resolver.resolve(foreign, AudioQualityTier.High, membershipFailure = true)
@@ -58,7 +66,6 @@ class PluginResolverSourceTest {
         assertEquals("1", result?.requestHeaders?.get("X-Test"))
         assertEquals("plugin:org.example.resolver", result?.sourceLabel)
         assertTrue((result?.expiresAtEpochMs ?: 0L) > System.currentTimeMillis())
-        assertEquals(listOf("configured"), calls)
     }
 
     @Test
