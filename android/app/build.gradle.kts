@@ -171,9 +171,12 @@ android {
             ?.takeIf(String::isNotBlank) ?: "com.lladlam.melox.android"
         minSdk = 24
         targetSdk = 37
-        versionCode = providers.gradleProperty("meloxVersionCode").orNull?.toIntOrNull() ?: 30
+        versionCode = providers.gradleProperty("meloxVersionCode").orNull?.let { raw ->
+            raw.trim().toIntOrNull()
+                ?: throw GradleException("meloxVersionCode must be an integer, got: $raw")
+        } ?: 120
         versionName = providers.gradleProperty("meloxVersionName").orNull?.trim()
-            ?.takeIf(String::isNotBlank) ?: "1.0.3"
+            ?.takeIf(String::isNotBlank) ?: "1.2.0"
         // 应用名默认走 @string/app_name；Lyra 通道传 -PmeloxAppLabel=Lyra 直接写死标签。
         manifestPlaceholders["appLabel"] = providers.gradleProperty("meloxAppLabel").orNull?.trim()
             ?.takeIf(String::isNotBlank) ?: "@string/app_name"
@@ -221,7 +224,7 @@ android {
         // Keep only the locales declared in res/xml/locales_config.xml. AndroidX
         // and Material ship dozens of unused translations; filtering them trims
         // resources.arsc and the per-locale configuration set.
-        localeFilters += listOf("en", "zh-rCN", "zh-rTW", "ja", "tr")
+        localeFilters += listOf("en", "zh-rCN", "zh-rTW", "ja") // tr removed: translation ~1/5 complete, MissingTranslation
     }
 
     // ── Release signing ─────────────────────────────────────────────────────
@@ -240,8 +243,15 @@ android {
         .takeIf { it.isFile }
         ?.let { file -> Properties().apply { file.inputStream().use { load(it) } } }
 
+    // CI supplies signing material via environment variables so passwords
+    // never appear on the Gradle command line (visible in process lists/logs):
+    //   MELOX_RELEASE_STORE_FILE / MELOX_RELEASE_STORE_PASSWORD /
+    //   MELOX_RELEASE_KEY_ALIAS / MELOX_RELEASE_KEY_PASSWORD
     fun meloxSigningValue(key: String): String? =
-        providers.gradleProperty(key).orNull?.takeIf { it.isNotBlank() }
+        providers.environmentVariable(
+            key.replace(Regex("([a-z0-9])([A-Z])"), "$1_$2").uppercase(),
+        ).orNull?.takeIf { it.isNotBlank() }
+            ?: providers.gradleProperty(key).orNull?.takeIf { it.isNotBlank() }
             ?: meloxKeystoreProperties?.getProperty(key)?.takeIf { it.isNotBlank() }
 
     val keystorePath = meloxSigningValue("meloxReleaseStoreFile")
@@ -256,7 +266,7 @@ android {
             storePassword = keystorePassword
             keyAlias = keyAliasValue
             keyPassword = keyPasswordValue
-            // minSdk is 26, so every device this app can run on understands APK
+            // minSdk is 24; v1 (JAR) signing is only needed below API 24, so every device this app can run on understands APK
             // Signature Scheme v2 — AGP therefore never emits a v1 (JAR)
             // signature and silently ignores enableV1Signing. Spell out v2 + v3
             // explicitly anyway: v3 is what a hand-signed APK would carry and it
@@ -381,6 +391,17 @@ android {
         unitTests.isReturnDefaultValues = true
     }
 
+    // Lint gates CI for BOTH variants (build.yml runs lintDebug +
+    // lintRelease; the Lyra release workflow runs lintRelease with the
+    // shipped identity props). Policy/severities live in app/lint.xml —
+    // errors abort, known backlog stays visible as warnings.
+    lint {
+        abortOnError = true
+        checkReleaseBuilds = true
+        warningsAsErrors = false
+        explainIssues = true
+    }
+
     // The bottom-chrome animation runs a per-frame Compose semantics diff
     // whenever a third-party accessibility service is bound. Device-driven
     // BaselineProfileGenerator is unusable on the target vivo (instrumentation
@@ -416,13 +437,18 @@ android {
           - android/keystore.properties (copy it plus the keystore/ directory to this machine)
           - -PmeloxReleaseStoreFile=... -PmeloxReleaseStorePassword=... -PmeloxReleaseKeyAlias=... -PmeloxReleaseKeyPassword=...
           - the same four keys in ${'$'}GRADLE_USER_HOME/gradle.properties
+          - MELOX_RELEASE_STORE_FILE / MELOX_RELEASE_STORE_PASSWORD / MELOX_RELEASE_KEY_ALIAS / MELOX_RELEASE_KEY_PASSWORD environment variables (CI)
         Refusing to build an unsigned release APK.
     """.trimIndent()
 
     val meloxReleaseTaskRequested = gradle.startParameter.taskNames.any { task ->
         val name = task.substringAfterLast(':').lowercase()
-        name.contains("release") || name == "build" || name == "bundle" ||
-            name == "install" || name == "publish"
+        // lint*/unit-test tasks package no APK, so they must run without
+        // signing material (CI lintRelease has no keystore); only real
+        // packaging/install tasks require the release key.
+        !name.startsWith("lint") && !name.contains("unittest") &&
+            (name.contains("release") || name == "build" || name == "bundle" ||
+                name == "install" || name == "publish")
     }
 
     if (meloxReleaseSigning == null && meloxReleaseTaskRequested) {
@@ -465,12 +491,15 @@ dependencies {
     implementation(composeBom)
 
     implementation("androidx.activity:activity-compose:1.13.0")
+    // security-crypto is deprecated upstream and 1.1.0 never left alpha; the
+    // stable 1.0.0 lacks the MasterKey API this code uses, so downgrading is
+    // not possible. Pinned deliberately; migrate to Keystore+DataStore/Tink
+    // as a dedicated change (session stores are the only consumers).
     implementation("androidx.security:security-crypto:1.1.0-alpha06")
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-core")
     implementation("androidx.compose.ui:ui")
-    implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.10.0")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.10.0")
     implementation("androidx.navigation:navigation-compose:2.9.8")
@@ -492,6 +521,10 @@ dependencies {
     implementation("androidx.media3:media3-session:1.10.1")
     // Prebuilt Media3 FFmpeg audio decoder by Jellyfin (GPL-3.0); software FLAC fallback
     // for devices whose platform FLAC decoder is broken (QtiFlacDecoderWorkaround).
+    // NOTE: decoder is built against media3 1.9.0 while the app uses media3
+    // 1.10.1 above. Media3 decoder modules are generally binary-compatible
+    // across minor versions, but bump both together when a 1.10.x decoder
+    // is published and re-test FLAC fallback on device.
     implementation("org.jellyfin.media3:media3-ffmpeg-decoder:1.9.0+1")
 
     // AutoSync word-level lyric alignment. Inference is fully local (ONNX
@@ -509,8 +542,8 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
     // WebDAV 快照与官方 Lyra SyncData 互通：省流模式是 GZIP(ProtoBuf)，
     // 用同款 kotlinx-serialization-protobuf 解码（字段编号对齐 Lyra 定义）。
-    implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.11.0")
-    implementation("org.jetbrains.kotlinx:kotlinx-serialization-protobuf:1.11.0")
+    implementation(libs.kotlinx.serialization.json)
+    implementation(libs.kotlinx.serialization.protobuf)
     implementation("com.google.zxing:core:3.5.4")
 
     // External lyric integrations.

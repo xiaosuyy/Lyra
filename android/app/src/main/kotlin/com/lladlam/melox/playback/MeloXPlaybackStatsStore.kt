@@ -82,13 +82,21 @@ object MeloXPlaybackStatsStore {
     ) = synchronized(writeLock) {
         if (identityKey.isBlank()) return@synchronized
         val app = context.applicationContext
-        val tracks = readTracks(app)
-            .filterNot { it.identityKey == identityKey }
+        val existingTracks = readTracks(app)
+        val existing = existingTracks.firstOrNull { it.identityKey == identityKey }
+        val tracks = existingTracks.filterNot { it.identityKey == identityKey }
         val updated = (listOf(
             TrackStat(
-                identityKey, 1, playedAt,
-                name = name, artist = artist, album = album,
-                coverUrl = coverUrl, durationMs = durationMs,
+                identityKey,
+                // Increment, never reset to 1: the old code deleted the row
+                // and rewrote playCount=1 on every play.
+                (existing?.playCount ?: 0) + 1,
+                maxOf(playedAt, existing?.lastPlayedAt ?: 0L),
+                name = name.ifBlank { existing?.name.orEmpty() },
+                artist = artist.ifBlank { existing?.artist.orEmpty() },
+                album = album.ifBlank { existing?.album.orEmpty() },
+                coverUrl = coverUrl.ifBlank { existing?.coverUrl.orEmpty() },
+                durationMs = durationMs.takeIf { it > 0L } ?: existing?.durationMs ?: 0L,
             ),
         ) + tracks)
             .sortedByDescending { it.lastPlayedAt }
@@ -116,6 +124,9 @@ object MeloXPlaybackStatsStore {
             }
             writeBuckets(app, buckets.sortedByDescending { it.dayStartAt }.take(MaxBuckets))
             revisionState.intValue++
+            runCatching {
+                com.lladlam.melox.core.sync.webdav.WebDavSyncManager.get(app).markSyncDirtyOnly()
+            }
         }
 
     /** 本地歌曲用 "local|resourceId"（不上云），在线源用 Lyra stableKey。 */
@@ -138,22 +149,44 @@ object MeloXPlaybackStatsStore {
             putLong(KeyClearedAt, System.currentTimeMillis())
         }
         revisionState.intValue++
+        runCatching {
+            com.lladlam.melox.core.sync.webdav.WebDavSyncManager.get(app).markLocalDataChanged()
+        }
+    }
+
+    /** Account switch (replace/clear): wipe stats and the clearedAt anchor. */
+    fun clearForAccountChange(context: Context) = synchronized(writeLock) {
+        val app = context.applicationContext
+        prefs(app).edit {
+            putString(KeyTracks, "[]")
+            putString(KeyBuckets, "[]")
+            putLong(KeyClearedAt, 0L)
+        }
+        revisionState.intValue++
     }
 
     /** 同步落地远端更晚的清空时间戳（早于它的统计在合并时被丢弃）。 */
     fun restoreClearedAt(context: Context, timestamp: Long) = synchronized(writeLock) {
         if (timestamp <= clearedAt(context)) return@synchronized
-        prefs(context).edit { putLong(KeyClearedAt, timestamp) }
+        val app = context.applicationContext
+        // A newer clear from another device must actually clear local rows,
+        // not just move the anchor while stale stats re-upload.
+        val keptTracks = readTracks(app).filter { it.lastPlayedAt > timestamp }
+        val keptBuckets = readBuckets(app).filter { it.dayStartAt + 86_400_000L > timestamp }
+        prefs(app).edit { putLong(KeyClearedAt, timestamp) }
+        writeTracks(app, keptTracks)
+        writeBuckets(app, keptBuckets)
         revisionState.intValue++
     }
 
     /** WebDAV 恢复：曲级统计按身份 key 取各项最大值。返回有变化的条数。 */
     fun mergeForSync(context: Context, incoming: List<TrackStat>, playbackStatsClearedAt: Long): Int =
         synchronized(writeLock) {
-            if (incoming.isEmpty()) return@synchronized 0
             val app = context.applicationContext
-            val clearedAt = clearedAt(app)
-            val current = readTracks(app).associateBy { it.identityKey }.toMutableMap()
+            val clearedAt = maxOf(clearedAt(app), playbackStatsClearedAt)
+            val current = readTracks(app)
+                .filter { it.lastPlayedAt > clearedAt }
+                .associateBy { it.identityKey }.toMutableMap()
             var changed = 0
             incoming.forEach { remote ->
                 if (remote.lastPlayedAt <= clearedAt) return@forEach
@@ -163,13 +196,22 @@ object MeloXPlaybackStatsStore {
                 ) {
                     current[remote.identityKey] = TrackStat(
                         identityKey = remote.identityKey,
+                        // Max, not sum: without per-device counter shards a sum
+                        // double-counts on every re-merge. Record() increments
+                        // correctly, so counts grow and converge to the busiest
+                        // device instead of being stuck at 1.
                         playCount = maxOf(remote.playCount, existing?.playCount ?: 0),
                         lastPlayedAt = maxOf(remote.lastPlayedAt, existing?.lastPlayedAt ?: 0L),
+                        name = remote.name.ifBlank { existing?.name.orEmpty() },
+                        artist = remote.artist.ifBlank { existing?.artist.orEmpty() },
+                        album = remote.album.ifBlank { existing?.album.orEmpty() },
+                        coverUrl = remote.coverUrl.ifBlank { existing?.coverUrl.orEmpty() },
+                        durationMs = remote.durationMs.takeIf { it > 0L } ?: existing?.durationMs ?: 0L,
                     )
                     changed++
                 }
             }
-            if (changed > 0) {
+            if (changed > 0 || current.size != readTracks(app).size) {
                 writeTracks(app, current.values.sortedByDescending { it.lastPlayedAt }.take(MaxTrackStats))
                 revisionState.intValue++
             }
@@ -178,13 +220,14 @@ object MeloXPlaybackStatsStore {
 
     fun mergeBucketsForSync(context: Context, incoming: List<DayBucket>, playbackStatsClearedAt: Long): Int =
         synchronized(writeLock) {
-            if (incoming.isEmpty()) return@synchronized 0
             val app = context.applicationContext
-            val clearedAt = clearedAt(app)
-            val current = readBuckets(app).associateBy { it.dayStartAt to it.identityKey }.toMutableMap()
+            val clearedAt = maxOf(clearedAt(app), playbackStatsClearedAt)
+            val current = readBuckets(app)
+                .filter { it.dayStartAt + 86_400_000L > clearedAt }
+                .associateBy { it.dayStartAt to it.identityKey }.toMutableMap()
             var changed = 0
             incoming.forEach { bucket ->
-                if (bucket.dayStartAt <= clearedAt) return@forEach
+                if (bucket.dayStartAt + 86_400_000L <= clearedAt) return@forEach
                 val key = bucket.dayStartAt to bucket.identityKey
                 val existing = current[key]
                 if (existing == null || bucket.playCount > existing.playCount) {
@@ -192,11 +235,16 @@ object MeloXPlaybackStatsStore {
                         dayStartAt = bucket.dayStartAt,
                         identityKey = bucket.identityKey,
                         playCount = maxOf(bucket.playCount, existing?.playCount ?: 0),
+                        name = bucket.name.ifBlank { existing?.name.orEmpty() },
+                        artist = bucket.artist.ifBlank { existing?.artist.orEmpty() },
+                        album = bucket.album.ifBlank { existing?.album.orEmpty() },
+                        coverUrl = bucket.coverUrl.ifBlank { existing?.coverUrl.orEmpty() },
+                        durationMs = bucket.durationMs.takeIf { it > 0L } ?: existing?.durationMs ?: 0L,
                     )
                     changed++
                 }
             }
-            if (changed > 0) {
+            if (changed > 0 || current.size != readBuckets(app).size) {
                 writeBuckets(app, current.values.sortedByDescending { it.dayStartAt }.take(MaxBuckets))
                 revisionState.intValue++
             }
@@ -215,7 +263,10 @@ object MeloXPlaybackStatsStore {
 
     private fun readTracks(context: Context): List<TrackStat> {
         val raw = prefs(context).getString(KeyTracks, null) ?: return emptyList()
-        val array = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
+        val array = runCatching { JSONArray(raw) }.getOrNull() ?: run {
+            backupCorruptValue(context, KeyTracks, raw)
+            return emptyList()
+        }
         return buildList {
             for (index in 0 until array.length()) {
                 val value = array.optJSONObject(index) ?: continue
@@ -256,7 +307,10 @@ object MeloXPlaybackStatsStore {
 
     private fun readBuckets(context: Context): List<DayBucket> {
         val raw = prefs(context).getString(KeyBuckets, null) ?: return emptyList()
-        val array = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
+        val array = runCatching { JSONArray(raw) }.getOrNull() ?: run {
+            backupCorruptValue(context, KeyBuckets, raw)
+            return emptyList()
+        }
         return buildList {
             for (index in 0 until array.length()) {
                 val value = array.optJSONObject(index) ?: continue
@@ -293,6 +347,11 @@ object MeloXPlaybackStatsStore {
             )
         }
         prefs(context).edit { putString(KeyBuckets, array.toString()) }
+    }
+
+    private fun backupCorruptValue(context: Context, key: String, raw: String) {
+        if (raw.isBlank()) return
+        prefs(context).edit { putString("$key.corrupt_backup", raw) }
     }
 
     private fun prefs(context: Context) =

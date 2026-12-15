@@ -7,8 +7,8 @@ import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 
 object BilibiliLyricOffsetStore {
-    const val MinOffsetMs = -5_000
-    const val MaxOffsetMs = 5_000
+    const val MinOffsetMs = -30_000
+    const val MaxOffsetMs = 30_000
     private const val PreferencesName = "melox_bilibili_lyric_offsets"
     private val states = ConcurrentHashMap<String, androidx.compose.runtime.MutableIntState>()
 

@@ -22,10 +22,15 @@ fun ProviderHomeScreen(source: MusicSource) = MeloXHomeScreen(source)
 fun ProviderExploreScreen(source: MusicSource) = MeloXExploreScreen(source)
 
 @Composable
-fun ProviderLibraryScreen(source: MusicSource) {
+fun ProviderLibraryScreen(
+    source: MusicSource,
+    // 未登录时资料库的登录入口：跳到账号/服务页完成该平台登录，
+    // 不再是只有报错、没有按钮的死胡同。
+    onLogin: (() -> Unit)? = null,
+) {
     LibraryScreen(
         session = rememberNeteaseSessionStore(),
-        onLogin = null,
+        onLogin = onLogin,
         source = source,
     )
 }

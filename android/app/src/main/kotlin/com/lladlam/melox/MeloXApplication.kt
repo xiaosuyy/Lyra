@@ -6,7 +6,6 @@ import android.os.Bundle
 import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.res.Configuration
-import com.lladlam.melox.core.diagnostics.MeloXCrashStore
 import com.lladlam.melox.core.network.MeloXHttpClient
 import com.lladlam.melox.core.audio.MusicQualityPreferences
 import com.lladlam.melox.core.audio.MusicQualityRuntime
@@ -23,18 +22,22 @@ class MeloXApplication : Application() {
         // 崩溃现场记录：尽早接管，保证第一次 UI 帧之后的任何崩溃都能落到 filesDir/crash/。
         // ⚠ 只记录、不降级 —— 玻璃是否继续渲染与它无关（见 MeloXCrashRecorder 说明）。
         MeloXCrashRecorder.install(this)
-        // 上游 0.6.2（806a23b）：持久化上次崩溃。
-        // ⚠ 同一提交里的 `ShizukuXmsfNetworkHelper.installHiddenApiExemptions()` 未合：
-        //    它随小米超级岛那批（b67a94c）一起改，与本地播放器 UI 冲突太大，单独摘会
-        //    缺方法定义。需要小米适配时再连同 b67a94c 一起合。
-        MeloXCrashStore.install(this)
+        // 只装一个崩溃记录器：MeloXCrashStore 与 Recorder 写同一目录，重复安装会产生双份报告。
         // ANR 看门狗 + 系统进程退出原因回填（原生崩溃/ANR/低内存被杀），导出日志时一并带出。
         MeloXProcessDiagnostics.install(this)
         MusicQualityRuntime.selected = MusicQualityPreferences.read(this)
         MeloXHttpClient.initialize(this)
+        // Jellyfin artwork header auth (covers no longer carry api_key in
+        // the URL) + exact-host self-signed trust shared with login/media.
+        MeloXHttpClient.registerInterceptor(
+            com.lladlam.melox.core.provider.jellyfin.JellyfinArtworkInterceptor(this),
+        )
         coil3.SingletonImageLoader.setSafe { context -> coil3.ImageLoader.Builder(context).components {
             add(com.lladlam.melox.core.plugin.PluginArtworkFetcher.Guard(context))
             add(com.lladlam.melox.core.plugin.PluginArtworkFetcher.Factory(context))
+            // Route artwork through the shared client so Jellyfin header
+            // auth + user-server trust apply to covers too.
+            add(coil3.network.okhttp.OkHttpNetworkFetcherFactory(callFactory = { MeloXHttpClient.shared }))
         }.build() }
         com.lladlam.melox.core.plugin.MeloXPlugins.start(this)
         // 让 Compose 侧的整页转场（首页 / 搜索 / 资料库 / 播客的一镜到底）跟随**与系统

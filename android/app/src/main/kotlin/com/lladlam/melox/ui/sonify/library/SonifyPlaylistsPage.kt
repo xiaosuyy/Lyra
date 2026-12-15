@@ -10,6 +10,8 @@
 package com.lladlam.melox.ui.sonify.library
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -40,11 +42,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.lladlam.melox.ui.glass.MeloXSongActionMenuItem
-import com.lladlam.melox.ui.glass.MeloXSongActionsMenu
+import com.lladlam.melox.ui.glass.MeloXGlassMenu
+import com.lladlam.melox.ui.glass.MeloXGlassMenuItem
 import com.lladlam.melox.ui.glass.MeloXSymbol
 import com.lladlam.melox.ui.glass.MeloXSymbolIcon
 import com.lladlam.melox.ui.glass.MeloXSwipeRevealMoreRow
+import com.lladlam.melox.ui.settings.MeloXSettingsRuntime
 import com.lladlam.melox.ui.sonify.Title
 import com.lladlam.melox.ui.sonify.rememberIndexScrollOffsetPx
 import com.lladlam.melox.ui.sonify.scrollToIndexedItem
@@ -65,6 +68,8 @@ internal fun SonifyPlaylistsPage(
     onParsePlaylist: (() -> Unit)? = null,
     onRenamePlaylist: ((SonifyPlaylistTarget) -> Unit)? = null,
     onDeletePlaylist: ((SonifyPlaylistTarget) -> Unit)? = null,
+    title: String = "歌单",
+    emptyText: String = "暂无歌单",
 ) {
     var sortOrdinal by rememberSaveable { mutableIntStateOf(SonifyLibrarySort.Default.ordinal) }
     var descending by rememberSaveable { mutableStateOf(false) }
@@ -87,7 +92,7 @@ internal fun SonifyPlaylistsPage(
     if (playlists.isEmpty()) {
         // 空态同样带右上角菜单：新建 / 导入 / 解析歌单的入口都在这里。
         Title(
-            title = "歌单",
+            title = title,
             onBack = onBack,
             onRefresh = onRefresh,
             refreshing = refreshing,
@@ -111,8 +116,17 @@ internal fun SonifyPlaylistsPage(
                     SonifyOnlineStatusItem(
                         status = error?.let { "error:$it" } ?: if (loading) "loading" else "empty",
                         loadingText = "加载歌单…",
-                        emptyText = "暂无歌单",
+                        emptyText = emptyText,
                     )
+                    if (error != null && onRefresh != null) {
+                        Text(
+                            "重试",
+                            color = androidx.compose.material3.MaterialTheme.colorScheme.primary,
+                            modifier = Modifier
+                                .clickable(onClick = onRefresh)
+                                .padding(vertical = 8.dp),
+                        )
+                    }
                 }
             }
         }
@@ -120,7 +134,7 @@ internal fun SonifyPlaylistsPage(
     }
 
     Title(
-        title = "歌单",
+        title = title,
         onBack = onBack,
         listState = listState,
         rightBarIcon = {
@@ -151,8 +165,10 @@ internal fun SonifyPlaylistsPage(
         ) { index, target ->
             SonifyPlaylistRow(
                 target = target,
-                swipeExpanded = swipeRevealedKey == target.summary.id.toString(),
-                onSwipeExpandedChange = { expanded -> swipeRevealedKey = if (expanded) target.summary.id.toString() else null },
+                swipeExpanded = swipeRevealedKey == "$index-${target.contentKeyForRow()}",
+                onSwipeExpandedChange = { expanded ->
+                    swipeRevealedKey = if (expanded) "$index-${target.contentKeyForRow()}" else null
+                },
                 onClick = { onOpenPlaylist(target) },
                 onRename = onRenamePlaylist?.let { { it(target) } },
                 onDelete = onDeletePlaylist?.let { { it(target) } },
@@ -172,9 +188,10 @@ internal fun SonifyPlaylistsPage(
 }
 
 /**
- * 自建本地歌单（localPlaylistKey 非空）支持左滑露出「更多」，
- * 菜单提供重命名 / 删除；在线歌单与「我喜欢」保持普通行。
+ * 可管理歌单：左滑露出「更多」、行尾常驻「更多」、长按，三者打开同一个
+ * 完整菜单（重命名 / 删除，删除由宿主确认）；「我喜欢」保持普通行。
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun SonifyPlaylistRow(
     target: SonifyPlaylistTarget,
@@ -184,7 +201,10 @@ private fun SonifyPlaylistRow(
     onRename: (() -> Unit)?,
     onDelete: (() -> Unit)?,
 ) {
-    val manageable = target.localPlaylistKey != null && !target.isLikedSongs && (onRename != null || onDelete != null)
+    // 本地/云端/在线歌单都可管理（具体域分发在宿主）；「我喜欢」不可删改。
+    val manageable = !target.isLikedSongs &&
+        target.summary.id != com.lladlam.melox.core.music.provider.MeloXUnifiedFavorites.LegacyPlaylistId &&
+        (onRename != null || onDelete != null)
     if (!manageable) {
         Row(
             Modifier
@@ -198,7 +218,7 @@ private fun SonifyPlaylistRow(
         }
         return
     }
-    var showMenu by remember(target.summary.id) { mutableStateOf(false) }
+    var showMenu by remember(target.contentKeyForRow()) { mutableStateOf(false) }
     LaunchedEffect(swipeExpanded) { if (!swipeExpanded) showMenu = false }
     MeloXSwipeRevealMoreRow(
         expanded = swipeExpanded,
@@ -209,26 +229,35 @@ private fun SonifyPlaylistRow(
         rowModifier = Modifier
             .fillMaxWidth()
             .height(80.dp)
-            .clickable(onClick = onClick)
+            // Gesture map: long-press opens the same full playlist menu as
+            // swipe-reveal / visible more (rename + delete, delete confirms
+            // in the host).
+            .combinedClickable(onClick = onClick, onLongClick = { showMenu = true })
             .padding(start = 22.dp, end = 10.dp),
         onMoreClick = { showMenu = true },
         leading = {
-            SonifyArtwork(
-                url = target.summary.coverUrl,
-                modifier = Modifier.size(64.dp),
-                cornerRadius = 4.dp,
-                contentDescription = target.summary.name,
-            )
+            if (MeloXSettingsRuntime.playlistShowArtwork) {
+                SonifyArtwork(
+                    url = target.summary.coverUrl,
+                    modifier = Modifier.size(64.dp),
+                    cornerRadius = 4.dp,
+                    contentDescription = target.summary.name,
+                )
+            }
         },
         moreMenu = {
-            MeloXSongActionsMenu(
+            MeloXGlassMenu(
                 expanded = showMenu,
-                actions = listOfNotNull(
+                items = listOfNotNull(
                     onRename?.let {
-                        MeloXSongActionMenuItem("重命名", MeloXSymbol.MusicNote) { it() }
+                        MeloXGlassMenuItem("重命名", MeloXSymbol.MusicNote) { it() }
                     },
                     onDelete?.let {
-                        MeloXSongActionMenuItem("删除", MeloXSymbol.Trash) { it() }
+                        MeloXGlassMenuItem(
+                            "删除",
+                            MeloXSymbol.Trash,
+                            destructive = true,
+                        ) { it() }
                     },
                 ),
                 onDismissRequest = { showMenu = false },
@@ -249,7 +278,7 @@ private fun SonifyPlaylistRow(
                 lineHeight = 16.sp,
             )
             Text(
-                text = "${target.summary.trackCount} 首",
+                text = "${target.summary.trackCount} 首 · ${target.resolvedDomainLabel}",
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 fontSize = 13.sp,
@@ -262,15 +291,17 @@ private fun SonifyPlaylistRow(
 
 @Composable
 private fun RowScope.MeloXPlaylistRowContent(target: SonifyPlaylistTarget) {
-    SonifyArtwork(
-        url = target.summary.coverUrl,
-        modifier = Modifier.size(64.dp),
-        cornerRadius = 4.dp,
-        contentDescription = target.summary.name,
-    )
+    if (MeloXSettingsRuntime.playlistShowArtwork) {
+        SonifyArtwork(
+            url = target.summary.coverUrl,
+            modifier = Modifier.size(64.dp),
+            cornerRadius = 4.dp,
+            contentDescription = target.summary.name,
+        )
+    }
     Column(
         Modifier
-            .padding(start = 16.dp)
+            .padding(start = if (MeloXSettingsRuntime.playlistShowArtwork) 16.dp else 0.dp)
             .weight(1f),
     ) {
         Text(
@@ -282,7 +313,7 @@ private fun RowScope.MeloXPlaylistRowContent(target: SonifyPlaylistTarget) {
             lineHeight = 16.sp,
         )
         Text(
-            text = "${target.summary.trackCount} 首",
+            text = "${target.summary.trackCount} 首 · ${target.resolvedDomainLabel}",
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             fontSize = 13.sp,
@@ -295,4 +326,14 @@ private fun RowScope.MeloXPlaylistRowContent(target: SonifyPlaylistTarget) {
         modifier = Modifier.height(12.dp).alpha(0.3f),
         color = LocalContentColor.current,
     )
+}
+
+/** 行级稳定键：域 + id，避免云端正 id 与网易云歌单 id 撞键。 */
+private fun SonifyPlaylistTarget.contentKeyForRow(): String = when {
+    cloudPlaylistId != null -> "cloud:$cloudPlaylistId"
+    localPlaylistKey != null -> "local:$localPlaylistKey"
+    summary.providerPlaylist != null ->
+        "${summary.providerPlaylist.id.sourceId.value}:${summary.providerPlaylist.id.value}"
+    summary.isMeloXLocal -> "local-favorites:${summary.id}"
+    else -> "netease:${summary.id}"
 }

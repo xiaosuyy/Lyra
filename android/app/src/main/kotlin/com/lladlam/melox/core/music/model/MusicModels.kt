@@ -149,6 +149,9 @@ sealed interface ProviderTrackMetadata {
     data class Local(
         val contentUri: String,
         val fileKey: String,
+        /** CUE-sheet track window inside [contentUri], when this is a CUE split. */
+        val cueStartMs: Long? = null,
+        val cueEndMs: Long? = null,
     ) : ProviderTrackMetadata
 }
 
@@ -259,6 +262,21 @@ sealed interface PlaybackResolution {
         val expiresAtEpochMs: Long? = null,
         /** Opaque host credential reference; never a token. */
         val credentialReference: String? = null,
+        /**
+         * Equivalent signed URLs for the same audio on backup CDNs (e.g.
+         * Bilibili `backup_url`), in server order, excluding [url]. The
+         * player/resolver should fail over to these when [url] errors
+         * (403/410/IO) before re-resolving or skipping the track.
+         */
+        val backupUrls: List<String> = emptyList(),
+        /**
+         * CUE-sheet window inside [url] (local split tracks). The queue
+         * builder applies these as a Media3 ClippingConfiguration on the
+         * MediaItem; the resolver mirrors them into ResolvedPlaybackInfo.
+         * Null start = 0, null end = end of source.
+         */
+        val clipStartMs: Long? = null,
+        val clipEndMs: Long? = null,
     ) : PlaybackResolution
 
     data class Preview(

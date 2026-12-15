@@ -1,5 +1,7 @@
 package com.lladlam.melox.ui.song
 
+import com.lladlam.melox.ui.meloXUserMessage
+
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
@@ -33,7 +35,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil3.compose.AsyncImage
 import com.lladlam.melox.R
 import com.lladlam.melox.core.account.NeteaseSessionStore
 import com.lladlam.melox.core.library.NeteaseLibraryClient
@@ -48,6 +49,7 @@ import com.lladlam.melox.ui.glass.MeloXGlassButton
 import com.lladlam.melox.ui.glass.MeloXGlassButtonStyle
 import com.lladlam.melox.ui.glass.MeloXGlassCard
 import com.lladlam.melox.ui.glass.MeloXPinnedListPage
+import com.lladlam.melox.ui.glass.MeloXAsyncImage
 import com.lladlam.melox.ui.prepareMeloXPageWindow
 import com.lladlam.melox.ui.startMeloXPage
 import com.lladlam.melox.ui.theme.MeloXTheme
@@ -160,7 +162,7 @@ internal fun MeloXSongDetailScreen(song: SearchSong, onBack: () -> Unit) {
         item(key = "header") {
             MeloXGlassCard(Modifier.fillMaxWidth()) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    AsyncImage(
+                    MeloXAsyncImage(
                         model = song.artworkUrl,
                         contentDescription = null,
                         contentScale = ContentScale.Crop,
@@ -188,7 +190,7 @@ internal fun MeloXSongDetailScreen(song: SearchSong, onBack: () -> Unit) {
                             Text(
                                 song.album,
                                 modifier = Modifier.padding(top = 4.dp),
-                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = .48f),
+                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.68f),
                                 fontSize = 12.sp,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -214,24 +216,66 @@ internal fun MeloXSongDetailScreen(song: SearchSong, onBack: () -> Unit) {
                     onClick = {
                         if (busy) return@MeloXGlassButton
                         busy = true
-                        val target = liked != true
                         if (unifiedFavoritesEnabled) {
-                            // The unified playlist is a local mirror; NetEase still owns the
-                            // source of truth used by the next library refresh.
-                            liked = MeloXUnifiedFavorites.toggle(app, MeloXUnifiedFavorites.fromNetease(song))
+                            // Facade only: local unified favorites + the
+                            // persistent, account-bound NetEase mirror
+                            // outbox. No direct setSongLiked here — a direct
+                            // write bypassed the outbox (offline failure =
+                            // silent divergence) and could land in whatever
+                            // account was signed in. Desired state is
+                            // computed atomically inside toggle(), never
+                            // from the possibly stale `liked` snapshot.
                             scope.launch {
-                                runCatching { operations.setSongLiked(song.id, target) }
-                                    .onFailure { error = it.message ?: "收藏失败" }
+                                val generation = favoriteGeneration + 1
+                                favoriteGeneration = generation
+                                runCatching {
+                                    val accountId = withContext(Dispatchers.IO) {
+                                        val session = NeteaseSessionStore(app)
+                                        if (session.profile == null) session.refreshProfile()
+                                        session.profile?.userId
+                                    }?.takeIf { it > 0L }
+                                        ?: MeloXUnifiedFavorites.currentNeteaseAccount(app)
+                                            .takeIf { it > 0L }
+                                    val result = MeloXUnifiedFavorites.toggle(
+                                        app,
+                                        MeloXUnifiedFavorites.fromNetease(song),
+                                        neteaseAccountId = accountId,
+                                    )
+                                    if (generation == favoriteGeneration) liked = result
+                                    MeloXUnifiedFavorites.flushMirrorOutbox(app)
+                                    MeloXUnifiedFavorites.consumeMirrorNotice(app)?.let {
+                                        error = it
+                                    } ?: run {
+                                        val mirrorPending = MeloXUnifiedFavorites
+                                            .pendingMirrorEntries(app)
+                                            .any { it.songId == song.id }
+                                        if (mirrorPending) {
+                                            error = if (result) {
+                                                "已收藏，同步到网易云待重试"
+                                            } else {
+                                                "已取消收藏，同步到网易云待重试"
+                                            }
+                                        }
+                                    }
+                                }.onFailure { failure ->
+                                    if (failure is kotlinx.coroutines.CancellationException) {
+                                        throw failure
+                                    }
+                                    error = failure.meloXUserMessage("收藏失败")
+                                }
                                 busy = false
                             }
                             return@MeloXGlassButton
                         }
+                        // Unified favorites off: NetEase owns the state, so
+                        // write it directly (same routing as the player).
+                        val target = liked != true
                         scope.launch {
                             val generation = favoriteGeneration + 1
                             favoriteGeneration = generation
                             runCatching { operations.setSongLiked(song.id, target) }
                                 .onSuccess { if (generation == favoriteGeneration) liked = target }
-                                .onFailure { error = it.message ?: "收藏失败" }
+                                .onFailure { error = it.meloXUserMessage("收藏失败") }
                             busy = false
                         }
                     },
@@ -292,7 +336,7 @@ private fun InformationRow(label: String, value: String) {
         Modifier.fillMaxWidth().padding(top = 9.dp),
         verticalAlignment = Alignment.Top,
     ) {
-        Text(label, color = MaterialTheme.colorScheme.onSurface.copy(alpha = .5f), fontSize = 13.sp)
+        Text(label, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.68f), fontSize = 13.sp)
         Text(
             value,
             modifier = Modifier.weight(1f).padding(start = 14.dp),

@@ -69,6 +69,52 @@ class MeloXLanProtocolTest {
     }
 
     @Test
+    fun `challenge response proof verifies only for the right pin and nonce`() {
+        val proof = MeloXLanAuth.proof("123456", "server-nonce", "client-nonce", "device-1")
+        assertTrue(MeloXLanAuth.verify("123456", "server-nonce", "client-nonce", "device-1", proof))
+        assertFalse(MeloXLanAuth.verify("654321", "server-nonce", "client-nonce", "device-1", proof))
+        // Replay against a fresh server nonce must fail.
+        assertFalse(MeloXLanAuth.verify("123456", "other-nonce", "client-nonce", "device-1", proof))
+        assertFalse(proof.contains("123456"))
+    }
+
+    @Test
+    fun `pre-auth announce leaks no model version or stable id`() {
+        val device = MeloXLanDevice(
+            deviceId = "ephemeral-1",
+            name = "MeloX · abcd",
+            platform = "android",
+            model = "Pixel",
+            appVersion = "1.2.3",
+            address = "192.168.1.20",
+            port = 47831,
+            stableDeviceId = "stable-secret-id",
+        )
+        val json = device.toJson()
+        assertFalse(json.has("model"))
+        assertFalse(json.has("appVersion"))
+        assertEquals("ephemeral-1", json.optString("deviceId"))
+        assertFalse(json.toString().contains("stable-secret-id"))
+    }
+
+    @Test
+    fun `trust proof binds secret device server and nonce`() {
+        val secret = MeloXLanAuth.newTrustSecret()
+        val proof = MeloXLanAuth.trustProof(secret, "nonce-1", "device-1", "server-1")
+        assertTrue(MeloXLanAuth.verifyTrustProof(secret, "nonce-1", "device-1", "server-1", proof))
+        // Replay on a fresh nonce, wrong device, wrong server, wrong secret.
+        assertFalse(MeloXLanAuth.verifyTrustProof(secret, "nonce-2", "device-1", "server-1", proof))
+        assertFalse(MeloXLanAuth.verifyTrustProof(secret, "nonce-1", "device-2", "server-1", proof))
+        assertFalse(MeloXLanAuth.verifyTrustProof(secret, "nonce-1", "device-1", "server-2", proof))
+        assertFalse(
+            MeloXLanAuth.verifyTrustProof(
+                MeloXLanAuth.newTrustSecret(), "nonce-1", "device-1", "server-1", proof,
+            ),
+        )
+        assertFalse(proof.contains(secret))
+    }
+
+    @Test
     fun `unknown or blank messages do not become tracks`() {
         assertNull(MeloXLanTrack.fromJson(null))
         assertNull(MeloXLanTrack.fromJson(JSONObject().put("source", "").put("id", "1")))

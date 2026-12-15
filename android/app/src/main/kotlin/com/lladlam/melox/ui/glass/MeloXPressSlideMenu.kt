@@ -32,7 +32,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalHapticFeedback
+import com.lladlam.melox.ui.meloXHaptic
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import kotlin.math.roundToInt
@@ -121,7 +121,7 @@ fun MeloXPressSlideMenu(
     modifier: Modifier = Modifier,
     content: @Composable () -> Unit,
 ) {
-    val haptics = LocalHapticFeedback.current
+    val haptic = meloXHaptic()
     val latestOnActivate by rememberUpdatedState(onActivate)
     Box(
         modifier = modifier
@@ -147,7 +147,7 @@ fun MeloXPressSlideMenu(
                     // Hold phase: the highlight is picked up and follows the
                     // finger, consuming movement so the menu does not scroll.
                     state.begin(startIndex)
-                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                    haptic(HapticFeedbackType.LongPress)
                     while (true) {
                         val event = awaitPointerEvent()
                         val change = event.changes.firstOrNull { it.id == down.id } ?: break

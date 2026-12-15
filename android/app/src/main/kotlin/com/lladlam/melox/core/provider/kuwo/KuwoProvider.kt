@@ -9,6 +9,7 @@ import com.lladlam.melox.core.music.model.MusicPlaylistSummary
 import com.lladlam.melox.core.music.model.MusicSource
 import com.lladlam.melox.core.music.model.MusicTrack
 import com.lladlam.melox.core.music.model.PlaybackResolution
+import com.lladlam.melox.core.music.provider.DownloadCapability
 import com.lladlam.melox.core.music.provider.LyricsCapability
 import com.lladlam.melox.core.music.provider.MusicCapability
 import com.lladlam.melox.core.music.provider.MusicProvider
@@ -24,6 +25,7 @@ class KuwoProvider(
 ) : MusicProvider,
     SearchCapability,
     PlaybackCapability,
+    DownloadCapability,
     LyricsCapability,
     UserLibraryCapability,
     PlaylistCapability {
@@ -32,6 +34,7 @@ class KuwoProvider(
     override val capabilities: Set<MusicCapability> = setOf(
         MusicCapability.Search,
         MusicCapability.Playback,
+        MusicCapability.Download,
         MusicCapability.Lyrics,
         MusicCapability.Library,
         MusicCapability.Playlists,
@@ -51,6 +54,11 @@ class KuwoProvider(
         track: MusicTrack,
         quality: AudioQualityTier,
     ): PlaybackResolution = api.resolvePlayback(track, quality)
+
+    override suspend fun resolveDownload(
+        track: MusicTrack,
+        quality: AudioQualityTier,
+    ): PlaybackResolution = api.resolveDownload(track, quality)
 
     override suspend fun lyrics(track: MusicTrack): LyricsDocument = lyricsClient.lyrics(track)
 

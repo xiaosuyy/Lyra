@@ -19,6 +19,8 @@ import com.lladlam.melox.core.network.MeloXListenTogetherSnapshot
 import com.lladlam.melox.core.network.NeteaseListenTogetherTransport
 import com.lladlam.melox.core.network.NeteaseMusicOperationsClient
 import com.lladlam.melox.core.network.NeteaseSearchClient
+import com.lladlam.melox.core.network.TogetherClockEstimator
+import com.lladlam.melox.core.network.estimateTogetherPositionMs
 import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CoroutineScope
@@ -105,6 +107,40 @@ object MeloXListenTogetherCoordinator {
         private var roomHeartbeatSongId: Long? = null
         private var roomHeartbeatIsPlaying = false
         private var roomHeartbeatProgressMs = 0L
+        private val clockEstimator = TogetherClockEstimator()
+        private var userShuffleBeforeRoom: Boolean? = null
+        private var userRepeatBeforeRoom: Int? = null
+        private var roomShuffle = false
+        private var lastAppliedQueueSignature: String? = null
+        private var lastReportedQueueSignature: String? = null
+        private var lastReportedClientSeq = -1
+        private var lastReportedTargetSongId: Long? = null
+        // Echo suppression by origin: the exact state we applied from the
+        // room (or reported to it) is consumed once when the player echoes
+        // it back, instead of relying only on a fixed time window.
+        private var expectedEchoSongId: Long? = null
+        private var expectedEchoPlaying: Boolean? = null
+        private var expectedEchoUntilRealtime = 0L
+        private var lastDriftSeekAtRealtime = 0L
+
+        private fun expectEcho(songId: Long?, playing: Boolean?) {
+            expectedEchoSongId = songId
+            expectedEchoPlaying = playing
+            expectedEchoUntilRealtime = SystemClock.elapsedRealtime() + ECHO_EXPIRY_MS
+        }
+
+        private fun consumeExpectedEcho(songId: Long?, playing: Boolean?): Boolean {
+            if (SystemClock.elapsedRealtime() > expectedEchoUntilRealtime) return false
+            if (expectedEchoSongId == null && expectedEchoPlaying == null) return false
+            if (expectedEchoSongId != null && songId != null && expectedEchoSongId != songId) return false
+            if (expectedEchoPlaying != null && playing != null && expectedEchoPlaying != playing) return false
+            expectedEchoSongId = null
+            expectedEchoPlaying = null
+            return true
+        }
+
+        private fun neteaseIdOf(item: MediaItem?): Long? =
+            PlaybackTrackIdentity.neteaseNumericId(item)
 
         private val listener = object : Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -114,7 +150,8 @@ object MeloXListenTogetherCoordinator {
                 // with playWhenReady=true. Treating that transition as PAUSE makes
                 // every network stall pause the other listener as well.
                 if (!isPlaying && active.playWhenReady && active.playbackState == Player.STATE_BUFFERING) return
-                val songId = active.currentMediaItem?.mediaId?.toLongOrNull() ?: return
+                val songId = neteaseIdOf(active.currentMediaItem) ?: return
+                if (consumeExpectedEcho(songId, isPlaying)) return
                 reportCommand(
                     if (isPlaying) MeloXListenTogetherCommandType.Play else MeloXListenTogetherCommandType.Pause,
                     targetSongId = songId,
@@ -123,10 +160,11 @@ object MeloXListenTogetherCoordinator {
             }
 
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
-                val target = mediaItem?.mediaId?.toLongOrNull()
+                val target = neteaseIdOf(mediaItem)
                 val former = lastKnownSongId
                 lastKnownSongId = target
                 if (localEventsSuppressed() || target == null) return
+                if (consumeExpectedEcho(target, null)) return
                 reportCommand(MeloXListenTogetherCommandType.GoTo, target, former)
             }
 
@@ -137,12 +175,20 @@ object MeloXListenTogetherCoordinator {
             ) {
                 if (reason != Player.DISCONTINUITY_REASON_SEEK || localEventsSuppressed()) return
                 val active = controller ?: return
-                val target = active.currentMediaItem?.mediaId?.toLongOrNull() ?: return
+                val target = neteaseIdOf(active.currentMediaItem) ?: return
                 reportCommand(MeloXListenTogetherCommandType.Progress, target, lastKnownSongId ?: target)
             }
 
             override fun onTimelineChanged(timeline: Timeline, reason: Int) {
                 if (localEventsSuppressed()) return
+                // Origin/version echo check: a timeline that exactly
+                // matches what we applied from / reported to the room is
+                // not a new local edit.
+                val active = controller ?: return
+                val signature = mediaIds(active).joinToString(",")
+                if (signature == lastAppliedQueueSignature ||
+                    signature == lastReportedQueueSignature
+                ) return
                 scheduleQueueReport()
             }
         }
@@ -177,6 +223,17 @@ object MeloXListenTogetherCoordinator {
             roomHeartbeatSongId = null
             roomHeartbeatIsPlaying = false
             roomHeartbeatProgressMs = 0L
+            // Preserve the user's own shuffle/repeat preference; the room
+            // mode is applied to the player only and restored on exit.
+            if (userShuffleBeforeRoom == null) {
+                userShuffleBeforeRoom = MeloXPlaybackModePreferences.shuffle(appContext)
+            }
+            if (userRepeatBeforeRoom == null) {
+                userRepeatBeforeRoom = controller?.repeatMode
+            }
+            clockEstimator.reset()
+            lastAppliedQueueSignature = null
+            lastReportedQueueSignature = null
             mutableState.value = State(Phase.Connected, latest)
             connectController()
         }
@@ -199,7 +256,7 @@ object MeloXListenTogetherCoordinator {
                             controller?.removeListener(listener)
                             controller = connected
                             connected.addListener(listener)
-                            lastKnownSongId = connected.currentMediaItem?.mediaId?.toLongOrNull()
+                            lastKnownSongId = neteaseIdOf(connected.currentMediaItem)
                         }
                         .onFailure { error ->
                             controllerConnectionPending = false
@@ -261,7 +318,8 @@ object MeloXListenTogetherCoordinator {
                     heartbeatTick = 0
                     sendHeartbeat(activeRoom)
                 }
-                delay(SYNC_INTERVAL_MS)
+                // Back off while failing instead of hammering every second.
+                delay(SYNC_INTERVAL_MS + (failures.coerceAtMost(5) * 500L))
             }
         }
 
@@ -298,6 +356,13 @@ object MeloXListenTogetherCoordinator {
             activeRoom: MeloXListenTogetherRoom,
             snapshot: MeloXListenTogetherSnapshot,
         ) {
+            if (snapshot.serverTimeMs > 0L && snapshot.receivedAtMs > 0L) {
+                clockEstimator.sample(
+                    snapshot.serverTimeMs,
+                    snapshot.receivedAtMs - snapshot.requestRttMs,
+                    snapshot.receivedAtMs,
+                )
+            }
             rememberRoomHeartbeat(snapshot)
             if (solo) {
                 deferredSnapshot = snapshot
@@ -334,10 +399,41 @@ object MeloXListenTogetherCoordinator {
             }
 
             val commandSignature = computeCommandSignature(snapshot)
-            val commandFromSelf = selfId != null && snapshot.commandUserId == selfId.toString()
+            // Origin/version self-detection: user id, or our own reported
+            // client sequence + target when the server omits the user id.
+            val commandFromSelf =
+                (selfId != null && snapshot.commandUserId == selfId.toString()) ||
+                    (snapshot.clientSequence > 0L &&
+                        snapshot.clientSequence == lastReportedClientSeq.toLong() &&
+                        snapshot.targetSongId != null &&
+                        snapshot.targetSongId == lastReportedTargetSongId)
             if (!commandFromSelf && commandSignature != lastRemoteCommandSignature) {
                 lastRemoteCommandSignature = commandSignature
                 applyRemoteCommand(snapshot)
+            } else if (!commandFromSelf) {
+                correctDrift(snapshot)
+            }
+        }
+
+        /**
+         * Continuous drift correction against the clock-offset-aged room
+         * position, with a settle guard so seeks do not fight buffering.
+         */
+        private fun correctDrift(snapshot: MeloXListenTogetherSnapshot) {
+            val active = controller ?: return
+            if (!snapshot.isPlaying || active.playbackState != Player.STATE_READY) return
+            val targetId = snapshot.targetSongId ?: return
+            if (neteaseIdOf(active.currentMediaItem) != targetId) return
+            val estimated = estimateTogetherPositionMs(
+                snapshot, System.currentTimeMillis(), clockEstimator.offsetMs,
+            )
+            val drift = kotlin.math.abs(active.currentPosition - estimated)
+            val now = SystemClock.elapsedRealtime()
+            if (drift >= DRIFT_CORRECTION_MS && now - lastDriftSeekAtRealtime >= DRIFT_SETTLE_MS) {
+                lastDriftSeekAtRealtime = now
+                suppressLocalEvents()
+                expectEcho(targetId, snapshot.isPlaying)
+                active.seekTo(estimated.coerceAtLeast(0L))
             }
         }
 
@@ -370,31 +466,87 @@ object MeloXListenTogetherCoordinator {
             if (force || snapshot.commandUserId != currentUserId()?.toString()) applyRemoteCommand(snapshot)
         }
 
+        /**
+         * Merges the room queue into the local queue instead of whole-table
+         * last-writer-wins replacement: duplicate occurrences are kept,
+         * existing local items are reused, and non-NetEase local tracks are
+         * preserved (appended after the room queue) rather than discarded.
+         */
         private suspend fun applyRemoteQueue(snapshot: MeloXListenTogetherSnapshot) {
             val active = controller ?: return
             val remoteIds = snapshot.playbackSongIds
             if (remoteIds.isEmpty()) return
-            val localIds = mediaIds(active)
             applyRemoteMode(snapshot, active)
-            if (remoteIds == localIds) return
 
-            val songs = withContext(Dispatchers.IO) { library.songDetailsBlocking(remoteIds) }
-            val byId = songs.associateBy { it.id }
-            val ordered = remoteIds.mapNotNull(byId::get)
-            if (ordered.isEmpty()) return
-            val target = snapshot.targetSongId?.takeIf { id -> ordered.any { it.id == id } } ?: ordered.first().id
-            val targetIndex = ordered.indexOfFirst { it.id == target }.coerceAtLeast(0)
-            val items = ordered.mapIndexed { index, song ->
-                PlaybackCommands.mediaItemFor(
-                    song = song,
-                    queueOrigin = PlaybackCommands.QUEUE_ORIGIN_BASE,
-                    originalIndex = index,
-                )
+            val localItems = (0 until active.mediaItemCount).map { active.getMediaItemAt(it) }
+            val nonNeteaseItems = localItems.filter { neteaseIdOf(it) == null }
+            // Pool of reusable local NetEase items per id (occurrence-aware).
+            val reusable = mutableMapOf<Long, ArrayDeque<MediaItem>>()
+            localItems.forEach { item ->
+                neteaseIdOf(item)?.let { id ->
+                    reusable.getOrPut(id) { ArrayDeque() }.addLast(item)
+                }
             }
+            val missingIds = mutableListOf<Long>()
+            val slots = arrayOfNulls<MediaItem>(remoteIds.size)
+            remoteIds.forEachIndexed { index, id ->
+                val pooled = reusable[id]?.removeFirstOrNull()
+                if (pooled != null) slots[index] = pooled else missingIds += id
+            }
+            if (missingIds.isNotEmpty()) {
+                val songs = withContext(Dispatchers.IO) {
+                    library.songDetailsBlocking(missingIds.distinct())
+                }
+                val byId = songs.associateBy { it.id }
+                remoteIds.forEachIndexed { index, id ->
+                    if (slots[index] == null) {
+                        byId[id]?.let { song ->
+                            slots[index] = PlaybackCommands.mediaItemFor(
+                                song = song,
+                                queueOrigin = PlaybackCommands.QUEUE_ORIGIN_BASE,
+                                originalIndex = index,
+                            )
+                        }
+                    }
+                }
+            }
+            val remoteItems = slots.filterNotNull()
+            if (remoteItems.isEmpty()) return
+            val merged = remoteItems + nonNeteaseItems
+
+            val target = snapshot.targetSongId
+                ?.takeIf { id -> remoteItems.any { neteaseIdOf(it) == id } }
+                ?: neteaseIdOf(remoteItems.first())
+            // Duplicate target: stay on the current occurrence when possible.
+            val currentId = neteaseIdOf(active.currentMediaItem)
+            val targetIndex = if (target != null && target == currentId &&
+                active.currentMediaItemIndex in merged.indices &&
+                neteaseIdOf(merged[active.currentMediaItemIndex]) == target
+            ) {
+                active.currentMediaItemIndex
+            } else {
+                merged.indexOfFirst { neteaseIdOf(it) == target }.coerceAtLeast(0)
+            }
+            val estimated = estimateTogetherPositionMs(
+                snapshot, System.currentTimeMillis(), clockEstimator.offsetMs,
+            ).coerceAtLeast(0L)
+
+            lastAppliedQueueSignature = remoteIds.joinToString(",")
+            val unchanged = merged.size == localItems.size &&
+                merged.indices.all { merged[it] === localItems[it] }
             suppressLocalEvents()
+            expectEcho(target, snapshot.isPlaying)
             active.shuffleModeEnabled = false
-            active.setMediaItems(items, targetIndex, snapshot.progressMs.coerceAtLeast(0L))
-            active.prepare()
+            if (unchanged) {
+                if (targetIndex != active.currentMediaItemIndex) {
+                    active.seekTo(targetIndex, estimated)
+                } else if (kotlin.math.abs(active.currentPosition - estimated) >= DRIFT_CORRECTION_MS) {
+                    active.seekTo(estimated)
+                }
+            } else {
+                active.setMediaItems(merged, targetIndex, estimated)
+                active.prepare()
+            }
             if (snapshot.isPlaying) active.play() else active.pause()
             lastKnownSongId = target
         }
@@ -402,7 +554,13 @@ object MeloXListenTogetherCoordinator {
         private fun applyRemoteMode(snapshot: MeloXListenTogetherSnapshot, active: MediaController) {
             val mode = snapshot.playMode?.uppercase() ?: return
             val shuffle = mode.contains("RANDOM") || mode.contains("SHUFFLE")
-            MeloXPlaybackModePreferences.setShuffle(appContext, shuffle)
+            roomShuffle = shuffle
+            // Capture the user's preference once; never overwrite it with
+            // the room mode (restored in resetRoom).
+            if (userShuffleBeforeRoom == null) {
+                userShuffleBeforeRoom = MeloXPlaybackModePreferences.shuffle(appContext)
+            }
+            if (userRepeatBeforeRoom == null) userRepeatBeforeRoom = active.repeatMode
             // The Together randomList is already a concrete playback order, so
             // enabling Media3's own shuffle on top of it would randomize twice.
             active.shuffleModeEnabled = false
@@ -416,17 +574,29 @@ object MeloXListenTogetherCoordinator {
         private fun applyRemoteCommand(snapshot: MeloXListenTogetherSnapshot) {
             val active = controller ?: return
             val targetId = snapshot.targetSongId
+            val estimated = estimateTogetherPositionMs(
+                snapshot, System.currentTimeMillis(), clockEstimator.offsetMs,
+            ).coerceAtLeast(0L)
             suppressLocalEvents()
+            expectEcho(targetId, snapshot.isPlaying)
             if (targetId != null) {
-                val targetIndex = (0 until active.mediaItemCount).firstOrNull {
-                    active.getMediaItemAt(it).mediaId.toLongOrNull() == targetId
+                val currentId = neteaseIdOf(active.currentMediaItem)
+                val targetIndex = if (targetId == currentId) {
+                    active.currentMediaItemIndex
+                } else {
+                    (0 until active.mediaItemCount).firstOrNull {
+                        neteaseIdOf(active.getMediaItemAt(it)) == targetId
+                    }
                 }
                 if (targetIndex != null && targetIndex != active.currentMediaItemIndex) {
-                    active.seekTo(targetIndex, snapshot.progressMs.coerceAtLeast(0L))
+                    active.seekTo(targetIndex, estimated)
                     lastKnownSongId = targetId
                 } else if (targetIndex != null) {
-                    val drift = kotlin.math.abs(active.currentPosition - snapshot.progressMs)
-                    if (drift >= DRIFT_CORRECTION_MS) active.seekTo(snapshot.progressMs.coerceAtLeast(0L))
+                    val drift = kotlin.math.abs(active.currentPosition - estimated)
+                    if (drift >= DRIFT_CORRECTION_MS) {
+                        lastDriftSeekAtRealtime = SystemClock.elapsedRealtime()
+                        active.seekTo(estimated)
+                    }
                 }
             }
             if (snapshot.isPlaying) active.play() else active.pause()
@@ -442,17 +612,33 @@ object MeloXListenTogetherCoordinator {
             val active = controller ?: return
             scope.launch {
                 commandMutex.withLock {
-                    runCatching {
-                        transport.reportCommand(
-                            roomId = activeRoom.id,
-                            commandType = type,
-                            progressMs = active.currentPosition.coerceAtLeast(0L),
-                            isPlaying = active.isPlaying,
-                            formerSongId = formerSongId,
-                            targetSongId = targetSongId,
-                            clientSequence = commandSequence.getAndIncrement(),
-                        )
-                    }.onFailure(::recordFailure)
+                    val sequence = commandSequence.getAndIncrement()
+                    lastReportedClientSeq = sequence
+                    lastReportedTargetSongId = targetSongId
+                    var lastFailure: Throwable? = null
+                    // Retry transient failures with backoff; the same
+                    // client sequence makes the retry idempotent-ish and
+                    // lets echo detection recognise our own command.
+                    for (attempt in 0 until REPORT_ATTEMPTS) {
+                        if (attempt > 0) delay(REPORT_BACKOFF_MS * attempt)
+                        val result = runCatching {
+                            transport.reportCommand(
+                                roomId = activeRoom.id,
+                                commandType = type,
+                                progressMs = active.currentPosition.coerceAtLeast(0L),
+                                isPlaying = active.isPlaying,
+                                formerSongId = formerSongId,
+                                targetSongId = targetSongId,
+                                clientSequence = sequence,
+                            )
+                        }
+                        if (result.isSuccess) {
+                            lastFailure = null
+                            break
+                        }
+                        lastFailure = result.exceptionOrNull()
+                    }
+                    lastFailure?.let(::recordFailure)
                 }
             }
         }
@@ -469,40 +655,74 @@ object MeloXListenTogetherCoordinator {
         private suspend fun reportQueueNow(activeRoom: MeloXListenTogetherRoom) {
             val active = controller ?: return
             val selfId = currentUserId() ?: return
+            // Host/guest permission: only the room creator may replace the
+            // shared queue. A guest's local queue edit is not pushed; the
+            // next poll re-applies the room queue (merge keeps local
+            // non-NetEase tracks).
+            if (activeRoom.creatorId != selfId.toString()) {
+                lastRemoteQueueSignature = null
+                return
+            }
             val actual = mediaIds(active)
             if (actual.isEmpty()) return
-            val shuffle = MeloXPlaybackModePreferences.shuffle(appContext)
+            val shuffle = roomShuffle ||
+                (userShuffleBeforeRoom ?: MeloXPlaybackModePreferences.shuffle(appContext))
             val display = if (shuffle) displayOrderIds(active).ifEmpty { actual } else actual
             val random = if (shuffle) actual else display
+            lastReportedQueueSignature = actual.joinToString(",")
             playlistMutex.withLock {
-                runCatching {
-                    transport.reportPlaylist(
-                        roomId = activeRoom.id,
-                        userId = selfId,
-                        version = playlistVersion++,
-                        displaySongIds = display,
-                        randomSongIds = random,
-                    )
-                }.onFailure(::recordFailure)
+                var lastFailure: Throwable? = null
+                for (attempt in 0 until REPORT_ATTEMPTS) {
+                    if (attempt > 0) delay(REPORT_BACKOFF_MS * attempt)
+                    val result = runCatching {
+                        transport.reportPlaylist(
+                            roomId = activeRoom.id,
+                            userId = selfId,
+                            version = playlistVersion++,
+                            displaySongIds = display,
+                            randomSongIds = random,
+                        )
+                    }
+                    if (result.isSuccess) {
+                        lastFailure = null
+                        break
+                    }
+                    lastFailure = result.exceptionOrNull()
+                }
+                lastFailure?.let {
+                    recordFailure(it)
+                    // Reschedule so a failed queue report is not lost.
+                    scheduleQueueReport()
+                }
             }
         }
 
         private suspend fun sendHeartbeat(activeRoom: MeloXListenTogetherRoom) {
             val active = controller ?: return
-            val localSongId = active.currentMediaItem?.mediaId?.toLongOrNull()
+            val localSongId = neteaseIdOf(active.currentMediaItem)
             // While solo, keep reporting the room's own state so the other
             // listener's view does not jump to this device's private track.
             val songId = (if (solo) roomHeartbeatSongId else localSongId) ?: return
             val isPlaying = if (solo) roomHeartbeatIsPlaying else active.isPlaying
             val progressMs = if (solo) roomHeartbeatProgressMs else active.currentPosition
-            runCatching {
-                transport.heartbeat(
-                    roomId = activeRoom.id,
-                    songId = songId,
-                    isPlaying = isPlaying,
-                    progressMs = progressMs.coerceAtLeast(0L),
-                )
-            }.onFailure(::recordFailure)
+            var lastFailure: Throwable? = null
+            for (attempt in 0 until 2) {
+                if (attempt > 0) delay(REPORT_BACKOFF_MS)
+                val result = runCatching {
+                    transport.heartbeat(
+                        roomId = activeRoom.id,
+                        songId = songId,
+                        isPlaying = isPlaying,
+                        progressMs = progressMs.coerceAtLeast(0L),
+                    )
+                }
+                if (result.isSuccess) {
+                    lastFailure = null
+                    break
+                }
+                lastFailure = result.exceptionOrNull()
+            }
+            lastFailure?.let(::recordFailure)
         }
 
         private suspend fun currentUserId(): Long? {
@@ -514,7 +734,9 @@ object MeloXListenTogetherCoordinator {
 
         private fun mediaIds(player: Player): List<Long> = buildList {
             for (index in 0 until player.mediaItemCount) {
-                player.getMediaItemAt(index).mediaId.toLongOrNull()?.takeIf { it > 0L }?.let(::add)
+                // Source-aware: a QQ/other track with a numeric id is not
+                // a NetEase song and is never reported as one.
+                neteaseIdOf(player.getMediaItemAt(index))?.let(::add)
             }
         }
 
@@ -523,7 +745,7 @@ object MeloXListenTogetherCoordinator {
             val entries = buildList {
                 for (index in 0 until player.mediaItemCount) {
                     val item = player.getMediaItemAt(index)
-                    val id = item.mediaId.toLongOrNull() ?: continue
+                    val id = neteaseIdOf(item) ?: continue
                     val original = item.mediaMetadata.extras?.getInt(
                         PlaybackCommands.QUEUE_ORIGINAL_INDEX_KEY,
                         PlaybackCommands.QUEUE_ORIGINAL_INDEX_UNSET,
@@ -555,6 +777,20 @@ object MeloXListenTogetherCoordinator {
         }
 
         private fun resetRoom() {
+            // Restore the user's shuffle/repeat preference captured on join.
+            userShuffleBeforeRoom?.let { shuffle ->
+                MeloXPlaybackModePreferences.setShuffle(appContext, shuffle)
+            }
+            userRepeatBeforeRoom?.let { repeat -> controller?.repeatMode = repeat }
+            controller?.shuffleModeEnabled = false
+            userShuffleBeforeRoom = null
+            userRepeatBeforeRoom = null
+            roomShuffle = false
+            clockEstimator.reset()
+            lastAppliedQueueSignature = null
+            lastReportedQueueSignature = null
+            expectedEchoSongId = null
+            expectedEchoPlaying = null
             room = null
             failures = 0
             heartbeatTick = 0
@@ -584,5 +820,9 @@ object MeloXListenTogetherCoordinator {
     private const val HEARTBEAT_EVERY_TICKS = 5
     private const val QUEUE_DEBOUNCE_MS = 350L
     private const val REMOTE_SUPPRESSION_MS = 900L
-    private const val DRIFT_CORRECTION_MS = 1_200L
+    private const val ECHO_EXPIRY_MS = 10_000L
+    private const val DRIFT_CORRECTION_MS = 800L
+    private const val DRIFT_SETTLE_MS = 3_000L
+    private const val REPORT_ATTEMPTS = 3
+    private const val REPORT_BACKOFF_MS = 500L
 }

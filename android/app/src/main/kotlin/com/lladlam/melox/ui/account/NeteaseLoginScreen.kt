@@ -21,8 +21,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.LinearProgressIndicator
+import com.lladlam.melox.ui.glass.MeloXBrandRed
+import com.lladlam.melox.ui.glass.MeloXLoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -47,14 +48,10 @@ import com.lladlam.melox.core.account.NeteaseSessionStore
 import com.lladlam.melox.core.music.provider.PlaybackAccountSlot
 import com.lladlam.melox.core.network.NeteasePhoneAuthClient
 import com.lladlam.melox.ui.glass.meloXLiquidButton
-import com.lladlam.melox.ui.glass.MeloXGlassIconButton
-import com.lladlam.melox.ui.glass.MeloXSymbol
 import com.lladlam.melox.ui.theme.isMeloXDarkTheme
 import com.lladlam.melox.ui.animation.meloXPagePushSpec
 import com.lladlam.melox.ui.legal.MeloXLegalLinks
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlin.coroutines.resume
 
 
 
@@ -87,12 +84,10 @@ fun NeteaseLoginScreen(
     LaunchedEffect(targetSlot, useWebLogin) {
         if (!useWebLogin) return@LaunchedEffect
         if (targetSlot == PlaybackAccountSlot.Playback) {
-            suspendCancellableCoroutine { continuation ->
-                CookieManager.getInstance().removeAllCookies {
-                    if (continuation.isActive) continuation.resume(Unit)
-                }
-            }
-            CookieManager.getInstance().flush()
+            // Clear only music.163.com cookies so the playback account can
+            // sign in fresh; removeAllCookies() would also wipe Bilibili /
+            // QQ / YouTube web sessions (CookieManager is app-wide).
+            clearNeteaseWebCookies()
         }
         loginPrepared = true
     }
@@ -113,6 +108,12 @@ fun NeteaseLoginScreen(
                 val result = session.acceptAuthenticatedCookie(candidate, persist = targetSlot == PlaybackAccountSlot.Main)
                 verifying = false
                 if (result.isSuccess) {
+                    if (targetSlot == PlaybackAccountSlot.Main) {
+                        result.getOrNull()?.userId?.takeIf { it > 0L }?.let { accountId ->
+                            com.lladlam.melox.core.music.provider.MeloXUnifiedFavorites
+                                .noteCurrentNeteaseAccount(context, accountId)
+                        }
+                    }
                     if (targetSlot == PlaybackAccountSlot.Playback) NeteaseSessionStore.writePlaybackCookie(context, candidate)
                     CookieManager.getInstance().flush()
                     webView?.post(onLoggedIn)
@@ -154,10 +155,14 @@ fun NeteaseLoginScreen(
                     onSubmitCode = { countryCode, phone, code ->
                         runCatching {
                             val cookie = phoneAuthClient.login(countryCode, phone, code)
-                            session.acceptAuthenticatedCookie(
+                            val profile = session.acceptAuthenticatedCookie(
                                 cookie,
                                 persist = targetSlot == PlaybackAccountSlot.Main,
                             ).getOrThrow()
+                            if (targetSlot == PlaybackAccountSlot.Main && profile.userId > 0L) {
+                                com.lladlam.melox.core.music.provider.MeloXUnifiedFavorites
+                                    .noteCurrentNeteaseAccount(context, profile.userId)
+                            }
                             if (targetSlot == PlaybackAccountSlot.Playback) {
                                 NeteaseSessionStore.writePlaybackCookie(context, cookie)
                             }
@@ -187,33 +192,13 @@ fun NeteaseLoginScreen(
             .background(MaterialTheme.colorScheme.background)
             .statusBarsPadding(),
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 18.dp, vertical = 12.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            // 返回键与全站统一：液态玻璃圆钮（MeloXGlassIconButton，44dp）。
-            MeloXGlassIconButton(
-                symbol = MeloXSymbol.ChevronLeft,
-                onClick = onDismiss,
-            )
-            Text(
-                text = stringResource(R.string.account_netease_phone_title),
-                fontSize = 17.sp,
-                color = MaterialTheme.colorScheme.onBackground,
-            )
-            Text(
-                text = stringResource(R.string.action_cancel),
-                modifier = Modifier.padding(8.dp),
-                color = Color.Transparent,
-                fontSize = 16.sp,
-            )
-        }
+        MeloXLoginHeader(
+            title = stringResource(R.string.account_netease_phone_title),
+            onBack = onDismiss,
+        )
 
         if (pageLoading) {
-            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = MeloXBrandRed)
         }
 
         Box(modifier = Modifier.weight(1f)) {
@@ -267,7 +252,7 @@ fun NeteaseLoginScreen(
                     contentAlignment = Alignment.Center,
                 ) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        CircularProgressIndicator()
+                        MeloXLoadingIndicator()
                         Text(
                             text = stringResource(R.string.account_verifying_login),
                             modifier = Modifier.padding(top = 12.dp),

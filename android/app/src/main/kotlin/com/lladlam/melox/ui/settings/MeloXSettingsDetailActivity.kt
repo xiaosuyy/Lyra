@@ -55,6 +55,9 @@ class MeloXSettingsDetailActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         val route = intent.getStringExtra(EXTRA_ROUTE)
             ?.let { name -> SettingsRoute.entries.firstOrNull { it.name == name } }
+            ?.takeUnless {
+                it == SettingsRoute.Developer && !com.lladlam.melox.BuildConfig.DEBUG
+            }
             ?: run { finish(); return }
         enableEdgeToEdge()
         prepareMeloXPageWindow()
@@ -98,6 +101,10 @@ class MeloXSettingsDetailActivity : ComponentActivity() {
          */
         fun launch(context: Context, route: String, source: MusicSource) {
             if (SettingsRoute.entries.none { it.name == route }) return
+            // Developer options are debug-only, including via deep link.
+            if (route == SettingsRoute.Developer.name &&
+                !com.lladlam.melox.BuildConfig.DEBUG
+            ) return
             context.startMeloXPage(
                 Intent(context, MeloXSettingsDetailActivity::class.java)
                     .putExtra(EXTRA_ROUTE, route)

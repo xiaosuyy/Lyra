@@ -82,6 +82,8 @@ data class MeloXActiveDownload(
     val receivedByteCount: Long = 0L,
     val expectedByteCount: Long? = null,
     val bytesPerSecond: Long = 0L,
+    /** True while waiting for a transfer slot; UI must not show "downloading 0%". */
+    val queued: Boolean = false,
 ) {
     val fractionCompleted: Float?
         get() = expectedByteCount?.takeIf { it > 0L }
@@ -113,6 +115,10 @@ class MeloXDownloadStore private constructor(private val context: Context) {
     private val storageCommands = Channel<StorageCommand>(Channel.UNLIMITED)
     private val transferSlots = Semaphore(3)
     private val jobs = ConcurrentHashMap<Long, Job>()
+    /** Songs whose partial file must survive cancellation (pause -> resume). */
+    private val keepPartialOnCancel = ConcurrentHashMap.newKeySet<Long>()
+    /** Songs with a restart already queued behind a cancelling job. */
+    private val restartPending = ConcurrentHashMap.newKeySet<Long>()
     private val pendingPlaylistRefs = ConcurrentHashMap<Long, MutableList<MeloXDownloadPlaylistRef>>()
     private val downloadsBySongId = ConcurrentHashMap<Long, MeloXDownloadedSong>()
 
@@ -190,7 +196,14 @@ class MeloXDownloadStore private constructor(private val context: Context) {
             }
         }
 
-    fun contains(songId: Long): Boolean = downloadsBySongId.containsKey(songId)
+    fun contains(songId: Long): Boolean {
+        val record = downloadsBySongId[songId] ?: return false
+        if (File(directory, record.fileName).isFile) return true
+        // Index says downloaded but the file is gone (external deletion):
+        // drop the stale record so the song can be downloaded again.
+        scope.launch { removeMissingRecord(songId) }
+        return false
+    }
     fun isDownloading(songId: Long): Boolean = activeDownloads.containsKey(songId)
     fun isPaused(songId: Long): Boolean = pausedDownloads.containsKey(songId)
     fun recordFor(songId: Long): MeloXDownloadedSong? = downloadsBySongId[songId]
@@ -207,6 +220,12 @@ class MeloXDownloadStore private constructor(private val context: Context) {
         counts.edit().putInt(key, count).apply()
         val threshold = MeloXSettingsPreferences.int(app, "downloads_auto_cache_threshold", 3).coerceIn(2, 20)
         if (count < threshold) return
+        // Auto-cache is a background whole-track download: never spend
+        // metered data on it (cellular or hotspot Wi-Fi). The play count is
+        // already recorded, so the next play on an unmetered network retries.
+        if (com.lladlam.melox.core.audio.MeloXNetworkQualityPolicy
+                .shouldSkipMeteredOptionalWork(app)
+        ) return
         val metadata = item.mediaMetadata
         val song = SearchSong(
             id = songId,
@@ -257,7 +276,7 @@ class MeloXDownloadStore private constructor(private val context: Context) {
         val fileName = record.lyricsFileName ?: return null
         val file = File(directory, fileName)
         if (!file.isFile) return null
-        return runCatching { decodeLyrics(JSONObject(file.readText())) }.getOrNull()
+        return runCatching { DownloadLyricsCodec.decode(JSONObject(file.readText())) }.getOrNull()
     }
 
     fun localPlaybackUri(songId: Long): Uri? {
@@ -277,23 +296,55 @@ class MeloXDownloadStore private constructor(private val context: Context) {
     ) {
         sourcePlaylist?.let { rememberPendingPlaylist(song.id, it) }
         val existing = recordFor(song.id)
-        if (existing != null) {
+        if (existing != null && File(directory, existing.fileName).isFile) {
             sourcePlaylist?.let { associatePlaylist(existing, it) }
             pendingPlaylistRefs.remove(song.id)
             return
         }
-        if (isDownloading(song.id) || jobs.containsKey(song.id)) return
+        if (existing != null) removeMissingRecord(song.id)
+        val running = jobs[song.id]
+        if (running != null) {
+            if (running.isCancelled || running.isCompleted) {
+                // Previous attempt is still cleaning up its .part file; restart
+                // once it fully finishes instead of silently dropping this tap.
+                if (restartPending.add(song.id)) {
+                    running.invokeOnCompletion {
+                        restartPending.remove(song.id)
+                        scope.launch { start(song, quality, sourcePlaylist) }
+                    }
+                }
+            }
+            return
+        }
 
         errorMessage = null
         pausedDownloads.remove(song.id)
-        activeDownloads[song.id] = MeloXActiveDownload(song, quality)
+        keepPartialOnCancel.remove(song.id)
+        activeDownloads[song.id] = MeloXActiveDownload(song, quality, queued = true)
         lateinit var job: Job
         // Main.immediate can execute the launched body before launch() returns,
         // so a default-start coroutine would read the uninitialized `job`.
         // Create the Job lazily, publish it, then start it.
         job = scope.launch(start = CoroutineStart.LAZY) {
-            transferSlots.withPermit {
-                download(song, quality, job)
+            try {
+                transferSlots.withPermit {
+                    activeDownloads[song.id] = activeDownloads[song.id]?.copy(queued = false)
+                        ?: MeloXActiveDownload(song, quality)
+                    download(song, quality, job)
+                }
+            } catch (_: CancellationException) {
+                // Cancelled while queued for a slot: download() never ran, so
+                // its cleanup never happens. Clean up here or the job slot
+                // leaks and this song can never be downloaded again.
+                if (song.id !in keepPartialOnCancel) {
+                    withContext(NonCancellable + Dispatchers.IO) {
+                        File(directory, "${song.id}.part").delete()
+                    }
+                }
+                activeDownloads.remove(song.id)
+                pendingPlaylistRefs.remove(song.id)
+            } finally {
+                jobs.remove(song.id, job)
             }
         }
         jobs[song.id] = job
@@ -308,25 +359,49 @@ class MeloXDownloadStore private constructor(private val context: Context) {
     fun pause(songId: Long) {
         val job = jobs[songId] ?: return
         val active = activeDownloads[songId] ?: return
-        pausedDownloads[songId] = active.copy(bytesPerSecond = 0L)
+        pausedDownloads[songId] = active.copy(bytesPerSecond = 0L, queued = false)
         activeDownloads.remove(songId)
         pendingPlaylistRefs.remove(songId)
+        // Keep the .part file so resume can continue with a Range request.
+        keepPartialOnCancel.add(songId)
         // Keep the job slot until its own finally cleanup finishes. Otherwise an
         // immediate resume writes the same .part while the cancelled task deletes it.
         job.cancel()
     }
 
     fun resume(songId: Long) {
-        val paused = pausedDownloads.remove(songId) ?: return
+        val paused = pausedDownloads[songId] ?: return
+        val running = jobs[songId]
+        if (running != null && !running.isCompleted) {
+            // Old job still unwinding; keep the paused record and restart after
+            // it finishes instead of dropping the resume on the floor.
+            if (restartPending.add(songId)) {
+                running.invokeOnCompletion {
+                    restartPending.remove(songId)
+                    scope.launch {
+                        if (pausedDownloads.remove(songId) != null) start(paused.song, paused.quality)
+                    }
+                }
+            }
+            return
+        }
+        pausedDownloads.remove(songId)
         start(paused.song, paused.quality)
     }
 
     fun cancel(songId: Long) {
-        jobs[songId]?.cancel()
+        keepPartialOnCancel.remove(songId)
+        val job = jobs[songId]
+        job?.cancel()
         activeDownloads.remove(songId)
         pausedDownloads.remove(songId)
         pendingPlaylistRefs.remove(songId)
-        // The owning coroutine deletes its temporary file before releasing the slot.
+        if (job == null) {
+            // Cancelling a paused download: no coroutine owns the .part file.
+            storageScope.launch { File(directory, "$songId.part").delete() }
+        }
+        // Otherwise the owning coroutine deletes its temporary file before
+        // releasing the slot.
     }
 
     fun remove(songId: Long) = removeMany(setOf(songId))
@@ -344,6 +419,7 @@ class MeloXDownloadStore private constructor(private val context: Context) {
     }
 
     fun removeAll() {
+        keepPartialOnCancel.clear()
         jobs.keys.toList().forEach(::cancel)
         pausedDownloads.clear()
         pendingPlaylistRefs.clear()
@@ -467,40 +543,54 @@ class MeloXDownloadStore private constructor(private val context: Context) {
             activeDownloads[song.id] = activeDownloads[song.id]?.copy(song = resolvedSong)
                 ?: MeloXActiveDownload(resolvedSong, quality)
 
-            // 直接复用播放取链的 URL（对齐 Lyra resolveNeteasePlaybackSource）：
-            // 播放正在用的源必然可用，独立的 /download/url/v1 接口需要登录且易失效，
-            // 未登录或会员歌曲会直接拿不到地址 → 下载"没反应"。
+            // Download route first, then preview-checked playback
+            // candidates; never the anonymous outer-url (preview/degraded
+            // for rights-limited tracks) as a "download".
             val resolvedSource = withContext(Dispatchers.IO) {
-                qualityClient.playbackSourceBlocking(song.id, quality)
+                qualityClient.downloadSourceBlocking(song.id, quality)
             }
             val downloadUrl = resolvedSource.url.takeIf { value ->
                 value.isNotBlank() &&
                     !value.equals("null", ignoreCase = true) &&
                     (value.startsWith("http://", ignoreCase = true) || value.startsWith("https://", ignoreCase = true))
             } ?: throw IOException("《${song.name}》没有返回可用的 HTTP 下载地址")
+            // Resume from a kept .part (pause / process death) when the server
+            // honors Range; a 200 response simply restarts from zero.
+            val existingPartial = temp.takeIf(File::isFile)?.length() ?: 0L
             val request = Request.Builder()
                 .url(downloadUrl)
                 .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/124 Mobile Safari/537.36")
                 .header("Referer", "https://music.163.com/")
+                .apply { if (existingPartial > 0L) header("Range", "bytes=$existingPartial-") }
                 .build()
 
             val result = withContext(Dispatchers.IO) {
-                http.newCall(request).execute().use { response ->
+                DownloadHttpClient.client.newCall(request).execute().use { response ->
                     if (!response.isSuccessful) throw IOException("下载失败：HTTP ${response.code}")
                     val body = response.body
-                    val expected = body.contentLength().takeIf { it > 0L }
+                    val append = existingPartial > 0L && response.code == 206
+                    val bodyLength = body.contentLength().takeIf { it > 0L }
+                    val expected = bodyLength?.let { if (append) it + existingPartial else it }
                     if (expected != null && expected > MAX_AUDIO_DOWNLOAD_BYTES) {
                         throw IOException("下载文件超过大小限制")
                     }
+                    val contentType = body.contentType()?.toString()
                     val startedAt = SystemClock.elapsedRealtime()
-                    temp.outputStream().buffered().use { output ->
+                    java.io.FileOutputStream(temp, append).buffered().use { output ->
                         body.byteStream().use { input ->
                             val buffer = ByteArray(DEFAULT_BUFFER_SIZE * 4)
-                            var received = 0L
+                            var received = if (append) existingPartial else 0L
                             var lastPublished = 0L
+                            var firstChunk = true
                             while (true) {
                                 val count = input.read(buffer)
                                 if (count < 0) break
+                                if (firstChunk) {
+                                    firstChunk = false
+                                    if (!append && isProbablyErrorPage(contentType, buffer.copyOf(count))) {
+                                        throw IOException("下载地址返回了错误页面，不是音频文件")
+                                    }
+                                }
                                 received += count
                                 if (received > MAX_AUDIO_DOWNLOAD_BYTES) {
                                     throw IOException("下载文件超过大小限制")
@@ -529,6 +619,10 @@ class MeloXDownloadStore private constructor(private val context: Context) {
 
             val received = result.first
             if (received <= 0L) throw IOException("下载得到空文件")
+            val expectedTotal = result.second
+            if (expectedTotal != null && received < expectedTotal) {
+                throw IOException("下载不完整：$received / $expectedTotal 字节")
+            }
             val source = result.third
             val ext = source.format
                 ?.lowercase()
@@ -546,17 +640,17 @@ class MeloXDownloadStore private constructor(private val context: Context) {
             }
 
             val artworkFileName = downloadArtworkIfAvailable(resolvedSong)
-            // 同时把封面写进音频文件本身（文件管理器/系统媒体库可见）。
-            runCatching { DownloadArtworkLoader.load(resolvedSong.artworkUrl) }.getOrNull()?.let { (bytes, mime) ->
-                DownloadArtworkTagger.embed(
-                    file = finalFile,
-                    title = resolvedSong.name,
-                    artist = resolvedSong.artists,
-                    album = resolvedSong.album,
-                    artworkBytes = bytes,
-                    artworkMime = mime,
-                )
-            }
+            // 同时把标签/封面写进音频文件本身（文件管理器/系统媒体库可见）；
+            // 封面拉不到时文本标签照样写。
+            val artwork = runCatching { DownloadArtworkLoader.load(resolvedSong.artworkUrl) }.getOrNull()
+            DownloadArtworkTagger.embed(
+                file = finalFile,
+                title = resolvedSong.name,
+                artist = resolvedSong.artists,
+                album = resolvedSong.album,
+                artworkBytes = artwork?.first,
+                artworkMime = artwork?.second,
+            )
             val lyricsFileName = if (MeloXSettingsPreferences.boolean(app, "download_lyrics", true)) {
                 downloadLyricsIfEnabled(resolvedSong)
             } else {
@@ -604,7 +698,10 @@ class MeloXDownloadStore private constructor(private val context: Context) {
                 )
             }
         } catch (_: CancellationException) {
-            withContext(NonCancellable) { temp.delete() }
+            // Pause keeps the partial file for Range resume; cancel deletes it.
+            if (song.id !in keepPartialOnCancel) {
+                withContext(NonCancellable + Dispatchers.IO) { temp.delete() }
+            }
             activeDownloads.remove(song.id)
             jobs.remove(song.id, job)
             pendingPlaylistRefs.remove(song.id)
@@ -656,7 +753,7 @@ class MeloXDownloadStore private constructor(private val context: Context) {
                     .url(url)
                     .header("User-Agent", "Mozilla/5.0")
                     .build()
-                http.newCall(request).execute().use { response ->
+                DownloadHttpClient.client.newCall(request).execute().use { response ->
                     if (!response.isSuccessful) throw IOException("封面下载失败：HTTP ${response.code}")
                     target.outputStream().buffered().use { output ->
                         response.body.byteStream().use { input -> input.copyTo(output) }
@@ -675,148 +772,9 @@ class MeloXDownloadStore private constructor(private val context: Context) {
         return runCatching {
             val document = searchClient.lyrics(song.id)
             if (document.lines.isEmpty()) return@runCatching null
-            withContext(Dispatchers.IO) { target.writeText(encodeLyrics(document).toString()) }
+            withContext(Dispatchers.IO) { target.writeText(DownloadLyricsCodec.encode(document).toString()) }
             fileName
         }.getOrNull()
-    }
-
-    private fun encodeLyrics(document: LyricsDocument): JSONObject = JSONObject()
-        .put("isUnsynchronized", document.isUnsynchronized)
-        .put("pseudoTimingAllowed", document.pseudoTimingAllowed).put(
-        "lines",
-        JSONArray().apply {
-            document.lines.forEach { line ->
-                put(
-                    JSONObject()
-                        .put("timeMs", line.timeMs)
-                        .put("durationMs", line.durationMs ?: JSONObject.NULL)
-                        .put("text", line.text)
-                        .put("translation", line.translation ?: "")
-                        .put("romanization", line.romanization ?: "")
-                        .put("agentId", line.agent?.id ?: "")
-                        .put("agentName", line.agent?.name ?: "")
-                        .put("agentAlignment", line.agent?.alignment?.name ?: "")
-                        .put(
-                            "syllables",
-                            JSONArray().apply {
-                                line.syllables.forEach { syllable ->
-                                    put(
-                                        JSONObject()
-                                            .put("text", syllable.text)
-                                            .put("startTimeMs", syllable.startTimeMs)
-                                            .put("endTimeMs", syllable.endTimeMs),
-                                    )
-                                }
-                            },
-                        )
-                        .put(
-                            "romanizationSyllables",
-                            JSONArray().apply {
-                                line.romanizationSyllables.forEach { syllable ->
-                                    put(
-                                        JSONObject()
-                                            .put("text", syllable.text)
-                                            .put("startTimeMs", syllable.startTimeMs)
-                                            .put("endTimeMs", syllable.endTimeMs),
-                                    )
-                                }
-                            },
-                        )
-                        .put(
-                            "accompaniment",
-                            JSONArray().apply {
-                                line.accompaniment.forEach { vocal ->
-                                    put(
-                                        JSONObject()
-                                            .put("timeMs", vocal.timeMs)
-                                            .put("durationMs", vocal.durationMs ?: JSONObject.NULL)
-                                            .put("text", vocal.text)
-                                            .put("agentId", vocal.agent?.id ?: "")
-                                            .put("agentName", vocal.agent?.name ?: "")
-                                            .put("agentAlignment", vocal.agent?.alignment?.name ?: "")
-                                            .put("syllables", JSONArray().apply {
-                                                vocal.syllables.forEach { syllable ->
-                                                    put(JSONObject().put("text", syllable.text).put("startTimeMs", syllable.startTimeMs).put("endTimeMs", syllable.endTimeMs))
-                                                }
-                                            }),
-                                    )
-                                }
-                            },
-                        ),
-                )
-            }
-        },
-    )
-
-    private fun decodeLyrics(value: JSONObject): LyricsDocument {
-        val array = value.optJSONArray("lines") ?: JSONArray()
-        val lines = buildList {
-            for (index in 0 until array.length()) {
-                val line = array.optJSONObject(index) ?: continue
-                val syllablesArray = line.optJSONArray("syllables") ?: JSONArray()
-                val syllables = buildList {
-                    for (s in 0 until syllablesArray.length()) {
-                        val item = syllablesArray.optJSONObject(s) ?: continue
-                        add(
-                            LyricSyllable(
-                                text = item.optString("text"),
-                                startTimeMs = item.optLong("startTimeMs"),
-                                endTimeMs = item.optLong("endTimeMs"),
-                            ),
-                        )
-                    }
-                }
-                val romanizationSyllablesArray = line.optJSONArray("romanizationSyllables") ?: JSONArray()
-                val romanizationSyllables = buildList {
-                    for (s in 0 until romanizationSyllablesArray.length()) {
-                        val item = romanizationSyllablesArray.optJSONObject(s) ?: continue
-                        add(
-                            LyricSyllable(
-                                text = item.optString("text"),
-                                startTimeMs = item.optLong("startTimeMs"),
-                                endTimeMs = item.optLong("endTimeMs"),
-                            ),
-                        )
-                    }
-                }
-                fun decodeAgent(objectValue: JSONObject): LyricAgent? {
-                    val id = objectValue.optString("agentId")
-                    if (id.isBlank()) return null
-                    val alignment = runCatching { LyricAgentAlignment.valueOf(objectValue.optString("agentAlignment")) }
-                        .getOrDefault(LyricAgentAlignment.Normal)
-                    return LyricAgent(id, objectValue.optString("agentName").ifBlank { id }, alignment)
-                }
-                val accompanimentArray = line.optJSONArray("accompaniment") ?: JSONArray()
-                val accompaniment = buildList {
-                    for (a in 0 until accompanimentArray.length()) {
-                        val vocal = accompanimentArray.optJSONObject(a) ?: continue
-                        val vocalSyllablesArray = vocal.optJSONArray("syllables") ?: JSONArray()
-                        val vocalSyllables = buildList {
-                            for (s in 0 until vocalSyllablesArray.length()) {
-                                val item = vocalSyllablesArray.optJSONObject(s) ?: continue
-                                add(LyricSyllable(item.optString("text"), item.optLong("startTimeMs"), item.optLong("endTimeMs")))
-                            }
-                        }
-                        add(LyricAccompaniment(vocal.optLong("timeMs"), vocal.optLong("durationMs", -1L).takeIf { it >= 0L }, vocal.optString("text"), vocalSyllables, agent = decodeAgent(vocal)))
-                    }
-                }
-                add(
-                    LyricLine(
-                        timeMs = line.optLong("timeMs"),
-                        durationMs = line.optLong("durationMs", -1L).takeIf { it >= 0L },
-                        text = line.optString("text"),
-                        syllables = syllables,
-                        translation = line.optString("translation").takeIf(String::isNotBlank),
-                        romanization = line.optString("romanization").takeIf(String::isNotBlank),
-                        romanizationSyllables = romanizationSyllables,
-                        agent = decodeAgent(line),
-                        accompaniment = accompaniment,
-                    ),
-                )
-            }
-        }
-        return LyricsDocument(lines, isUnsynchronized = value.optBoolean("isUnsynchronized", false),
-            pseudoTimingAllowed = value.optBoolean("pseudoTimingAllowed", false))
     }
 
     private fun readIndex(): List<MeloXDownloadedSong> {

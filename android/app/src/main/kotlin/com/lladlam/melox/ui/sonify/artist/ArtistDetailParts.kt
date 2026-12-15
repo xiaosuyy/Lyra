@@ -9,6 +9,8 @@
  */
 package com.lladlam.melox.ui.sonify.artist
 
+import com.lladlam.melox.ui.glass.MeloXAsyncImage
+
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -54,7 +56,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil3.compose.AsyncImage
 import com.lladlam.melox.R
 import com.lladlam.melox.core.model.SearchSong
 import com.lladlam.melox.core.network.MeloXAlbumSummary
@@ -347,7 +348,7 @@ private fun ArtistAlbumRailCard(
     onClick: () -> Unit
 ) {
     Column(modifier.clickable(role = Role.Button, onClick = onClick)) {
-        AsyncImage(
+        MeloXAsyncImage(
             model = album.artworkUrl,
             contentDescription = album.name,
             contentScale = ContentScale.Crop,
@@ -420,7 +421,7 @@ internal fun ArtistLatestAlbumCard(
             .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        AsyncImage(
+        MeloXAsyncImage(
             model = album.artworkUrl,
             contentDescription = album.name,
             contentScale = ContentScale.Crop,
@@ -461,7 +462,7 @@ internal fun ArtistAlbumGridCard(
     onClick: () -> Unit
 ) {
     Column(modifier.clickable(role = Role.Button, onClick = onClick)) {
-        AsyncImage(
+        MeloXAsyncImage(
             model = album.artworkUrl,
             contentDescription = album.name,
             contentScale = ContentScale.Crop,

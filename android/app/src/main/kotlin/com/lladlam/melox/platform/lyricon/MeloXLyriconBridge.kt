@@ -9,13 +9,11 @@ import androidx.media3.session.SessionToken
 import com.lladlam.melox.core.lyrics.LyricLine
 import com.lladlam.melox.core.lyrics.LyricSyllable
 import com.lladlam.melox.core.lyrics.LyricsDocument
-import com.lladlam.melox.core.music.model.MusicSource
-import com.lladlam.melox.core.provider.bilibili.BilibiliLyricOffsetStore
-import com.lladlam.melox.playback.PlaybackTrackIdentity
 import com.lladlam.melox.ui.settings.MeloXSettingsRuntime
 import com.lladlam.melox.playback.MeloXPlaybackService
 import com.lladlam.melox.ui.player.MeloXPlaybackUiState
 import com.lladlam.melox.ui.player.MeloXProviderLyricsLoader
+import com.lladlam.melox.ui.player.lyricAdvanceMsForMediaId
 import io.github.proify.lyricon.lyric.model.LyricWord
 import io.github.proify.lyricon.lyric.model.RichLyricLine
 import io.github.proify.lyricon.lyric.model.Song
@@ -184,11 +182,13 @@ object MeloXLyriconBridge {
     }
 
     private fun lyriconPosition(context: Context, mediaId: String?, positionMs: Long): Long {
-        val identity = mediaId?.let(PlaybackTrackIdentity::decode)
-        val offset = if (identity?.sourceId?.builtIn == MusicSource.Bilibili) {
-            BilibiliLyricOffsetStore.read(context, identity.value)
-        } else 0
-        val advance = MeloXSettingsRuntime.lyricAdvanceMs + offset
+        // Global advance + per-song offset for every source, matching the
+        // in-app panel (previously Bilibili-only).
+        val advance = lyricAdvanceMsForMediaId(
+            context,
+            mediaId,
+            MeloXSettingsRuntime.lyricAdvanceMs,
+        )
         return (positionMs + advance).coerceAtLeast(0L)
     }
 

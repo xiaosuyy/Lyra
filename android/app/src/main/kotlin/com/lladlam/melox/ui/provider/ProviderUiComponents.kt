@@ -49,7 +49,7 @@ internal fun ProviderSimpleCard(
             subtitle,
             fontSize = 13.sp,
             lineHeight = 18.sp,
-            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.48f),
+            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.68f),
         )
     }
 }
@@ -78,13 +78,14 @@ internal fun ProviderSettingToggle(
                 subtitle,
                 fontSize = 12.sp,
                 lineHeight = 17.sp,
-                color = MaterialTheme.colorScheme.onSurface.copy(alpha = if (enabled) 0.48f else 0.30f),
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = if (enabled) 0.62f else 0.38f),
             )
         }
         MeloXGlassToggle(
             checked = checked,
             onCheckedChange = onCheckedChange,
             enabled = enabled,
+            contentDescription = title,
         )
     }
 }

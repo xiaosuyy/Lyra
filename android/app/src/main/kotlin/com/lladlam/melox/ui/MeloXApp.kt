@@ -1,12 +1,13 @@
 package com.lladlam.melox.ui
 
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+
 import android.app.Activity
 import android.os.Build
 import android.provider.Settings
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.net.Uri
-import android.widget.Toast
 import androidx.annotation.StringRes
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
@@ -64,7 +65,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -136,7 +136,12 @@ import com.lladlam.melox.core.account.NeteaseSessionStore
 import com.lladlam.melox.BuildConfig
 import com.lladlam.melox.R
 import com.lladlam.melox.core.music.model.MusicSource
+import com.lladlam.melox.core.download.MeloXDownloadStore
+import com.lladlam.melox.core.download.MeloXProviderDownloadStore
+import com.lladlam.melox.core.music.provider.MeloXUnifiedFavorites
 import com.lladlam.melox.core.music.provider.MusicProviderSelectionStore
+import com.lladlam.melox.core.sync.webdav.WebDavAccountChangeChoice
+import com.lladlam.melox.core.sync.webdav.WebDavSyncManager
 import com.lladlam.melox.ui.account.MeloXAccountActivity
 import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
@@ -152,8 +157,11 @@ import com.lladlam.melox.ui.discovery.MeloXHomeScreen
 import com.lladlam.melox.ui.glass.LocalMeloXBackdrop
 import com.lladlam.melox.ui.glass.MeloXGlassPipelinePrewarm
 import com.lladlam.melox.ui.glass.MeloXSymbol
+import com.lladlam.melox.ui.glass.MeloXToast
+import com.lladlam.melox.ui.glass.MeloXUndoSnackbarHost
 import com.lladlam.melox.ui.glass.MeloXSymbolIcon
 import com.lladlam.melox.ui.glass.MeloXSymbolVariant
+import com.lladlam.melox.ui.glass.MeloXBrandRed
 import com.lladlam.melox.ui.glass.MeloXSystemColors
 import com.lladlam.melox.ui.glass.MeloXGlassDialog
 import com.lladlam.melox.ui.glass.MeloXGlassButton
@@ -210,6 +218,8 @@ import com.lladlam.melox.ui.player.MeloXPlayerRecedeCompatFallbackDp
 import com.lladlam.melox.ui.player.meloXPlayerTransitionDurationMillis
 import com.lladlam.melox.ui.player.rememberMeloXPlaybackUiState
 import com.lladlam.melox.ui.player.MeloXAudioOutputDialog
+import com.lladlam.melox.lan.MeloXLanRuntime
+import com.lladlam.melox.ui.player.MeloXLanConfirmationDialog
 import com.lladlam.melox.ui.player.MeloXChromeOcclusionGate
 import com.lladlam.melox.ui.player.meloXChromeRecedeLayer
 import com.lladlam.melox.ui.player.meloXRecedeScaleX
@@ -293,15 +303,26 @@ fun MeloXApp(
     var selectedSource by remember {
         mutableStateOf(MusicProviderSelectionStore.selectedSource(context))
     }
-    val sourceSelectionRevision by MusicProviderSelectionStore.changes.collectAsState()
+    val sourceSelectionRevision by MusicProviderSelectionStore.changes.collectAsStateWithLifecycle()
     var selectedSourceId by remember { mutableStateOf(MusicProviderSelectionStore.selectedSourceId(context)) }
     LaunchedEffect(sourceSelectionRevision) {
-        selectedSourceId = MusicProviderSelectionStore.selectedSourceId(context)
+        val nextSourceId = MusicProviderSelectionStore.selectedSourceId(context)
+        // 切源（设置详情/ListDetail 等所有路径）清 detail pane：旧源的详情页
+        // 不能在新源下继续展示或操作。
+        if (nextSourceId != selectedSourceId) detailPaneState.clearPages()
+        selectedSourceId = nextSourceId
         selectedSourceId.builtIn?.let { selectedSource = it }
     }
     val initialTab = remember(context) {
-        // The explicitly selected launch page wins over the last-used tab.
-        runCatching { AppTab.valueOf(MeloXSettingsRuntime.defaultTab) }
+        // 「记住上次页面」开启时恢复上次标签页，否则用启动页设置。
+        val remembered = if (MeloXSettingsRuntime.rememberLastTab) {
+            runCatching {
+                AppTab.valueOf(MeloXSettingsPreferences.string(context, "general_last_tab", ""))
+            }.getOrNull()
+        } else {
+            null
+        }
+        remembered ?: runCatching { AppTab.valueOf(MeloXSettingsRuntime.defaultTab) }
             .getOrDefault(AppTab.Home)
     }
     var selectedTab by rememberSaveable { mutableStateOf(initialTab) }
@@ -327,10 +348,75 @@ fun MeloXApp(
     var libraryModalVisible by remember { mutableStateOf(false) }
     var onboardingLoginRequested by rememberSaveable { mutableStateOf(false) }
     // 首次安装的引导流程已移除：直接进主界面（不再有欢迎/登录/协议三页）。
-    var onboardingPage by rememberSaveable { mutableStateOf(-1) }
-    var appearancePickerVisible by rememberSaveable { mutableStateOf(false) }
+    // (Dead onboardingPage/appearancePickerVisible gating removed 2026-12-15:
+    // nothing set them, and their rememberSaveable state could permanently
+    // suppress the update dialog after a dirty restore.)
     var availableUpdate by remember { mutableStateOf<MeloXRelease?>(null) }
+    // Legal-consent gate: sync prompts, update checks and clipboard handling
+    // must not run before the first-launch consent is accepted (the dialog
+    // overlays this composition, so effects would otherwise fire beneath it).
+    var legalConsentGiven by remember {
+        mutableStateOf(
+            MeloXSettingsPreferences.string(context, "legal_consent_version", "") ==
+                MELOX_LEGAL_VERSION,
+        )
+    }
+    LaunchedEffect(legalConsentGiven) {
+        while (!legalConsentGiven) {
+            kotlinx.coroutines.delay(400L)
+            legalConsentGiven =
+                MeloXSettingsPreferences.string(context, "legal_consent_version", "") ==
+                    MELOX_LEGAL_VERSION
+        }
+    }
+    // WebDAV 换号三选一：同步已暂停，必须由用户决定合并/替换/全新开始。
+    var webDavAccountChangeVisible by rememberSaveable { mutableStateOf(false) }
+    var webDavAccountChangeDismissed by rememberSaveable { mutableStateOf(false) }
+    var webDavResolving by remember { mutableStateOf(false) }
+    var webDavResolveError by remember { mutableStateOf<String?>(null) }
+    var lastShownSyncWarning by rememberSaveable { mutableStateOf<String?>(null) }
+    val webDavScope = rememberCoroutineScope()
+    fun checkWebDavAccountChange() {
+        if (!legalConsentGiven) return
+        val manager = WebDavSyncManager.get(context)
+        if (manager.isAccountChangePending() && !webDavAccountChangeDismissed) {
+            webDavAccountChangeVisible = true
+        }
+        // 同步警告（如 .bak 失败、无 ETag）只写 Log 用户无感知：可见地提示一次，
+        // 同一条警告不重复弹，新的警告仍会提示。
+        val warning = manager.storage().getLastSyncWarning()
+        if (!warning.isNullOrBlank() && warning != lastShownSyncWarning) {
+            lastShownSyncWarning = warning
+            MeloXToast.show(context, "WebDAV 同步提醒：$warning")
+        }
+    }
+    fun resolveWebDavAccountChange(choice: WebDavAccountChangeChoice) {
+        if (webDavResolving) return
+        webDavResolving = true
+        webDavResolveError = null
+        webDavScope.launch {
+            val result = WebDavSyncManager.get(context).resolveAccountChange(choice)
+            webDavResolving = false
+            result.onSuccess { syncResult ->
+                webDavAccountChangeVisible = false
+                webDavAccountChangeDismissed = false
+                MeloXToast.show(context, syncResult.message)
+                checkWebDavAccountChange()
+            }.onFailure { error ->
+                // 失败时弹窗保留、同步仍暂停，用户可换一种方式或稍后重试。
+                webDavResolveError = error.meloXUserMessage("处理失败，请重试")
+            }
+        }
+    }
+    LaunchedEffect(legalConsentGiven) { checkWebDavAccountChange() }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { checkWebDavAccountChange() }
+    // 「稍后」只关本次前台会话；下次回前台仍会提醒（同步一直暂停）。
+    LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { webDavAccountChangeDismissed = false }
     var updateDownloading by remember { mutableStateOf(false) }
+    // Forced (security) update escape hatch: after this many failed
+    // download/install attempts for the same version, the dialog offers
+    // "later" instead of locking the user out forever (e.g. mirror down).
+    var updateFailureCount by remember { mutableStateOf(0) }
     var updateProgress by remember { mutableStateOf<Float?>(null) }
     LaunchedEffect(Unit) {
         // 引导页已移除：首次安装直接进主界面。这里补上「已引导」标记，
@@ -353,9 +439,13 @@ fun MeloXApp(
     }
     var heartModeLaunchAttempted by remember { mutableStateOf(false) }
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
-        selectedSourceId = MusicProviderSelectionStore.selectedSourceId(context)
+        val nextSourceId = MusicProviderSelectionStore.selectedSourceId(context)
+        if (nextSourceId != selectedSourceId) detailPaneState.clearPages()
+        selectedSourceId = nextSourceId
         val persistedSource = MusicProviderSelectionStore.selectedSource(context)
         if (persistedSource != selectedSource) {
+            // 回前台发现源已切换：detail pane 里的旧源页面一并清掉。
+            detailPaneState.clearPages()
             selectedSource = persistedSource
             tabBarMinimized = false
             libraryModalVisible = false
@@ -525,11 +615,76 @@ fun MeloXApp(
     //   · 回弹/打开 → true （目标恒 1f ⇒ 松手后不再朝 0 跑）
     //   · 松手收起 → false（目标 0f）
     var playerTransitionTargetOpen by remember { mutableStateOf(true) }
-    val clipboardTarget = remember(clipboardLinkRequest, selectedSource) {
-        if (selectedSource == MusicSource.Netease) {
+    val clipboardTarget = remember(clipboardLinkRequest, selectedSource, legalConsentGiven) {
+        if (!legalConsentGiven) {
+            null // deferred until consent; request is not consumed
+        } else if (selectedSource == MusicSource.Netease) {
             clipboardLinkRequest?.let(NeteaseClipboardLink::parse)
         } else {
             null
+        }
+    }
+    // ── App-root dialog arbiter (2026-12-15 audit finding 1) ─────────────
+    // Priority: legal consent > forced update > WebDAV account change >
+    // LAN confirmation > clipboard together-invite (MainActivity) >
+    // clipboard link > normal update. Only the topmost pending dialog is
+    // composed; the rest keep their state and surface in priority order
+    // as higher dialogs dismiss. Legal/together slots are published by
+    // MainActivity via MeloXDialogArbiter; this composition publishes the
+    // slots it owns so MainActivity can queue the together-invite behind
+    // e.g. a forced update instead of covering it.
+    val legalDialogPending = !legalConsentGiven ||
+        MeloXDialogArbiter.isPending(MeloXDialogArbiter.Slot.Legal)
+    val forcedUpdatePending = availableUpdate?.securityCritical == true
+    val normalUpdatePending = availableUpdate != null && !forcedUpdatePending
+    val lanConfirmationPending = MeloXLanRuntime.rawPendingConfirmation != null
+    val clipboardTogetherPending =
+        MeloXDialogArbiter.isPending(MeloXDialogArbiter.Slot.ClipboardTogether)
+    val forcedUpdateDialogTop = forcedUpdatePending && !legalDialogPending
+    val accountChangeDialogTop = webDavAccountChangeVisible &&
+        !legalDialogPending && !forcedUpdatePending
+    // LAN display gate: open only when nothing above LAN is pending. While
+    // closed, MeloXLanRuntime hides the prompt and the server pauses its
+    // confirmation deadline instead of expiring it unseen.
+    val lanConfirmationGateOpen = !legalDialogPending && !forcedUpdatePending &&
+        !webDavAccountChangeVisible
+    val clipboardLinkDialogTop = clipboardTarget != null && lanConfirmationGateOpen &&
+        !lanConfirmationPending && !clipboardTogetherPending
+    val updateDialogTop = availableUpdate != null && if (forcedUpdatePending) {
+        forcedUpdateDialogTop
+    } else {
+        lanConfirmationGateOpen && !lanConfirmationPending &&
+            !clipboardTogetherPending && clipboardTarget == null
+    }
+    SideEffect {
+        MeloXDialogArbiter.setPending(
+            MeloXDialogArbiter.Slot.ForcedUpdate, forcedUpdatePending,
+        )
+        MeloXDialogArbiter.setPending(
+            MeloXDialogArbiter.Slot.AccountChange, webDavAccountChangeVisible,
+        )
+        MeloXDialogArbiter.setPending(
+            MeloXDialogArbiter.Slot.Lan, lanConfirmationPending,
+        )
+        MeloXDialogArbiter.setPending(
+            MeloXDialogArbiter.Slot.ClipboardLink, clipboardTarget != null,
+        )
+        MeloXDialogArbiter.setPending(
+            MeloXDialogArbiter.Slot.NormalUpdate, normalUpdatePending,
+        )
+        MeloXLanRuntime.confirmationGateOpen = lanConfirmationGateOpen
+    }
+    DisposableEffect(Unit) {
+        onDispose {
+            // UI gone (e.g. PiP): clear our slots so MainActivity's
+            // together-invite is not queued behind stale state, and close
+            // the LAN gate so its deadline pauses until UI returns.
+            MeloXDialogArbiter.setPending(MeloXDialogArbiter.Slot.ForcedUpdate, false)
+            MeloXDialogArbiter.setPending(MeloXDialogArbiter.Slot.AccountChange, false)
+            MeloXDialogArbiter.setPending(MeloXDialogArbiter.Slot.Lan, false)
+            MeloXDialogArbiter.setPending(MeloXDialogArbiter.Slot.ClipboardLink, false)
+            MeloXDialogArbiter.setPending(MeloXDialogArbiter.Slot.NormalUpdate, false)
+            MeloXLanRuntime.confirmationGateOpen = false
         }
     }
     val openPlayer: () -> Unit = {
@@ -624,19 +779,55 @@ fun MeloXApp(
     //   消除关闭末帧「封面色 → 液态玻璃」硬切。详见 MeloXIOSMiniPlayer。
     val playerControlBackdrop = rememberLayerBackdrop()
 
-    LaunchedEffect(playbackConnectionEnabled) {
-        if (!playbackConnectionEnabled) return@LaunchedEffect
+    LaunchedEffect(playbackConnectionEnabled, legalConsentGiven) {
+        if (!playbackConnectionEnabled || !legalConsentGiven) return@LaunchedEffect
         val autoCheck = MeloXSettingsPreferences.boolean(context, "update_auto_check", true)
         if (!autoCheck) return@LaunchedEffect
         val now = System.currentTimeMillis()
-        val last = MeloXSettingsPreferences.string(context, "update_last_check_ms", "0").toLongOrNull() ?: 0L
+        val lastStored = MeloXSettingsPreferences.string(context, "update_last_check_ms", "0").toLongOrNull() ?: 0L
+        // Clock rollback (user/NTP moved time backwards): a last-check
+        // timestamp in the future would suppress update checks until the
+        // clock catches up — possibly for years. Treat it as never checked.
+        val last = if (lastStored > now + 5L * 60L * 1000L) {
+            MeloXSettingsPreferences.setString(context, "update_last_check_ms", "0")
+            0L
+        } else {
+            lastStored
+        }
         // 普通 MeloX 构建 24 小时一次；Lyra 通道（-PmeloxUpdateCheckIntervalMs=0）每次冷启动都检查。
         if (now - last < BuildConfig.UPDATE_CHECK_INTERVAL_MS) return@LaunchedEffect
-        val client = MeloXUpdateClient(context)
-        runCatching { client.latestStableRelease() }.getOrNull()?.let { release ->
-            MeloXSettingsPreferences.setString(context, "update_last_check_ms", now.toString())
-            if (client.isNewer(release.version, BuildConfig.VERSION_NAME)) availableUpdate = release
+        // Failure backoff applies even when the channel interval is 0
+        // (Lyra checks every cold start): repeated failures must not hammer
+        // the mirrors on every launch.
+        val failures = MeloXSettingsPreferences.string(context, "update_check_failures", "0")
+            .toIntOrNull() ?: 0
+        if (failures > 0) {
+            val backoffMs = minOf(6L * 60 * 60 * 1000, 30L * 60 * 1000 shl minOf(failures - 1, 4))
+            if (now - last < backoffMs) return@LaunchedEffect
         }
+        val client = MeloXUpdateClient(context)
+        runCatching { client.latestStableRelease() }
+            .onSuccess { release ->
+                MeloXSettingsPreferences.setString(context, "update_last_check_ms", now.toString())
+                MeloXSettingsPreferences.setString(context, "update_check_failures", "0")
+                if (client.isNewer(release.version, BuildConfig.VERSION_NAME)) {
+                    updateFailureCount = if (
+                        MeloXSettingsPreferences.string(context, "update_forced_failure_version", "") == release.version
+                    ) {
+                        MeloXSettingsPreferences.string(context, "update_forced_failures", "0")
+                            .toIntOrNull() ?: 0
+                    } else {
+                        0
+                    }
+                    availableUpdate = release
+                }
+            }
+            .onFailure {
+                MeloXSettingsPreferences.setString(context, "update_last_check_ms", now.toString())
+                MeloXSettingsPreferences.setString(
+                    context, "update_check_failures", (failures + 1).toString(),
+                )
+            }
     }
 
     val currentListDetailMode by rememberUpdatedState(listDetailMode)
@@ -699,8 +890,10 @@ fun MeloXApp(
         }
     }
 
-    LaunchedEffect(clipboardLinkRequest, clipboardTarget, selectedSource) {
-        if (clipboardLinkRequest != null && clipboardTarget == null) onClipboardLinkConsumed()
+    LaunchedEffect(clipboardLinkRequest, clipboardTarget, selectedSource, legalConsentGiven) {
+        if (legalConsentGiven && clipboardLinkRequest != null && clipboardTarget == null) {
+            onClipboardLinkConsumed()
+        }
     }
 
     var hasConnectedMedia by remember { mutableStateOf(false) }
@@ -729,16 +922,25 @@ fun MeloXApp(
         }
     }
 
+    // 网易云账号确认后：记录当前账号（收藏镜像按账号隔离），并补发离线期间
+    // 排队的镜像写，避免切号后旧账号的喜欢写进新账号。
+    LaunchedEffect(neteaseSession.profile?.userId) {
+        val userId = neteaseSession.profile?.userId ?: return@LaunchedEffect
+        MeloXUnifiedFavorites.noteCurrentNeteaseAccount(context, userId)
+        withContext(Dispatchers.IO) {
+            runCatching { MeloXUnifiedFavorites.flushMirrorOutbox(context) }
+        }
+    }
+
     LaunchedEffect(
         selectedSource,
         neteaseSession.cookie,
-        onboardingPage,
         MeloXSettingsRuntime.startsHeartModeOnLaunch,
         playbackState.hasMedia,
         playbackConnectionEnabled,
     ) {
         if (!playbackConnectionEnabled || selectedSource != MusicSource.Netease || heartModeLaunchAttempted ||
-            onboardingPage >= 0 || playbackState.hasMedia ||
+            playbackState.hasMedia ||
             !MeloXSettingsRuntime.startsHeartModeOnLaunch || !neteaseSession.isLoggedIn
         ) return@LaunchedEffect
         heartModeLaunchAttempted = true
@@ -767,21 +969,57 @@ fun MeloXApp(
         }
     }
 
-    val visibleRootTabs = (if (selectedSource == MusicSource.Bilibili) {
-        listOf(AppTab.Library, AppTab.Settings)
-    } else MeloXSettingsRuntime.tabOrder.mapNotNull { runCatching { AppTab.valueOf(it) }.getOrNull() })
+    // 已完成下载（网易云 store + provider store 任一有）时下载入口恒可用，
+    // 不随当前服务消失；Bilibili 也不再整组砍掉首页/发现 tab。
+    // 下载列表只以布尔量进根组合（derivedStateOf）：列表增删/进度变化不再
+    // 让整棵根树重组；visibleRootTabs 本身 remember 住，身份稳定。
+    val hasCompletedDownloads by remember(context) {
+        derivedStateOf {
+            MeloXDownloadStore.get(context).downloads.isNotEmpty() ||
+                MeloXProviderDownloadStore.get(context).downloads.isNotEmpty()
+        }
+    }
+    val tabOrder = MeloXSettingsRuntime.tabOrder
+    val homeTabEnabled = MeloXSettingsRuntime.homeTabEnabled
+    val exploreTabEnabled = MeloXSettingsRuntime.exploreTabEnabled
+    val libraryTabEnabled = MeloXSettingsRuntime.libraryTabEnabled
+    val podcastsTabVisible = MeloXSettingsRuntime.podcastsEnabled && MeloXSettingsRuntime.podcastsTabPlacement
+    val downloadsTabVisible = MeloXSettingsRuntime.downloadsEnabled && MeloXSettingsRuntime.downloadsTabPlacement
+    val cloudTabVisible = MeloXSettingsRuntime.cloudMusicEnabled && MeloXSettingsRuntime.cloudTabPlacement
+    val visibleRootTabs = remember(
+        tabOrder, homeTabEnabled, exploreTabEnabled, libraryTabEnabled,
+        podcastsTabVisible, downloadsTabVisible, cloudTabVisible, hasCompletedDownloads,
+    ) {
+        tabOrder
+        .mapNotNull { runCatching { AppTab.valueOf(it) }.getOrNull() }
         .filter {
             when (it) {
-                AppTab.Home -> MeloXSettingsRuntime.homeTabEnabled
-                AppTab.Explore -> MeloXSettingsRuntime.exploreTabEnabled
-                AppTab.Library -> MeloXSettingsRuntime.libraryTabEnabled
-                AppTab.Podcasts -> MeloXSettingsRuntime.podcastsEnabled && MeloXSettingsRuntime.podcastsTabPlacement
-                AppTab.Downloads -> MeloXSettingsRuntime.downloadsEnabled && MeloXSettingsRuntime.downloadsTabPlacement
-                AppTab.Cloud -> MeloXSettingsRuntime.cloudMusicEnabled && MeloXSettingsRuntime.cloudTabPlacement
+                AppTab.Home -> homeTabEnabled
+                AppTab.Explore -> exploreTabEnabled
+                AppTab.Library -> libraryTabEnabled
+                // 播客/云盘内容是网易云的：非网易云服务下保留入口但标题标注来源
+                // （见 AppTab.titleFor），不冒充当前服务的内容。
+                AppTab.Podcasts -> podcastsTabVisible
+                AppTab.Downloads -> downloadsTabVisible || hasCompletedDownloads
+                AppTab.Cloud -> cloudTabVisible
                 AppTab.Settings -> true
                 AppTab.Search -> false
             }
-        }.let { if (AppTab.Settings in it) it else it + AppTab.Settings }
+        }
+        .let { tabs ->
+            val withDownloads = if (hasCompletedDownloads && AppTab.Downloads !in tabs) {
+                val settingsIndex = tabs.indexOf(AppTab.Settings)
+                if (settingsIndex >= 0) {
+                    tabs.toMutableList().apply { add(settingsIndex, AppTab.Downloads) }
+                } else {
+                    tabs + AppTab.Downloads
+                }
+            } else {
+                tabs
+            }
+            if (AppTab.Settings in withDownloads) withDownloads else withDownloads + AppTab.Settings
+        }
+    }
     LaunchedEffect(visibleRootTabs, selectedTab) {
         if (selectedTab !in visibleRootTabs && selectedTab != AppTab.Search) {
             selectedTab = visibleRootTabs.first()
@@ -817,6 +1055,11 @@ fun MeloXApp(
                 onDismiss = { playbackState.showOutputPicker = false },
                 state = playbackState,
             )
+            // Resident LAN sensitive-action confirmation: visible on any
+            // screen, not only while the output panel is open.
+            MeloXLanConfirmationDialog()
+            // App-wide undo snackbar (reversible destructive actions).
+            MeloXUndoSnackbarHost()
         }
         SharedTransitionLayout(modifier = Modifier.fillMaxSize()) {
             val sharedScope = this
@@ -1097,7 +1340,8 @@ fun MeloXApp(
                     // 上的覆盖层第一次返回被「切回主页」吞掉、第二次才关 —— 用户感知即「退两次、
                     // 且直接跳了两级（tab + 覆盖层）」。改为先关覆盖层，再处理切 tab / 退出确认。
                     val anyOverlayVisible = recognitionVisible ||
-                        availableUpdate != null || clipboardTarget != null
+                        (availableUpdate != null && updateDialogTop) ||
+                        (clipboardTarget != null && clipboardLinkDialogTop)
                     val exitConfirmThresholdMs = 2_000L
                     var pendingExitAtMs by remember { mutableStateOf(0L) }
                     BackHandler {
@@ -1105,8 +1349,19 @@ fun MeloXApp(
                             // 覆盖层优先关闭，不被切 tab 抢走返回事件。
                             when {
                                 recognitionVisible -> recognitionVisible = false
-                                availableUpdate != null -> availableUpdate = null
-                                clipboardTarget != null -> onClipboardLinkConsumed()
+                                availableUpdate != null && updateDialogTop -> {
+                                    // Forced security update: back must not
+                                    // bypass it until the failure escape
+                                    // hatch (3 failed attempts) unlocks.
+                                    val update = availableUpdate
+                                    if (update == null || !update.securityCritical ||
+                                        updateFailureCount >= 3
+                                    ) {
+                                        availableUpdate = null
+                                    }
+                                }
+                                clipboardTarget != null && clipboardLinkDialogTop ->
+                                    onClipboardLinkConsumed()
                             }
                             return@BackHandler
                         }
@@ -1129,7 +1384,7 @@ fun MeloXApp(
                             (hostContext as? Activity)?.finish()
                         } else {
                             pendingExitAtMs = now
-                            Toast.makeText(hostContext, hostContext.getString(R.string.app_exit_confirm), Toast.LENGTH_SHORT).show()
+                            MeloXToast.show(hostContext, hostContext.getString(R.string.app_exit_confirm))
                         }
                     }
                     AnimatedContent(
@@ -1205,7 +1460,7 @@ fun MeloXApp(
                             onOpenPlayer = openPlayer,
                             )
                         } else {
-                            ProviderLibraryScreen(selectedSource)
+                            ProviderLibraryScreen(selectedSource, onLogin = { selectedTab = AppTab.Settings })
                         }
                         AppTab.Podcasts -> MeloXPodcastScreen(applyStatusBarPadding = true)
                         AppTab.Downloads -> LibraryScreen(
@@ -1346,7 +1601,7 @@ fun MeloXApp(
                         //   用户反馈太弱 → 先换 Confirm（中等）仍嫌弱 → 换 LongPress（最重可用类型），
                         //   明确强感、与收起落定的落定拍同款力度。只在 tab 真正切换时响
                         //   （维持展开态的重复点击不响、与 tabBarMinimized 变化的 LongPress 不叠加成双 buzz）。
-                        if (tab != selectedTab) tabHaptic(HapticFeedbackType.LongPress)
+                        if (tab != selectedTab) tabHaptic(HapticFeedbackType.Confirm) // audit 2026-12-15: LongPress reserved for long-press; Confirm keeps user-requested strength over SegmentTick
                         if (tab != selectedTab) {
                             detailPaneState.clearPages()
                             recognitionVisible = false
@@ -1357,6 +1612,7 @@ fun MeloXApp(
                     hasMedia = playbackState.hasMedia,
                     minimized = tabBarMinimized,
                     visibleRootTabs = visibleRootTabs,
+                    messagesUnreadCount = com.lladlam.melox.ui.messages.MeloXMessagesUnreadStore.unreadCount,
                     split = chromeSplit,
                     // ⚠ 2026-10-19：这里**不再**用 `onGloballyPositioned` 把底栏矩形喂给采样器 ——
                     //   换源后采的是导航胶囊自己录下的背板图层，不需要知道窗口坐标
@@ -1606,8 +1862,21 @@ fun MeloXApp(
         // 与「设置 → 详情」这类页面完全一致；此处不再内嵌覆盖层。
         // 全局弹窗独立于左右栏导航，保持覆盖整个窗口。
 
-        clipboardTarget?.let { target ->
+        run {
+            MeloXWebDavAccountChangeDialog(
+                visible = accountChangeDialogTop,
+                resolving = webDavResolving,
+                error = webDavResolveError,
+                onChoice = ::resolveWebDavAccountChange,
+                onLater = {
+                    webDavAccountChangeVisible = false
+                    webDavAccountChangeDismissed = true
+                },
+            )
+        }
+        com.lladlam.melox.ui.glass.rememberLastNonNull(clipboardTarget)?.let { target ->
             MeloXAppDialog(
+                visible = clipboardLinkDialogTop,
                 title = stringResource(R.string.app_clipboard_title),
                 message = if (target is NeteaseClipboardTarget.Song) {
                     stringResource(R.string.app_clipboard_song)
@@ -1632,21 +1901,36 @@ fun MeloXApp(
                 },
             )
         }
-        availableUpdate?.takeIf {
-            onboardingPage < 0 && !appearancePickerVisible
-        }?.let { release ->
+        com.lladlam.melox.ui.glass.rememberLastNonNull(availableUpdate)?.let { release ->
             MeloXUpdateDialog(
+                visible = updateDialogTop && availableUpdate != null,
                 release = release,
                 downloadAvailable = release.apkUrl != null,
-                forced = false,
-                securityMessage = null,
+                forced = release.securityCritical,
+                securityMessage = if (release.securityCritical) {
+                    "此版本修复了严重安全问题，必须更新后才能继续使用。"
+                } else null,
                 downloading = updateDownloading,
                 progress = updateProgress,
+                escapeAvailable = release.securityCritical && updateFailureCount >= 3,
+                // Forced update always offers an exit: blocking use of
+                // this version must not mean the only way out is killing
+                // the process. (The 3-failure escape hatch above remains
+                // the way back into the app without updating.)
+                onExit = if (release.securityCritical) {
+                    { (hostContext as? Activity)?.finish() }
+                } else {
+                    null
+                },
                 onLater = { if (!updateDownloading) availableUpdate = null },
                 onConfirm = {
                     if (updateDownloading) return@MeloXUpdateDialog
                     if (release.apkUrl == null) {
-                        availableUpdate = null
+                        // No in-app APK: opening the release page must not
+                        // dismiss a forced security dialog (that was a
+                        // one-tap bypass); it stays blocking, with the
+                        // exit option, until the user actually updates.
+                        if (!release.securityCritical) availableUpdate = null
                         playerScope.launch { openUpdateTarget(context, release) }
                         return@MeloXUpdateDialog
                     }
@@ -1662,25 +1946,43 @@ fun MeloXApp(
                                 ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
                             )
                         }
-                        Toast.makeText(context, "请允许安装未知来源应用后重试", Toast.LENGTH_LONG).show()
+                        MeloXToast.show(context, "请允许安装未知来源应用后重试")
                         return@MeloXUpdateDialog
                     }
                     updateDownloading = true
                     updateProgress = 0f
                     playerScope.launch {
-                        val apk = runCatching {
+                        val downloadResult = runCatching {
                             MeloXUpdateClient(context).downloadApk(release) { fraction ->
                                 updateProgress = fraction
                             }
-                        }.getOrNull()
+                        }
+                        val apk = downloadResult.getOrNull()
                         updateDownloading = false
                         updateProgress = null
                         if (apk != null && MeloXApkDelta.launchInstaller(context, apk)) {
+                            MeloXSettingsPreferences.setString(context, "update_forced_failures", "0")
+                            updateFailureCount = 0
                             availableUpdate = null
                         } else {
-                            Toast.makeText(context, "应用内安装失败，改为打开下载页面", Toast.LENGTH_LONG).show()
-                            availableUpdate = null
-                            openUpdateTarget(context, release)
+                            updateFailureCount += 1
+                            MeloXSettingsPreferences.setString(
+                                context, "update_forced_failure_version", release.version,
+                            )
+                            MeloXSettingsPreferences.setString(
+                                context, "update_forced_failures", updateFailureCount.toString(),
+                            )
+                            // Surface integrity failures verbatim instead of
+                            // silently falling back to a browser download.
+                            val reason = downloadResult.exceptionOrNull()?.message
+                            MeloXToast.show(context, reason ?: "应用内安装失败，改为打开下载页面")
+                            if (reason == null || !reason.contains("校验失败")) {
+                                // Browser fallback is offered, but a forced
+                                // dialog stays up (escape hatch after 3
+                                // failures) instead of being bypassed.
+                                if (!release.securityCritical) availableUpdate = null
+                                openUpdateTarget(context, release)
+                            }
                         }
                     }
                 },
@@ -1711,6 +2013,101 @@ fun MeloXApp(
  */
 private val DialogActionButtonMinWidth = 96.dp
 
+
+/**
+ * WebDAV 账号变更三选一。同步已暂停以防旧账号数据污染新账号；「稍后」可关闭，
+ * 但同步保持暂停，下次回前台会再次提醒。处理中不可关闭。
+ */
+@Composable
+private fun MeloXWebDavAccountChangeDialog(
+    visible: Boolean = true,
+    resolving: Boolean,
+    error: String?,
+    onChoice: (WebDavAccountChangeChoice) -> Unit,
+    onLater: () -> Unit,
+) {
+    MeloXGlassDialog(
+        visible = visible,
+        onDismiss = { if (!resolving) onLater() },
+        maxHeightFraction = 0.92f,
+        busy = resolving,
+    ) {
+        Text("WebDAV 账号已变更", style = MaterialTheme.typography.titleLarge)
+        Text(
+            "检测到 WebDAV 账号与本地同步数据所属账号不同。为避免旧账号的收藏、历史等数据" +
+                "污染新账号，同步已暂停。请选择处理方式；点「稍后」可先关闭，但同步会一直" +
+                "暂停，直到你做出选择。",
+            modifier = Modifier.padding(top = 8.dp),
+            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.64f),
+            lineHeight = 21.sp,
+        )
+        Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
+        val choices = listOf(
+            Triple(
+                WebDavAccountChangeChoice.MERGE,
+                "合并保留本地数据并同步到新账号",
+                "本地收藏、历史等与新账号远端合并后上传",
+            ),
+            Triple(
+                WebDavAccountChangeChoice.REPLACE_WITH_REMOTE,
+                "以远端为准（丢弃本地同步数据）",
+                "清除本地同步数据，拉取新账号远端数据",
+            ),
+            Triple(
+                WebDavAccountChangeChoice.START_FRESH,
+                "全新开始（清空本地并覆盖远端）",
+                "清除本地同步数据，并以空数据覆盖新账号远端",
+            ),
+        )
+        choices.forEach { (choice, title, subtitle) ->
+            MeloXGlassButton(
+                onClick = { onChoice(choice) },
+                enabled = !resolving,
+                modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+                style = if (choice == WebDavAccountChangeChoice.MERGE) {
+                    MeloXGlassButtonStyle.Bordered
+                } else {
+                    MeloXGlassButtonStyle.Destructive
+                },
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+            ) {
+                Column(Modifier.fillMaxWidth()) {
+                    Text(title, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        subtitle,
+                        modifier = Modifier.padding(top = 2.dp),
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.56f),
+                        fontSize = 13.sp,
+                    )
+                }
+            }
+        }
+        if (resolving) {
+            Column(Modifier.fillMaxWidth().padding(top = 16.dp)) {
+                Text("正在处理…", style = MaterialTheme.typography.bodyMedium)
+                LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 8.dp))
+            }
+        }
+        error?.let { message ->
+            Text(
+                message,
+                modifier = Modifier.padding(top = 12.dp),
+                color = MaterialTheme.colorScheme.error,
+                fontSize = 13.sp,
+            )
+        }
+        }
+        MeloXGlassButton(
+            onClick = onLater,
+            enabled = !resolving,
+            modifier = Modifier.align(Alignment.CenterHorizontally).padding(top = 16.dp)
+                .widthIn(min = DialogActionButtonMinWidth),
+            style = MeloXGlassButtonStyle.Plain,
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+        ) { Text("稍后", maxLines = 1, overflow = TextOverflow.Ellipsis) }
+    }
+}
+
 @Composable
 private fun MeloXAppDialog(
     title: String,
@@ -1719,14 +2116,19 @@ private fun MeloXAppDialog(
     confirmLabel: String = stringResource(R.string.app_confirm),
     onDismiss: () -> Unit,
     onConfirm: () -> Unit,
+    visible: Boolean = true,
 ) {
-    MeloXGlassDialog(visible = true, onDismiss = onDismiss) {
+    MeloXGlassDialog(visible = visible, onDismiss = onDismiss) {
         Text(title, style = MaterialTheme.typography.titleLarge)
-        Text(
-            message,
-            modifier = Modifier.padding(top = 8.dp),
-            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.64f),
-        )
+        Column(
+            Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()),
+        ) {
+            Text(
+                message,
+                modifier = Modifier.padding(top = 8.dp),
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.64f),
+            )
+        }
         // ⚠ 不能平分：平分后每个按钮只有 ~129dp（内容区 97dp），6 个 CJK 字的标签
         //   （「登录网易云音乐」17sp ≈ 102dp）会被挤成两行。改为按各自文字自适应宽度、
         //   整组居中，widthIn 只保底 —— 「取消/确定」「稍后/下载 APK」这类短标签仍是等宽。
@@ -1778,7 +2180,7 @@ private suspend fun openUpdateTarget(context: android.content.Context, release: 
         launched = launch(release.pageUrl)
     }
     if (!launched) {
-        Toast.makeText(context, "无法打开下载链接，请在浏览器访问 ${release.pageUrl}", Toast.LENGTH_LONG).show()
+        MeloXToast.show(context, "无法打开下载链接，请在浏览器访问 ${release.pageUrl}")
     }
 }
 
@@ -1792,13 +2194,20 @@ private fun MeloXUpdateDialog(
     onConfirm: () -> Unit,
     downloading: Boolean = false,
     progress: Float? = null,
+    escapeAvailable: Boolean = false,
+    onExit: (() -> Unit)? = null,
+    visible: Boolean = true,
 ) {
     // Capped to the safe drawing area: a long release note scrolls inside the
     // panel instead of pushing the buttons off screen.
     MeloXGlassDialog(
-        visible = true,
-        onDismiss = if (forced) ({}) else onLater,
+        visible = visible,
+        onDismiss = if (forced && !escapeAvailable) ({}) else onLater,
         maxHeightFraction = 0.92f,
+        // Forced update: no scrim/back dismissal until the failure escape
+        // unlocks; the exit-app button is the way out meanwhile.
+        dismissible = !forced || escapeAvailable,
+        busy = downloading,
     ) {
         Text(
             if (forced) "必须更新" else stringResource(R.string.app_update_found, release.version),
@@ -1811,6 +2220,15 @@ private fun MeloXUpdateDialog(
                 modifier = Modifier.padding(top = 8.dp),
                 color = MaterialTheme.colorScheme.error,
             )
+            if (!escapeAvailable) {
+                Text(
+                    "此弹窗无法点外关闭：请完成更新，或选择退出应用。",
+                    modifier = Modifier.padding(top = 6.dp),
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.52f),
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp,
+                )
+            }
         }
         Column(
             modifier = Modifier
@@ -1852,7 +2270,7 @@ private fun MeloXUpdateDialog(
                 .padding(top = 16.dp),
             horizontalArrangement = Arrangement.Center,
         ) {
-            if (!forced) {
+            if (!forced || escapeAvailable) {
                 MeloXGlassButton(
                     onClick = onLater,
                     enabled = !downloading,
@@ -1876,6 +2294,30 @@ private fun MeloXUpdateDialog(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
+        }
+        if (onExit != null) {
+            // Forced update: never trap the user in the dialog — leaving
+            // the app is always an option, APK available or not.
+            MeloXGlassButton(
+                onClick = onExit,
+                enabled = !downloading,
+                modifier = Modifier
+                    .align(Alignment.CenterHorizontally)
+                    .padding(top = 10.dp)
+                    .widthIn(min = DialogActionButtonMinWidth),
+                style = MeloXGlassButtonStyle.Plain,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+            ) { Text("退出应用", maxLines = 1, overflow = TextOverflow.Ellipsis) }
+        }
+        if (forced && escapeAvailable) {
+            Text(
+                "多次更新失败，可先稍后再说；下次启动仍会提醒。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = .64f),
+                modifier = Modifier
+                    .align(Alignment.CenterHorizontally)
+                    .padding(top = 10.dp),
+            )
         }
     }
 }
@@ -1945,6 +2387,11 @@ private fun MeloXBottomChrome(
     hasMedia: Boolean,
     minimized: Boolean,
     visibleRootTabs: List<AppTab>,
+    // Unread private-message count for the Home tab badge (messages entry
+    // lives on Home tools / Settings hub; there is no Messages tab). Fed by
+    // MeloXMessagesUnreadStore from the contacts MessagesScreen actually
+    // loaded; 0 (hidden) until then — never fabricated, no extra polling.
+    messagesUnreadCount: Int = 0,
     split: Boolean = false,
     navigationModifier: Modifier = Modifier,
     modifier: Modifier = Modifier,
@@ -2122,7 +2569,7 @@ private fun MeloXBottomChrome(
             chromeOcclusion.navRect = null
             chromeOcclusion.searchRect = null
         }
-        MeloXVerticalNavigation(selectedTab, source, visibleRootTabs, onSelect, navigationModifier, if (coupled) progress else 0f, hasMedia && coupled)
+        MeloXVerticalNavigation(selectedTab, source, visibleRootTabs, onSelect, navigationModifier, if (coupled) progress else 0f, hasMedia && coupled, messagesUnreadCount)
     } else {
     Column(
         modifier = navigationModifier
@@ -2529,6 +2976,7 @@ private fun MeloXBottomChrome(
                                 labelAlpha = labelAlpha,
                                 interactive = dockExpanded,
                                 compactMetrics = splitBottomDock,
+                                badgeCount = if (tab == AppTab.Home) messagesUnreadCount else 0,
                                 onClick = { onSelect(tab) },
                             )
                         }
@@ -2757,6 +3205,7 @@ private fun MeloXVerticalNavigation(
     modifier: Modifier = Modifier,
     compactProgress: Float = 0f,
     reserveMiniSlot: Boolean = false,
+    messagesUnreadCount: Int = 0,
 ) {
     Box(modifier.fillMaxWidth().animateContentSize().padding(horizontal = 4.dp, vertical = 8.dp)) {
         Column(
@@ -2788,11 +3237,36 @@ private fun MeloXVerticalNavigation(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
                 ) {
-                    RootGlyphIcon(tab.rootGlyph(), Modifier.size(24.dp), color, selected = active)
+                    Box {
+                        RootGlyphIcon(tab.rootGlyph(), Modifier.size(24.dp), color, selected = active)
+                        if (tab == AppTab.Home) MeloXUnreadBadge(messagesUnreadCount, Modifier.align(Alignment.TopEnd).offset(x = 10.dp, y = (-6).dp))
+                    }
                     Text(tab.titleFor(source), fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, color = color)
                 }
             }
         }
+    }
+}
+
+/** Unread-count badge: brand red capsule, white label, hidden at 0.
+ *  Same color/geometry language as the MessagesScreen conversation badge. */
+@Composable
+private fun MeloXUnreadBadge(count: Int, modifier: Modifier = Modifier) {
+    if (count <= 0) return
+    Box(
+        modifier
+            .background(MeloXBrandRed, Capsule())
+            .padding(horizontal = 5.dp, vertical = 1.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = if (count > 99) "99+" else count.toString(),
+            color = Color.White,
+            fontSize = 10.sp,
+            lineHeight = 12.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+        )
     }
 }
 
@@ -2831,6 +3305,7 @@ private fun RowScope.RootTabButton(
     // true ⇒ 图标 20（占位盒 + iconSize 同值）、字号 10sp、上下 padding 2dp，
     // 与 48dp 高度成比例。
     compactMetrics: Boolean = false,
+    badgeCount: Int = 0,
     onClick: () -> Unit,
 ) {
     val desiredForeground = when {
@@ -2893,6 +3368,7 @@ private fun RowScope.RootTabButton(
         // 2026-11-06：竖屏档 24 → 22sp，底栏四图标整体缩小一点点（用户要求），
         //   占位盒 + iconSize 仍同值，口径统一不变。
         val glyphSize = if (compactMetrics) 20.sp else 22.sp
+        Box {
         RootGlyphIcon(
             glyph = glyph,
             // 底栏所有 tab 现在都走 `MeloXSymbolIcon`（Home 已于 2026-10-25 迁入它的
@@ -2918,6 +3394,8 @@ private fun RowScope.RootTabButton(
             color = foreground,
             selected = selected,
         )
+        MeloXUnreadBadge(badgeCount, Modifier.align(Alignment.TopEnd).offset(x = 10.dp, y = (-6).dp))
+        }
         // compact 档再给图标/文字之间留 2dp 呼吸（48dp 胶囊里实测仍有余量：
         // 2dp padding + 20dp 图标 + 2dp + 11sp 行高 ≈ 35dp < 48dp）。
         if (compactMetrics) {
@@ -2945,8 +3423,15 @@ private fun RowScope.RootTabButton(
 private enum class RootGlyph { Home, Explore, Library, Podcasts, Downloads, Cloud, Settings, Search }
 
 @Composable
-@Suppress("UNUSED_PARAMETER")
-private fun AppTab.titleFor(source: MusicSource): String = stringResource(titleRes)
+private fun AppTab.titleFor(source: MusicSource): String {
+    val base = stringResource(titleRes)
+    // 播客/云盘恒为网易云内容；切到其他服务时标题标注来源，避免误认。
+    return if (source != MusicSource.Netease && (this == AppTab.Podcasts || this == AppTab.Cloud)) {
+        "网易云$base"
+    } else {
+        base
+    }
+}
 
 private fun AppTab.rootGlyph(): RootGlyph = when (this) {
     AppTab.Home -> RootGlyph.Home
@@ -2985,7 +3470,7 @@ private fun RootGlyphIcon(
         modifier = modifier,
         color = color,
         iconSize = iconSize,
-        variant = if (selected) MeloXSymbolVariant.Fill else MeloXSymbolVariant.Regular,
+        variant = if (selected) MeloXSymbolVariant.Emphasized else MeloXSymbolVariant.Regular,
     )
 }
 

@@ -5,10 +5,15 @@ import android.util.Log
 import com.lladlam.melox.core.music.model.AudioQualityTier
 import com.lladlam.melox.core.music.model.MusicSource
 import com.lladlam.melox.core.music.model.MusicTrack
+import com.lladlam.melox.core.provider.lxuser.LxHttpQuota
+import com.lladlam.melox.core.provider.lxuser.LxMusicUrlResult
 import com.lladlam.melox.core.provider.lxuser.LxUserRuntime
 import com.lladlam.melox.core.provider.lxuser.LxUserScript
 import com.lladlam.melox.core.provider.lxuser.LxUserSourceStore
 import com.lladlam.melox.core.provider.lxuser.buildLxMusicInfo
+import com.lladlam.melox.core.provider.lxuser.isNeteaseCdnUrl
+import com.lladlam.melox.core.provider.lxuser.sanitizeLxPlaybackHeaders
+import com.lladlam.melox.core.provider.lxuser.upgradeKnownCdnToHttps
 import com.lladlam.melox.core.lyrics.LrcLyricsParser
 import com.lladlam.melox.core.lyrics.LyricFileParser
 import com.lladlam.melox.core.lyrics.LyricsDocument
@@ -29,8 +34,16 @@ internal data class LxUserPlaybackResult(
     val requestHeaders: Map<String, String> = emptyMap(),
     /** Quality identifier negotiated with the script (`master`, `hires`, ...). */
     val sourceQuality: String? = null,
-    /** Best-effort tier represented by [sourceQuality]; not a probe of the URL. */
+    /**
+     * Tier the script explicitly proved in its result (declared
+     * quality/format/bitrate). Null = unknown; the requested tier is never
+     * echoed back as actual.
+     */
     val actualQuality: AudioQualityTier? = null,
+    /** True when this resolver already probed [url] with [requestHeaders]; the race layer need not probe again. */
+    val probed: Boolean = false,
+    /** Conservative expiry for the signed URL; re-resolve after this instead of replaying a dead link. */
+    val expiresAtEpochMs: Long? = null,
 )
 
 /** Resolves a song through locally installed LX Music user API scripts. */
@@ -38,12 +51,14 @@ class LxUserPlaybackResolver(
     context: Context,
 ) {
     private val appContext = context.applicationContext
-    private val inFlight = ConcurrentHashMap<String, java.util.concurrent.CompletableFuture<LxUserPlaybackResult?>>()
+    // Shared: download-shop rebuilds must not reset dedupe.
+    private val inFlight = sharedInFlight
 
     fun cacheIdentity(): String = LxUserSourceStore.list(appContext).joinToString("|") { it.id }
 
-    internal fun resolveArtwork(track: MusicTrack): String? =
-        resolveAction(track, "pic")?.let { value ->
+    internal fun resolveArtwork(track: MusicTrack): String? {
+        if (!lxMetadataAllowed()) return null
+        return resolveAction(track, "pic")?.let { value ->
             when (value) {
                 is String -> value
                 is Map<*, *> -> sequenceOf("url", "picUrl", "artworkUrl")
@@ -56,8 +71,20 @@ class LxUserPlaybackResolver(
             val guard = com.lladlam.melox.core.network.SsrfGuard
             guard.isAllowedResolvingUrl(artwork, com.lladlam.melox.core.network.SsrfGuard.Policy.PublicOnly)
         }
+    }
+
+    private fun lxMetadataAllowed(): Boolean =
+        // Current-version consent, not just the legacy boolean: an
+        // old-version acceptance must not keep sending metadata to LX
+        // scripts (artwork/lyrics included) after the terms changed.
+        PlaybackFallbackModeStore.thirdPartyConsentCurrent(appContext) &&
+            PlaybackFallbackModeStore.read(appContext) == PlaybackFallbackMode.Smart
 
     internal fun resolveLyrics(track: MusicTrack): LyricsDocument? {
+        // LX scripts receive title/artist: same consent + mode gate as
+        // playback fallback. MembershipOnly promises metadata only leaves
+        // on a membership failure, which lyrics is not, so only Smart runs.
+        if (!lxMetadataAllowed()) return null
         val value = resolveAction(track, "lyric") ?: return null
         val data = (value as? Map<*, *>) ?: return (value as? String)?.let(LyricFileParser::parse)
         val lyric = data["lyric"]?.toString().orEmpty().ifBlank { data["lrc"]?.toString().orEmpty() }
@@ -131,14 +158,29 @@ class LxUserPlaybackResolver(
         track: MusicTrack,
         quality: AudioQualityTier,
         crossSources: Boolean,
+        deadlineMs: Long = Long.MAX_VALUE,
     ): LxUserPlaybackResult? {
         if (track.id.sourceId.builtIn == null) return null
+        // Direct callers (prefetch/secondary) must not bypass consent/mode;
+        // MembershipOnly itself is the caller's membershipFailure call.
+        if (!PlaybackFallbackModeStore.thirdPartyConsentCurrent(appContext) ||
+            PlaybackFallbackModeStore.read(appContext) == PlaybackFallbackMode.Off) {
+            return null
+        }
         val requestKey = "${track.id.source.storageValue}:${track.id.value}:${quality.name}:cross=$crossSources:${cacheIdentity()}"
         val pending = java.util.concurrent.CompletableFuture<LxUserPlaybackResult?>()
         val existing = inFlight.putIfAbsent(requestKey, pending)
-        if (existing != null) return runCatching { existing.get(45L, java.util.concurrent.TimeUnit.SECONDS) }.getOrNull()
+        if (existing != null) {
+            // Waiter bounded by the caller's deadline too; timing out
+            // here never removes/cancels the leader's entry.
+            val waitMs = minOf(45_000L, deadlineMs - System.currentTimeMillis())
+                .coerceAtLeast(0L)
+            return runCatching {
+                existing.get(waitMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+            }.getOrNull()
+        }
         return try {
-            val resolved = resolveUncached(track, quality, crossSources)
+            val resolved = resolveUncached(track, quality, crossSources, deadlineMs)
             pending.complete(resolved)
             resolved
         } catch (error: Throwable) {
@@ -153,10 +195,11 @@ class LxUserPlaybackResolver(
         track: MusicTrack,
         quality: AudioQualityTier,
         crossSources: Boolean,
+        deadlineMs: Long = Long.MAX_VALUE,
     ): LxUserPlaybackResult? {
         val title = track.title
         val artist = track.artistText
-        if (title.isBlank() || artist.isBlank()) return null
+        if (title.isBlank() || track.artists.none { it.name.isNotBlank() }) return null
         val origin = lxSourceCode(track.id.source) ?: return null
         val supported = supportedLxSourceCodes()
         if (supported.isEmpty()) return null
@@ -177,9 +220,17 @@ class LxUserPlaybackResolver(
                 "quality=${quality.toLxQuality()} sources=${orderedSources.joinToString(",")} " +
                 "title=${title.take(40)} artist=${artist.take(40)}",
         )
+        // One HTTP quota per script for the whole resolve: crossing to the
+        // next platform must not reset a script's budget.
+        val quotas = ConcurrentHashMap<String, LxHttpQuota>()
         for (code in orderedSources) {
+            // Deadline: stop starting new platform attempts once the
+            // caller's whole-chain budget is spent.
+            if (System.currentTimeMillis() >= deadlineMs) break
             val candidate = trackForLxSource(track, code) ?: continue
-            resolveSourceCandidates(candidate, quality, listOf(code), crossSources)?.let { return it }
+            resolveSourceCandidates(
+                candidate, quality, listOf(code), crossSources, quotas, deadlineMs,
+            )?.let { return it }
         }
         Log.i(TAG, "LX unresolved source=${track.id.source.storageValue} scripts=${LxUserSourceStore.list(appContext).size}")
         return null
@@ -244,6 +295,8 @@ class LxUserPlaybackResolver(
         quality: AudioQualityTier,
         sourceCodes: List<String>,
         crossSources: Boolean,
+        quotas: ConcurrentHashMap<String, LxHttpQuota>,
+        deadlineMs: Long = Long.MAX_VALUE,
     ): LxUserPlaybackResult? {
         val records = LxUserSourceStore.list(appContext)
         if (records.isEmpty()) return null
@@ -257,11 +310,14 @@ class LxUserPlaybackResolver(
         return try {
             records.forEach { record ->
                 completion.submit(java.util.concurrent.Callable {
-                    resolveWithScript(record, track, sourceCodes, lxQuality)
+                    resolveWithScript(
+                        record, track, sourceCodes, lxQuality,
+                        quotas.getOrPut(record.id) { LxHttpQuota() }, deadlineMs)
                 })
             }
             val budget = if (crossSources) ScriptRaceFullBudgetMs else ScriptRaceFastBudgetMs
-            val deadline = System.currentTimeMillis() + budget
+            // Script race shares the caller's deadline, never extends it.
+            val deadline = minOf(System.currentTimeMillis() + budget, deadlineMs)
             repeat(records.size) {
                 val remaining = deadline - System.currentTimeMillis()
                 if (remaining <= 0L) return@repeat
@@ -282,6 +338,8 @@ class LxUserPlaybackResolver(
         track: MusicTrack,
         sourceCodes: List<String>,
         lxQuality: String,
+        quota: LxHttpQuota,
+        deadlineMs: Long = Long.MAX_VALUE,
     ): LxUserPlaybackResult? {
         val script = LxUserSourceStore.script(appContext, record.id) ?: return null
         var phase = "load"
@@ -294,56 +352,60 @@ class LxUserPlaybackResolver(
                 ok
             }
             if (usableCodes.isEmpty()) return@runCatching null
-            usableCodes
+            // quota: one HTTP budget per script for the whole resolve,
+            // shared across quality tiers AND platforms.
+            // Lazy candidate sequence: tiers are negotiated and executed one
+            // at a time and iteration stops at the first playable URL. The
+            // old eager flatMap/mapNotNull executed every quality tier
+            // (up to 8 script calls) even when the first already succeeded.
+            val candidates = usableCodes.asSequence()
                 .flatMap { source ->
-                    lxQualityFallbacks(lxQuality).map { requestedQuality ->
-                        source to runtime.qualityFor(source, requestedQuality)
-                    }
+                    lxQualityFallbacks(lxQuality).asSequence()
+                        .map { requestedQuality -> source to runtime.qualityFor(source, requestedQuality) }
                 }
                 .distinct()
-                .mapNotNull { (source, sourceQuality) ->
-                    Log.d(TAG, "LX candidate script=${record.id} source=$source requested=$lxQuality actual=$sourceQuality")
-                    val candidateSong = buildLxMusicInfo(track, source, sourceQuality)
-                    runCatching {
-                        runtime.callAction(
-                            "musicUrl",
-                            candidateSong + mapOf(
-                                "source" to source,
-                                "type" to sourceQuality,
-                                "musicInfo" to candidateSong,
-                            ),
-                        )
-                    }.onFailure {
-                        Log.w(TAG, "LX candidate failed script=${record.id} source=$source quality=$sourceQuality detail=${it.safeLogMessage()}")
-                    }.getOrNull()?.let { value ->
-                        val url = when (value) {
-                            is String -> value
-                            is Map<*, *> -> value["url"]?.toString()
-                            else -> null
-                        }?.takeIf { candidate ->
-                            // Literal SSRF check; the probe below re-checks
-                            // hostname resolution at connect time.
-                            val guard = com.lladlam.melox.core.network.SsrfGuard
-                            guard.isAllowedLiteralUrl(candidate, com.lladlam.melox.core.network.SsrfGuard.Policy.PublicOnly)
-                        }
-                        Log.d(TAG, "LX candidate result script=${record.id} source=$source quality=$sourceQuality url=${url != null}")
-                        url?.takeIf { PlaybackUrlProbe.isPlayable(it) }?.let {
-                            LxUserPlaybackResult(
-                                sourceId = record.id,
-                                url = it,
-                                sourceQuality = sourceQuality,
-                                actualQuality = lxQualityTier(sourceQuality),
-                            )
-                        } ?: run {
-                            if (url != null) {
-                                // 这个脚本给的链接打不开：继续试下一个脚本，而不是把死链交给播放器。
-                                Log.w(TAG, "LX script=${record.id} returned unreachable url, trying next script")
-                            }
-                            null
-                        }
-                    }
+            for ((source, sourceQuality) in candidates) {
+                // Never ask a script for more than the user requested, even
+                // if it only declares higher tiers.
+                val requestedIndex =
+                    com.lladlam.melox.core.provider.lxuser.LX_QUALITY_ORDER.indexOf(lxQuality)
+                val candidateIndex =
+                    com.lladlam.melox.core.provider.lxuser.LX_QUALITY_ORDER.indexOf(sourceQuality)
+                if (requestedIndex >= 0 && candidateIndex > requestedIndex) continue
+                // Race abandoned / deadline spent: stop starting new
+                // script calls instead of burning quota after the chain
+                // already gave up.
+                if (Thread.currentThread().isInterrupted ||
+                    System.currentTimeMillis() >= deadlineMs
+                ) return@runCatching null
+                Log.d(TAG, "LX candidate script=${record.id} source=$source requested=$lxQuality actual=$sourceQuality")
+                val candidateSong = buildLxMusicInfo(track, source, sourceQuality)
+                val attempt = runCatching {
+                    runtime.callMusicUrl(
+                        candidateSong + mapOf(
+                            "source" to source,
+                            "type" to sourceQuality,
+                            "musicInfo" to candidateSong,
+                        ),
+                        quota,
+                    )
+                }.onFailure {
+                    Log.w(TAG, "LX candidate failed script=${record.id} source=$source quality=$sourceQuality detail=${it.safeLogMessage()}")
                 }
-                .firstOrNull() ?: throw IOException("LX 音乐源没有返回可播放链接")
+                // A timeout closes/quarantines the runtime; further tiers
+                // would only fail against the dead lane. Abort this script.
+                attempt.exceptionOrNull()?.let { error ->
+                    if (error is java.util.concurrent.TimeoutException ||
+                        error is InterruptedException
+                    ) throw error
+                }
+                val value = attempt.getOrNull() ?: continue
+                val resolved = lxPlaybackResult(
+                    record.id, source, sourceQuality, value, track.durationMs, deadlineMs,
+                ) ?: continue
+                return@runCatching resolved
+            }
+            throw IOException("LX 音乐源没有返回可播放链接")
         }.onSuccess {
             Log.i(TAG, "LX resolved source=${track.id.source.storageValue} script=${record.id}")
         }.onFailure { error ->
@@ -353,6 +415,55 @@ class LxUserPlaybackResolver(
                     "error=${error.javaClass.simpleName} detail=${error.safeLogMessage()}",
             )
         }.getOrNull()
+    }
+
+    /**
+     * Validates one script answer: KuGou/Bilibili URLs upgrade to HTTPS,
+     * script headers are allowlisted (Referer/Cookie/User-Agent only), a
+     * default NetEase Referer is added only for NetEase CDN hosts, and the
+     * URL is probed with those exact headers so the race layer can trust
+     * [LxUserPlaybackResult.probed] instead of probing a second time.
+     */
+    private fun lxPlaybackResult(
+        scriptId: String,
+        source: String,
+        sourceQuality: String,
+        value: LxMusicUrlResult,
+        durationMs: Long?,
+        deadlineMs: Long = Long.MAX_VALUE,
+    ): LxUserPlaybackResult? {
+        val url = upgradeKnownCdnToHttps(value.url.trim(), source)
+        val guard = com.lladlam.melox.core.network.SsrfGuard
+        if (!guard.isAllowedLiteralUrl(url, com.lladlam.melox.core.network.SsrfGuard.Policy.PublicOnly)) {
+            Log.w(TAG, "LX script=$scriptId returned non-public url, trying next candidate")
+            return null
+        }
+        var headers = sanitizeLxPlaybackHeaders(value.headers, url)
+        if ("Referer" !in headers && isNeteaseCdnUrl(url)) {
+            headers = headers + ("Referer" to "https://music.163.com/")
+        }
+        val probeRemainingMs = deadlineMs - System.currentTimeMillis()
+        if (probeRemainingMs <= 0L) return null
+        val probe = PlaybackUrlProbe.probe(
+            url, headers, timeoutMs = minOf(probeRemainingMs, 4_000L),
+        )
+        if (probe.verdict != PlaybackProbeVerdict.Playable) {
+            // 这个脚本给的链接打不开：继续试下一个候选，而不是把死链交给播放器。
+            Log.w(TAG, "LX script=$scriptId returned unreachable url, trying next candidate")
+            return null
+        }
+        return LxUserPlaybackResult(
+            sourceId = scriptId,
+            url = url,
+            requestHeaders = headers,
+            sourceQuality = sourceQuality,
+            // Script self-report alone is not proof; measured probe bytes
+            // or a declared bitrate are.
+            actualQuality = probeProvenTier(probe.totalBytes, durationMs, url)
+                ?: lxDeclaredQualityTier(value),
+            probed = true,
+            expiresAtEpochMs = System.currentTimeMillis() + LxUrlTtlMs,
+        )
     }
 
     private fun searchMatchedProviderTrack(source: MusicSource, target: MusicTrack): MusicTrack? {
@@ -387,7 +498,12 @@ class LxUserPlaybackResolver(
         const val ScriptRaceFastBudgetMs = 4_000L
         const val ScriptRaceFullBudgetMs = 12_000L
 
+        /** Signed script URLs are short-lived; 30 minutes is the conservative ceiling. */
+        const val LxUrlTtlMs = 30 * 60_000L
+
         const val TAG = "MeloXThirdParty"
+        val sharedInFlight =
+            ConcurrentHashMap<String, java.util.concurrent.CompletableFuture<LxUserPlaybackResult?>>()
         val LX_ALL_SOURCES = listOf("kw", "kg", "tx", "wy", "mg")
     }
 }
@@ -451,14 +567,19 @@ internal fun isSafeLxPlaybackMatch(
     if (target.baseTitle.isBlank() || target.baseTitle != other.baseTitle) return false
     if (target.version != other.version) return false
     if (target.version != LxTitleVersion.Original && target.versionLabel != other.versionLabel) return false
+    // A candidate with no real artist or no duration cannot be verified as
+    // the same recording; reject instead of guessing.
+    if (candidate.artists.none { it.name.isNotBlank() }) return false
+    val candidateDurationMs = candidate.durationMs
+    if (candidateDurationMs == null || candidateDurationMs <= 0L) return false
     val targetArtistKey = normalizeLxText(targetArtist.substringBefore(" /"))
     val candidateArtistKey = normalizeLxText(candidate.artistText)
-    if (targetArtistKey.isNotBlank() &&
-        !candidateArtistKey.contains(targetArtistKey) &&
+    if (targetArtistKey.isBlank() || candidateArtistKey.isBlank()) return false
+    if (!candidateArtistKey.contains(targetArtistKey) &&
         !targetArtistKey.contains(candidateArtistKey)
     ) return false
     if (targetDurationMs != null && targetDurationMs > 0L) {
-        val candidateDuration = candidate.durationMs ?: return true
+        val candidateDuration = candidateDurationMs
         val tolerance = if (target.version == LxTitleVersion.Original) {
             ORIGINAL_VERSION_TOLERANCE_MS
         } else {
@@ -486,6 +607,21 @@ internal fun AudioQualityTier.toLxQuality(): String = when (this) {
     // higher LX name so qualityFor can still fall back to `atmos` when needed.
     AudioQualityTier.Immersive -> "atmos_plus"
     AudioQualityTier.Master -> "master"
+}
+
+/**
+ * Tier from what the script explicitly declared in its result — a quality
+ * name, a lossless format, or a bitrate. Anything else stays unknown (null)
+ * rather than echoing the requested tier.
+ */
+internal fun lxDeclaredQualityTier(result: LxMusicUrlResult): AudioQualityTier? {
+    // Declared quality/format names are self-reported and prove nothing
+    // alone; only a declared bitrate (format-capped) proves a tier.
+    val bitrate = result.declaredBitrateBps ?: return null
+    return PluginResolverSource.bitrateProvenTier(
+        bitrate.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
+        result.declaredFormat,
+    )
 }
 
 internal fun lxQualityTier(quality: String?): AudioQualityTier? = when (quality) {

@@ -170,7 +170,7 @@ class QQMusicCatalogClient(
                 method = "GetAlbumDetail",
                 param = albumParam,
             )
-        }.getOrNull()
+        }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrNull()
         val songParam = JSONObject()
             .put("begin", (safePage - 1) * safeSize)
             .put("num", safeSize)
@@ -215,7 +215,7 @@ class QQMusicCatalogClient(
                     .put("pic", true)
                     .put("photos", true),
             )
-        }.getOrNull()
+        }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrNull()
         val songData = postMusicu(
             module = "musichall.song_list_server",
             method = "GetSingerSongList",
@@ -434,7 +434,7 @@ class QQMusicCatalogClient(
             id = MusicResourceId(MusicSource.QQMusic, mid),
             name = name,
             artworkUrl = firstString(item, "pic", "picUrl", "avatar", "headPic").takeIf(String::isNotBlank)?.let(::secureUrl)
-                ?: "https://y.qq.com/music/photo_new/T001R300x300M000${mid}.jpg?max_age=2592000",
+                ?: "https://y.qq.com/music/photo_new/T001R800x800M000${mid}.jpg?max_age=2592000",
             description = firstString(item, "desc", "description", "wiki").takeIf(String::isNotBlank),
             songCount = firstLong(item, "songNum", "song_count", "songnum", "totalNum").takeIf { it >= 0 },
             albumCount = firstLong(item, "albumNum", "album_count", "albumnum").takeIf { it >= 0 },
@@ -573,10 +573,11 @@ class QQMusicCatalogClient(
         }.firstOrNull() ?: -1L
 
     private fun albumArtwork(mid: String): String =
-        "https://y.qq.com/music/photo_new/T002R300x300M000${mid}.jpg?max_age=2592000"
+        "https://y.qq.com/music/photo_new/T002R800x800M000${mid}.jpg?max_age=2592000"
 
-    private fun secureUrl(value: String): String =
-        if (value.startsWith("http://", true)) "https://${value.substringAfter("://")}" else value
+    private fun secureUrl(value: String): String = qqUpgradeArtworkUrl(
+        if (value.startsWith("http://", true)) "https://${value.substringAfter("://")}" else value,
+    )
 
     private fun hash33(value: String): Long {
         var hash = 5381L

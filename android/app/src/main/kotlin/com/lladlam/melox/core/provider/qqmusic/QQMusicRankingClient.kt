@@ -87,7 +87,7 @@ class QQMusicRankingClient(
         val albumMid = album?.optString("mid").orEmpty().ifBlank { item.optString("albummid") }
         val albumName = album?.let { firstString(it, "name", "title") }.orEmpty().ifBlank { item.optString("albumname") }
         val artwork = albumMid.takeIf(String::isNotBlank)?.let {
-            "https://y.qq.com/music/photo_new/T002R300x300M000${it}.jpg?max_age=2592000"
+            "https://y.qq.com/music/photo_new/T002R800x800M000${it}.jpg?max_age=2592000"
         }
         val mediaMid = item.optJSONObject("file")?.optString("media_mid").orEmpty()
             .ifBlank { item.optString("media_mid") }

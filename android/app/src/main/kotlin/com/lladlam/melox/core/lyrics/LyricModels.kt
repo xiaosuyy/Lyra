@@ -156,12 +156,35 @@ fun LyricsDocument.withPseudoTiming(): LyricsDocument {
     )
 }
 
+/** Shifts a whole lyric line (syllables, romanization, accompaniment) by [deltaMs]. */
+internal fun LyricLine.shiftedBy(deltaMs: Long): LyricLine {
+    if (deltaMs == 0L) return this
+    fun shift(start: Long, end: Long) =
+        (start + deltaMs).coerceAtLeast(0L) to (end + deltaMs).coerceAtLeast(1L)
+    return copy(
+        timeMs = (timeMs + deltaMs).coerceAtLeast(0L),
+        syllables = syllables.map { val (a, b) = shift(it.startTimeMs, it.endTimeMs); it.copy(startTimeMs = a, endTimeMs = b) },
+        romanizationSyllables = romanizationSyllables.map { val (a, b) = shift(it.startTimeMs, it.endTimeMs); it.copy(startTimeMs = a, endTimeMs = b) },
+        accompaniment = accompaniment.map { acc ->
+            acc.copy(
+                timeMs = (acc.timeMs + deltaMs).coerceAtLeast(0L),
+                syllables = acc.syllables.map { val (a, b) = shift(it.startTimeMs, it.endTimeMs); it.copy(startTimeMs = a, endTimeMs = b) },
+            )
+        },
+    )
+}
+
 object NeteaseLyricParser {
     // Translation LRCs from different providers are often authored against a
     // slightly different vocal onset than the primary YRC.  A 750ms window
     // drops otherwise valid foreign-language annotations line by line.
     private const val ANNOTATION_TOLERANCE_MS = 1_500L
     private val lrcTimestamp = Regex("\\[(\\d+):(\\d+(?:[.:]\\d+)?)\\]")
+    private val offsetTag = Regex("(?im)^\\[offset:([+-]?\\d+)]")
+
+    /** [offset:+500] shifts lyrics 500ms earlier: display time = tag - offset. */
+    internal fun lrcOffsetMs(source: String): Long =
+        offsetTag.find(source)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
     private val yrcSyllableTiming = Regex("\\((\\d+),(\\d+),(\\d+)\\)")
 
     fun parse(
@@ -196,6 +219,7 @@ object NeteaseLyricParser {
     }
 
     fun parseLrc(source: String): List<LyricLine> {
+        val offsetMs = lrcOffsetMs(source)
         val result = mutableListOf<LyricLine>()
         for (raw in source.lineSequence()) {
             val matches = lrcTimestamp.findAll(raw).toList()
@@ -209,7 +233,8 @@ object NeteaseLyricParser {
                     .replace(':', '.')
                     .toDoubleOrNull() ?: continue
                 result += LyricLine(
-                    timeMs = ((minutes * 60.0 + seconds) * 1_000.0).toLong(),
+                    timeMs = (((minutes * 60.0 + seconds) * 1_000.0).toLong() - offsetMs)
+                        .coerceAtLeast(0L),
                     timingKind = LyricTimingKind.LineSynchronized,
                     text = text,
                 )
@@ -219,6 +244,7 @@ object NeteaseLyricParser {
     }
 
     fun parseYrc(source: String): List<LyricLine> {
+        val offsetMs = lrcOffsetMs(source)
         val result = mutableListOf<LyricLine>()
         for (raw in source.lineSequence()) {
             val line = raw.trim()
@@ -295,7 +321,8 @@ object NeteaseLyricParser {
                 syllables = syllables,
             )
         }
-        return result.sortedBy { it.timeMs }
+        val sorted = result.sortedBy { it.timeMs }
+        return if (offsetMs == 0L) sorted else sorted.map { it.shiftBy(-offsetMs) }
     }
 
     private fun selectSecondary(yrc: String, lrc: String): List<LyricLine> {
@@ -359,16 +386,27 @@ object NeteaseLyricParser {
     }
 
     private fun LyricLine.shiftBy(deltaMs: Long): LyricLine = copy(
-        timeMs = timeMs + deltaMs,
-        syllables = syllables.map { it.copy(startTimeMs = it.startTimeMs + deltaMs, endTimeMs = it.endTimeMs + deltaMs) },
+        timeMs = (timeMs + deltaMs).coerceAtLeast(0L),
+        syllables = syllables.map {
+            it.copy(
+                startTimeMs = (it.startTimeMs + deltaMs).coerceAtLeast(0L),
+                endTimeMs = (it.endTimeMs + deltaMs).coerceAtLeast(1L),
+            )
+        },
         romanizationSyllables = romanizationSyllables.map {
-            it.copy(startTimeMs = it.startTimeMs + deltaMs, endTimeMs = it.endTimeMs + deltaMs)
+            it.copy(
+                startTimeMs = (it.startTimeMs + deltaMs).coerceAtLeast(0L),
+                endTimeMs = (it.endTimeMs + deltaMs).coerceAtLeast(1L),
+            )
         },
         accompaniment = accompaniment.map { accompaniment ->
             accompaniment.copy(
-                timeMs = accompaniment.timeMs + deltaMs,
+                timeMs = (accompaniment.timeMs + deltaMs).coerceAtLeast(0L),
                 syllables = accompaniment.syllables.map {
-                    it.copy(startTimeMs = it.startTimeMs + deltaMs, endTimeMs = it.endTimeMs + deltaMs)
+                    it.copy(
+                        startTimeMs = (it.startTimeMs + deltaMs).coerceAtLeast(0L),
+                        endTimeMs = (it.endTimeMs + deltaMs).coerceAtLeast(1L),
+                    )
                 },
             )
         },

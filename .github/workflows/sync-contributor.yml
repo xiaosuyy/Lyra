@@ -23,26 +23,45 @@ concurrency:
 jobs:
   sync:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     # Guard against the (impossible today, but cheap to keep) case where the
     # bot itself pushes to main and re-triggers this workflow.
     if: ${{ github.actor != 'github-actions[bot]' }}
     steps:
+      # If the contributor branch does not exist (e.g. this fork never
+      # created it), skip gracefully instead of failing every push to main.
+      - name: Check contributor branch exists
+        id: branch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh api "repos/${GITHUB_REPOSITORY}/branches/contributor" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "No contributor branch; nothing to sync."
+          fi
+
       - name: Checkout contributor with full history
-        uses: actions/checkout@v4
+        if: steps.branch.outputs.exists == 'true'
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           ref: contributor
           fetch-depth: 0
           token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Configure git identity
+        if: steps.branch.outputs.exists == 'true'
         run: |
           git config user.name  "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
       - name: Fetch main
+        if: steps.branch.outputs.exists == 'true'
         run: git fetch origin main:refs/remotes/origin/main
 
       - name: Fast-forward contributor if possible
+        if: steps.branch.outputs.exists == 'true'
         id: ff
         run: |
           if git merge-base --is-ancestor origin/contributor origin/main; then
@@ -54,6 +73,7 @@ jobs:
           fi
 
       - name: Push contributor
+        if: steps.branch.outputs.exists == 'true'
         run: |
           if [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/contributor)" ]; then
             echo "contributor already up to date, nothing to push"

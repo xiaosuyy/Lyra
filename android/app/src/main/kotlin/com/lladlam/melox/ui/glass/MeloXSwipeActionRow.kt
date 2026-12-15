@@ -32,7 +32,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalHapticFeedback
+import com.lladlam.melox.ui.meloXHaptic
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.IntOffset
@@ -61,7 +61,7 @@ fun MeloXSwipeActionRow(
     content: @Composable () -> Unit,
 ) {
     val density = LocalDensity.current
-    val haptics = LocalHapticFeedback.current
+    val haptic = meloXHaptic()
     val scope = rememberCoroutineScope()
     val actionWidthPx = with(density) { 120.dp.toPx() }
     var rowWidthPx by remember { mutableFloatStateOf(1f) }
@@ -138,7 +138,7 @@ fun MeloXSwipeActionRow(
                             val full = abs(dragDisplacementPx) >= rowWidthPx * FULL_SWIPE_THRESHOLD
                             if (full != crossedFullThreshold) {
                                 crossedFullThreshold = full
-                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                haptic(HapticFeedbackType.SegmentTick)
                             }
                         },
                         onDragCancel = { animateOffset(0f) },
@@ -173,7 +173,7 @@ fun MeloXSwipeActionRow(
                     },
                     onLongClick = onLongClick?.let { action ->
                         {
-                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            haptic(HapticFeedbackType.LongPress)
                             action()
                         }
                     },

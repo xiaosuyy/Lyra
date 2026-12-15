@@ -1,5 +1,7 @@
 package com.lladlam.melox.ui.account
 
+import com.lladlam.melox.ui.meloXUserMessage
+
 import android.graphics.Bitmap
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
@@ -16,7 +18,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.CircularProgressIndicator
+import com.lladlam.melox.ui.glass.MeloXLoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -94,7 +96,7 @@ fun KugouLoginScreen(
         error = null
         stateText = activityContext.getString(R.string.account_kugou_generating)
         val created = runCatching { client.createQrSession() }
-            .onFailure { error = it.message ?: activityContext.getString(R.string.account_kugou_qr_failed) }
+            .onFailure { error = it.meloXUserMessage(activityContext.getString(R.string.account_kugou_qr_failed)) }
             .getOrNull() ?: return@LaunchedEffect
         qrSession = created
         stateText = activityContext.getString(R.string.account_kugou_scan)
@@ -102,7 +104,7 @@ fun KugouLoginScreen(
         while (true) {
             delay(1_500)
             val state = runCatching { client.checkQrSession(created.key) }
-                .onFailure { error = it.message ?: activityContext.getString(R.string.account_kugou_status_failed) }
+                .onFailure { error = it.meloXUserMessage(activityContext.getString(R.string.account_kugou_status_failed)) }
                 .getOrNull() ?: continue
             when (state) {
                 KugouQrLoginState.Waiting -> stateText = activityContext.getString(R.string.account_waiting_scan)
@@ -165,34 +167,11 @@ fun KugouLoginScreen(
             .background(MaterialTheme.colorScheme.background)
             .statusBarsPadding(),
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 18.dp, vertical = 12.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = stringResource(R.string.action_cancel),
-                modifier = Modifier
-                    .meloXLiquidButton(
-                        shape = RoundedCornerShape(18.dp),
-                        tint = Color(0xFFFF3147),
-                        surfaceColor = Color(0xFFFF3147).copy(alpha = 0.08f),
-                        lensRadius = 7.dp,
-                        refractionHeight = 11.dp,
-                    )
-                    .clickable(onClick = onDismiss)
-                    .padding(8.dp),
-                color = Color(0xFFFF3147),
-                fontSize = 16.sp,
-            )
-            Text(
-                stringResource(if (lite) R.string.account_login_kugou_lite else R.string.account_login_kugou),
-                fontSize = 17.sp,
-            )
-            Text(stringResource(R.string.action_cancel), modifier = Modifier.padding(8.dp), color = Color.Transparent, fontSize = 16.sp)
-        }
+        MeloXLoginHeader(
+            title = stringResource(if (lite) R.string.account_login_kugou_lite else R.string.account_login_kugou),
+            onBack = onDismiss,
+            onCancel = onDismiss,
+        )
 
         Box(
             modifier = Modifier
@@ -204,7 +183,7 @@ fun KugouLoginScreen(
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 val currentQr = qrSession
                 if (currentQr == null) {
-                    CircularProgressIndicator()
+                    MeloXLoadingIndicator()
                 } else {
                     val bitmap = remember(currentQr.qrContentUrl) {
                         createQrBitmap(currentQr.qrContentUrl, 720)
@@ -230,7 +209,7 @@ fun KugouLoginScreen(
                 Text(
                     text = stringResource(R.string.account_credentials_local),
                     fontSize = 13.sp,
-                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.52f),
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.68f),
                     textAlign = TextAlign.Center,
                 )
                 error?.let { message ->

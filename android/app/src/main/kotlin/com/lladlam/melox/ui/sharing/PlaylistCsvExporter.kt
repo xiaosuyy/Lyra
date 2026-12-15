@@ -68,7 +68,14 @@ internal object PlaylistCsvExporter {
     }
 
     private fun csvField(value: String): String {
-        val normalized = value.replace("\r\n", " ").replace('\r', ' ').replace('\n', ' ').trim()
+        var normalized = value.replace("\r\n", " ").replace('\r', ' ').replace('\n', ' ').trim()
+        // Formula-injection guard: a title/artist starting with = + - @ (or
+        // tab/CR before them) would execute as a spreadsheet formula when
+        // the CSV is opened in Excel/Sheets. Prefix with a single quote,
+        // the standard inert marker.
+        if (normalized.firstOrNull() in charArrayOf('=', '+', '-', '@', '\t')) {
+            normalized = "'" + normalized
+        }
         return "\"" + normalized.replace("\"", "\"\"") + "\""
     }
 }

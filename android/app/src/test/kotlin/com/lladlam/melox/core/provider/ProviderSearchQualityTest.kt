@@ -71,13 +71,15 @@ class ProviderSearchQualityTest {
         assertEquals(AudioQualityTier.Standard, kugouSearchQuality(item)?.tier)
     }
 
-    @Test fun kuwoMinfoChoosesFlac() {
+    @Test fun kuwoMinfoIsCappedAtDeliverableStandard() {
+        // Catalogue FLAC must not be claimed: Kuwo playback only delivers
+        // ~128 kbps, so search quality (and dedupe ranking) caps at Standard.
         val item = JSONObject().put(
             "N_MINFO",
             "level:p,bitrate:128,format:mp3;level:p,bitrate:320,format:mp3;level:ff,bitrate:1000,format:flac",
         )
-        assertEquals(AudioQualityTier.Lossless, kuwoSearchQuality(item)?.tier)
-        assertEquals(1_000_000, kuwoSearchQuality(item)?.bitrate)
+        assertEquals(AudioQualityTier.Standard, kuwoSearchQuality(item)?.tier)
+        assertEquals(128_000, kuwoSearchQuality(item)?.bitrate)
     }
 
     @Test fun kuwoMissingInfoMeansNoClaim() {

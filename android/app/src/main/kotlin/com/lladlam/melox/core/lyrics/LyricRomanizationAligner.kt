@@ -66,7 +66,13 @@ object LyricRomanizationAligner {
         val romanized = line.romanizationSyllables.filter { it.text.isNotBlank() }
         if (originals.isEmpty() || romanized.isEmpty()) return null
 
-        if (originals.size == romanized.size) {
+        if (originals.size == romanized.size &&
+            originals.zip(romanized).all { (original, ruby) ->
+                temporalDistance(original, ruby) <= MAX_RUBY_DISTANCE_MS
+            }
+        ) {
+            // Equal counts alone do not prove alignment: a shifted romanization
+            // track would annotate every word with its neighbour's reading.
             return originals.zip(romanized) { original, ruby ->
                 LyricRubyUnit(original.text, listOf(original), ruby.text.trim())
             }
@@ -80,6 +86,11 @@ object LyricRomanizationAligner {
         }
         val indices = groups.keys.toList()
         if (indices != indices.sorted() || indices.toSet() != romanized.indices.toSet()) return null
+        // Every grouped original must actually be near its romanization span.
+        val aligned = groups.all { (romanizationIndex, originalGroup) ->
+            originalGroup.all { temporalDistance(it, romanized[romanizationIndex]) <= MAX_RUBY_DISTANCE_MS }
+        }
+        if (!aligned) return null
         return groups.map { (romanizationIndex, originalGroup) ->
             LyricRubyUnit(
                 originalText = originalGroup.joinToString("") { it.text },
@@ -88,6 +99,8 @@ object LyricRomanizationAligner {
             )
         }
     }
+
+    private const val MAX_RUBY_DISTANCE_MS = 600L
 
     private fun temporalDistance(left: LyricSyllable, right: LyricSyllable): Long {
         val overlap = min(left.endTimeMs, right.endTimeMs) - max(left.startTimeMs, right.startTimeMs)

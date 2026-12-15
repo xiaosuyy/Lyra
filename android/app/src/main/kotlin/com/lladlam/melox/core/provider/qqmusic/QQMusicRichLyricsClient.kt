@@ -1,5 +1,6 @@
 package com.lladlam.melox.core.provider.qqmusic
 
+import com.lladlam.melox.core.lyrics.readLyricText
 import com.lladlam.melox.core.lyrics.LyricsDocument
 import com.lladlam.melox.core.lyrics.QQMusicQrcLyricsParser
 import com.lladlam.melox.core.music.model.MusicSource
@@ -71,29 +72,39 @@ class QQMusicRichLyricsClient(
         )
         val identityMs = SystemClock.elapsedRealtime() - startedAt
 
-        var best: LyricsDocument? = null
-        val failures = mutableListOf<String>()
+        // Every usable candidate is kept: profiles disagree about which
+        // annotations they carry (one returns translation, another
+        // romanization), so returning the first translation-bearing document
+        // used to discard romanization another profile had already provided.
+        val candidates = mutableListOf<LyricsDocument>()
+        fun consider(document: LyricsDocument?) {
+            if (document != null && document.lines.any { it.syllables.isNotEmpty() }) {
+                candidates += document
+            }
+        }
+        fun LyricsDocument.hasTranslation() = lines.any { !it.translation.isNullOrBlank() }
+        fun LyricsDocument.hasRomanization() = lines.any { !it.romanization.isNullOrBlank() }
 
         // Phase 1 — Mei alone. It is the only profile that ever carries translations, so a
         // hit here keeps the original one-request fast path for songs that have them.
         val mei = attempt("Mei") { requestPlayLyricInfo(track, identity, session, RequestProfile.Mei) }
         mei.error?.let { failures += "Mei: $it" }
+        consider(mei.document)
         val meiParsed = mei.document
-        if (meiParsed != null && meiParsed.lines.any { it.syllables.isNotEmpty() }) {
-            if (meiParsed.lines.any { !it.translation.isNullOrBlank() }) {
-                Log.d(
-                    TAG,
-                    "lyrics fastPath=mei lines=${meiParsed.lines.size} " +
-                        "identity=${identityMs}ms mei=${mei.elapsedMs}ms",
-                )
-                return@withContext meiParsed
-            }
-            if (best == null) best = meiParsed
+        if (meiParsed != null && meiParsed.lines.any { it.syllables.isNotEmpty() } &&
+            meiParsed.hasTranslation() && meiParsed.hasRomanization()
+        ) {
+            Log.d(
+                TAG,
+                "lyrics fastPath=mei lines=${meiParsed.lines.size} " +
+                    "identity=${identityMs}ms mei=${mei.elapsedMs}ms",
+            )
+            return@withContext meiParsed
         }
 
         // Phase 2 — the remaining profiles plus the download endpoint run together. They are
         // independent requests for the same payload, so the wall time is the slowest single
-        // one instead of their sum; selection follows exactly the previous order.
+        // one instead of their sum.
         val phaseStarted = SystemClock.elapsedRealtime()
         val phase2 = coroutineScope {
             val jobs = mutableListOf<Deferred<Attempt>>()
@@ -113,14 +124,10 @@ class QQMusicRichLyricsClient(
             Log.d(
                 TAG,
                 "profile=${result.label} ${result.elapsedMs}ms lines=${result.document.lines.size} " +
-                    "trans=${result.document.lines.count { !it.translation.isNullOrBlank() }}",
+                    "trans=${result.document.lines.count { !it.translation.isNullOrBlank() }} " +
+                    "roma=${result.document.lines.count { !it.romanization.isNullOrBlank() }}",
             )
-            if (result.document.lines.any { it.syllables.isNotEmpty() }) {
-                if (result.document.lines.any { !it.translation.isNullOrBlank() }) {
-                    return@withContext result.document
-                }
-                if (best == null) best = result.document
-            }
+            consider(result.document)
         }
         Log.d(
             TAG,
@@ -129,8 +136,48 @@ class QQMusicRichLyricsClient(
                 "failures=${failures.size}",
         )
 
+        // Rank by annotation coverage, then merge any translation /
+        // romanization the winner lacks from the other candidates (matched
+        // by line timestamp) instead of dropping them.
+        val best = candidates.maxByOrNull { document ->
+            document.lines.count { !it.translation.isNullOrBlank() } * 2 +
+                document.lines.count { !it.romanization.isNullOrBlank() } * 2 +
+                document.lines.count { it.syllables.isNotEmpty() }
+        }?.let { winner ->
+            candidates.filter { it !== winner }.fold(winner) { merged, other ->
+                mergeAnnotations(merged, other)
+            }
+        }
+
         best ?: throw IOException(
             "QQ音乐没有返回可用的逐字歌词；${failures.joinToString("；")}",
+        )
+    }
+
+    /** Fill missing translation/romanization on [base] from [other], by timestamp. */
+    private fun mergeAnnotations(base: LyricsDocument, other: LyricsDocument): LyricsDocument {
+        if (other.lines.none { !it.translation.isNullOrBlank() || !it.romanization.isNullOrBlank() }) {
+            return base
+        }
+        return base.copy(
+            lines = base.lines.map { line ->
+                if (!line.translation.isNullOrBlank() && !line.romanization.isNullOrBlank()) {
+                    line
+                } else {
+                    val annotation = other.lines
+                        .minByOrNull { candidate -> kotlin.math.abs(candidate.timeMs - line.timeMs) }
+                        ?.takeIf { candidate -> kotlin.math.abs(candidate.timeMs - line.timeMs) <= 1_500L }
+                    line.copy(
+                        translation = line.translation?.takeIf(String::isNotBlank)
+                            ?: annotation?.translation?.takeIf(String::isNotBlank),
+                        romanization = line.romanization?.takeIf(String::isNotBlank)
+                            ?: annotation?.romanization?.takeIf(String::isNotBlank),
+                        romanizationSyllables = line.romanizationSyllables.ifEmpty {
+                            annotation?.romanizationSyllables.orEmpty()
+                        },
+                    )
+                }
+            },
         )
     }
 
@@ -206,7 +253,7 @@ class QQMusicRichLyricsClient(
             .build()
 
         httpClient.newCall(request).execute().use { response ->
-            val body = response.body.string()
+            val body = response.body.readLyricText()
             if (!response.isSuccessful) throw IOException("QQ音乐逐字歌词请求失败：HTTP ${response.code}")
             if (body.isBlank()) throw IOException("QQ音乐逐字歌词返回空响应")
             val root = JSONObject(body)
@@ -320,7 +367,7 @@ class QQMusicRichLyricsClient(
 
         httpClient.newCall(request).execute().use { response ->
             if (!response.isSuccessful) throw IOException("QQ音乐歌词下载失败：HTTP ${response.code}")
-            val xml = response.body.string()
+            val xml = response.body.readLyricText()
                 .replace("<!--", "")
                 .replace("-->", "")
             val primary = extractXmlText(xml, "content")
@@ -370,7 +417,7 @@ class QQMusicRichLyricsClient(
         val song = runCatching {
             httpClient.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) return@use null
-                val root = runCatching { JSONObject(response.body.string()) }.getOrNull() ?: return@use null
+                val root = runCatching { JSONObject(response.body.readLyricText()) }.getOrNull() ?: return@use null
                 root.optJSONArray("data")?.optJSONObject(0)
             }
         }.getOrNull()

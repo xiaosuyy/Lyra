@@ -19,6 +19,7 @@ import com.lladlam.melox.core.music.model.MusicResourceId
 import com.lladlam.melox.core.music.model.MusicSource
 import com.lladlam.melox.core.music.model.MusicTrack
 import com.lladlam.melox.core.music.model.ProviderTrackMetadata
+import com.lladlam.melox.core.download.OfflinePlayback
 import com.lladlam.melox.core.network.MeloXNetworkAvailability
 import com.lladlam.melox.core.provider.applemusic.AppleMusicSdkBridge
 import com.lladlam.melox.core.recommendation.MeloXHomeRecommendationPool
@@ -33,13 +34,20 @@ object ProviderPlaybackCommands {
         selectedTrackId: MusicResourceId,
         startPositionMs: Long = C.TIME_UNSET,
         onFailure: ((Throwable) -> Unit)? = null,
+        heartMode: Boolean = false,
+        playlistId: Long? = null,
+        generation: Long = -1L,
     ) {
-        MeloXHomeRecommendationPool.appendTracks(tracks)
         val appContext = context.applicationContext
         if (tracks.isEmpty()) {
+            // Empty queue: notice only; never bump the generation and kill
+            // a pending playQueue.
             MeloXPlaybackNotice.show(appContext, MeloXPlaybackNotice.EMPTY_QUEUE)
             return
         }
+        val effectiveGeneration = if (generation >= 0L) generation
+            else PlaybackCommands.nextPlayQueueGeneration()
+        MeloXHomeRecommendationPool.appendTracks(tracks)
         if (tracks.all { it.id.sourceId.builtIn == MusicSource.AppleMusic }) {
             // MusicKit playback bypasses Media3, so Media3-backed lyrics remain
             // unavailable for this hidden source until the backend is unified.
@@ -48,28 +56,60 @@ object ProviderPlaybackCommands {
             if (AppleMusicSdkBridge.playCatalogQueue(
                     context = appContext,
                     session = session,
-                    catalogIds = tracks.map { it.id.value },
+                    // Catalog ids, not library ids (i.…): library tracks
+                    // carry the catalog id in their metadata.
+                    catalogIds = tracks.map { track ->
+                        (track.providerMetadata as? ProviderTrackMetadata.AppleMusic)
+                            ?.catalogId?.takeIf(String::isNotBlank) ?: track.id.value
+                    },
                     startIndex = startIndex,
                 )
             ) {
+                // Mutual exclusion: MusicKit starting pauses Media3.
+                PlaybackCommands.pauseActiveController()
+                if (!heartMode) MeloXPlaybackModePreferences.exitHeartMode(appContext)
+                MeloXPlaybackModeRuntime.heartModeActive = heartMode
+                MeloXSmartQueueBuilder.reset()
+                PlaybackCommands.markPlayQueueDispatched(effectiveGeneration)
                 return
             }
-            val failure = IllegalStateException("Apple Music 官方 DRM SDK 未安装或授权未完成")
-            MeloXPlaybackNotice.show(appContext, MeloXPlaybackNotice.NO_SOURCE)
-            onFailure?.invoke(failure)
-            return
+            // No MusicKit AAR / no authorization: fall through to the
+            // Media3 queue below, where the resolver returns the labelled
+            // 30s preview (flagged + toasted as 试听） or a cross-source
+            // full match — never a silent dead end for an all-Apple queue.
         }
         ProviderPlaybackRuntime.initialize(appContext)
         val neteaseQuality = com.lladlam.melox.core.audio.MeloXNetworkQualityPolicy.effectiveQuality(appContext)
         MusicQualityRuntime.selected = neteaseQuality
         val qualityTier = neteaseQuality.toCommonTier()
-        val startIndex = tracks.indexOfFirst { it.id == selectedTrackId }.coerceAtLeast(0)
-        val items = tracks.mapIndexed { index, track ->
+        var startIndex = tracks.indexOfFirst { it.id == selectedTrackId }.coerceAtLeast(0)
+        var items = tracks.mapIndexed { index, track ->
             track.toMediaItem(
                 neteaseQuality = neteaseQuality,
                 qualityTier = qualityTier,
                 originalIndex = index,
+                heartMode = heartMode,
+                playlistId = playlistId,
             )
+        }
+        if (!MeloXNetworkAvailability.isOnline(appContext)) {
+            // Offline: keep only tracks playable without the network
+            // (downloaded in any store, local file, or fully cached) —
+            // previously a provider queue queued everything and each
+            // undownloaded track failed/skipped in turn.
+            val playable = items.withIndex()
+                .filter { (_, item) -> OfflinePlayback.isPlayableOffline(appContext, item) }
+            if (playable.isEmpty()) {
+                PlaybackCommands.markPlayQueueDispatched(effectiveGeneration)
+                MeloXPlaybackNotice.show(appContext, MeloXPlaybackNotice.OFFLINE_NO_DOWNLOADS)
+                onFailure?.invoke(java.io.IOException("离线状态下没有可播放的已下载歌曲"))
+                return
+            }
+            val selected = playable.firstOrNull { it.index == startIndex }
+                ?: playable.firstOrNull { it.index > startIndex }
+                ?: playable.first()
+            items = playable.map { it.value }
+            startIndex = playable.indexOf(selected)
         }
         val token = SessionToken(
             appContext,
@@ -81,6 +121,11 @@ object ProviderPlaybackCommands {
             {
                 runCatching {
                     val controller = future.get()
+                    if (!PlaybackCommands.isCurrentPlayQueueGeneration(effectiveGeneration)) {
+                        // Superseded by a newer playQueue while connecting.
+                        PlaybackCommands.releaseIfNotActive(controller)
+                        return@runCatching
+                    }
                     // One controller ownership path for both legacy MeloX UI actions
                     // and provider-backed queues. Existing UI can add/play-next
                     // without knowing which service owns the track.
@@ -110,10 +155,18 @@ object ProviderPlaybackCommands {
                     // "播放完列表没歌"（provider 路径也 setMediaItems 了 1 首）。
                     if (smartQueue) MeloXSmartQueueBuilder.begin(items, startIndex)
                     else MeloXSmartQueueBuilder.reset()
+                    if (!heartMode) MeloXPlaybackModePreferences.exitHeartMode(appContext)
+                    MeloXPlaybackModePreferences.clearShuffleWrapState()
+                    MeloXPlaybackModeRuntime.heartModeActive = heartMode
+                    // Mutual exclusion: Media3 starting stops MusicKit.
+                    AppleMusicSdkBridge.stopPlayback()
+                    MeloXPlaybackService.onLocalPlayQueue(appContext)
                     controller.setMediaItems(orderedItems, orderedStartIndex, startPositionMs)
+                    PlaybackCommands.markPlayQueueDispatched(effectiveGeneration)
                     controller.prepare()
                     controller.play()
                 }.onFailure { error ->
+                    PlaybackCommands.markPlayQueueDispatched(effectiveGeneration)
                     MeloXPlaybackNotice.show(
                         appContext,
                         MeloXPlaybackNotice.describe(
@@ -135,6 +188,8 @@ object ProviderPlaybackCommands {
         shuffle: Boolean = false,
         startPositionMs: Long = C.TIME_UNSET,
         onFailure: ((Throwable) -> Unit)? = null,
+        heartMode: Boolean = false,
+        playlistId: Long? = null,
     ) {
         val queue = if (shuffle) tracks.shuffled() else tracks
         val first = queue.firstOrNull()
@@ -148,6 +203,8 @@ object ProviderPlaybackCommands {
             selectedTrackId = first.id,
             startPositionMs = startPositionMs,
             onFailure = onFailure,
+            heartMode = heartMode,
+            playlistId = playlistId,
         )
     }
 
@@ -157,19 +214,27 @@ object ProviderPlaybackCommands {
         qualityTier: AudioQualityTier = neteaseQuality.toCommonTier(),
         queueOrigin: String = PlaybackCommands.QUEUE_ORIGIN_BASE,
         originalIndex: Int = PlaybackCommands.QUEUE_ORIGINAL_INDEX_UNSET,
-    ): MediaItem = track.toMediaItem(neteaseQuality, qualityTier, queueOrigin, originalIndex)
+        heartMode: Boolean = false,
+        playlistId: Long? = null,
+    ): MediaItem = track.toMediaItem(
+        neteaseQuality, qualityTier, queueOrigin, originalIndex, heartMode, playlistId,
+    )
 
     private fun MusicTrack.toMediaItem(
         neteaseQuality: MusicQuality,
         qualityTier: AudioQualityTier,
         queueOrigin: String = PlaybackCommands.QUEUE_ORIGIN_BASE,
         originalIndex: Int,
+        heartMode: Boolean = false,
+        playlistId: Long? = null,
     ): MediaItem {
         val extras = Bundle().apply {
             putString(PlaybackCommands.QUEUE_ORIGIN_KEY, queueOrigin)
             putInt(PlaybackCommands.QUEUE_ORIGINAL_INDEX_KEY, originalIndex)
             putString(PlaybackCommands.QUEUE_ENTRY_ID_KEY, UUID.randomUUID().toString())
-            putBoolean(PlaybackCommands.HEART_MODE_KEY, false)
+            putLong(PlaybackCommands.QUEUE_SEQUENCE_KEY, PlaybackCommands.nextQueueSequence())
+            putBoolean(PlaybackCommands.HEART_MODE_KEY, heartMode)
+            playlistId?.let { putLong(PlaybackCommands.PLAYLIST_ID_KEY, it) }
             putString(PlaybackTrackIdentity.SourceExtra, id.sourceId.value)
             putString(PlaybackTrackIdentity.ResourceIdExtra, id.value)
             putLong(PlaybackTrackIdentity.DurationMsExtra, normalizedQueueDurationMs(durationMs))
@@ -177,6 +242,12 @@ object ProviderPlaybackCommands {
             putString(PlaybackTrackIdentity.ArtistExtra, artistText)
             putString(PlaybackTrackIdentity.AlbumExtra, album?.name.orEmpty())
             putString(PlaybackTrackIdentity.ArtworkExtra, artworkUrl.orEmpty())
+            // CUE window: extras survive queue persistence; the clipping
+            // configuration below is rebuilt from them on restore.
+            (providerMetadata as? ProviderTrackMetadata.Local)?.let { local ->
+                local.cueStartMs?.let { putLong(PlaybackTrackIdentity.ClipStartMsExtra, it) }
+                local.cueEndMs?.let { putLong(PlaybackTrackIdentity.ClipEndMsExtra, it) }
+            }
             if (id.sourceId.builtIn == null) putString(PlaybackTrackIdentity.TrackJsonExtra,
                 com.lladlam.melox.core.music.model.MeloXTrackJson.encode(this@toMediaItem).toString())
             // Seed value for MediaSession FAVORITE custom action toggle state.
@@ -200,9 +271,25 @@ object ProviderPlaybackCommands {
 
         val neteaseId = id.value.toLongOrNull()
             ?.takeIf { id.sourceId.builtIn == MusicSource.Netease && it > 0L }
-        val localUri = (providerMetadata as? ProviderTrackMetadata.Local)
-            ?.contentUri?.takeIf(String::isNotBlank)
+        val localMetadata = providerMetadata as? ProviderTrackMetadata.Local
+        val localUri = localMetadata?.contentUri?.takeIf(String::isNotBlank)
         return MediaItem.Builder()
+            .apply {
+                // CUE split: clip the shared file to this track's window.
+                val clipStartMs = localMetadata?.cueStartMs
+                val clipEndMs = localMetadata?.cueEndMs
+                if (clipStartMs != null || clipEndMs != null) {
+                    setClippingConfiguration(
+                        MediaItem.ClippingConfiguration.Builder()
+                            .setStartPositionMs((clipStartMs ?: 0L).coerceAtLeast(0L))
+                            .setEndPositionMs(
+                                clipEndMs?.takeIf { it > (clipStartMs ?: 0L) }
+                                    ?: C.TIME_END_OF_SOURCE,
+                            )
+                            .build(),
+                    )
+                }
+            }
             .setMediaId(neteaseId?.toString() ?: PlaybackTrackIdentity.encode(id))
             .setUri(
                 if (localUri != null) {

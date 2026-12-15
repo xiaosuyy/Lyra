@@ -25,6 +25,15 @@ data class LocalTrackRecord(
     val recognizedAlbum: String? = null,
     val recognizedArtworkUrl: String? = null,
     val cachedLyrics: LyricsDocument? = null,
+    /** File-metadata quality facts, when the scanner/probe could read them. */
+    val bitrateBps: Int? = null,
+    val sampleRateHz: Int? = null,
+    val codec: String? = null,
+    /** folder.jpg/cover.jpg next to the file (SAF scans); embedded art wins. */
+    val folderArtworkUri: String? = null,
+    /** CUE-sheet split window; null for ordinary whole-file tracks. */
+    val cueStartMs: Long? = null,
+    val cueEndMs: Long? = null,
 )
 
 data class LocalScanRoot(
@@ -71,8 +80,18 @@ internal fun parseLocalPlaylistTrackKey(key: String): MusicResourceId? {
     return MusicResourceId(sourceId, value)
 }
 
-/** 键是否指向这首歌：新键按 source+value 全等，旧裸键按 value 兼容匹配。 */
+/**
+ * 键是否指向这首歌：新键按 source+value 全等。旧裸键只对本地文件兼容
+ * （fileKey 本身唯一）；裸的在线 id 无法确认来源，绝不能按 value 匹配任意
+ * 音源——QQ 的 123 会顶掉网易云的 123。裸在线键靠 trackSnapshots 里存的
+ * 完整身份核对（见 LocalProvider）。
+ */
 internal fun localPlaylistKeyMatches(key: String, id: MusicResourceId): Boolean {
     val parsed = parseLocalPlaylistTrackKey(key)
-    return if (parsed != null) parsed == id else key == id.value
+    return if (parsed != null) {
+        parsed == id
+    } else {
+        id.sourceId.builtIn == com.lladlam.melox.core.music.model.MusicSource.Local &&
+            key == id.value
+    }
 }

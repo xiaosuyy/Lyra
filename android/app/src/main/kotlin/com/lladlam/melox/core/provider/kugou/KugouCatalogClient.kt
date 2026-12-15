@@ -79,7 +79,7 @@ internal class KugouCatalogClient(
                     ),
                 headers = headers,
             )
-        }.getOrNull()
+        }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrNull()
 
         val songs = requests.post(
             baseUrl = "https://openapi.kugou.com",
@@ -112,7 +112,7 @@ internal class KugouCatalogClient(
                 body = JSONObject().put("author_id", artist.id.value),
                 headers = mapOf("x-router" to "openapi.kugou.com", "kg-tid" to "36"),
             )
-        }.getOrNull()
+        }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrNull()
 
         val session = sessionProvider()
         val clientTime = (System.currentTimeMillis() / 1_000L).toString()

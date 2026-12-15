@@ -73,19 +73,18 @@ internal class MeloXLanDiscoveryResponder(
         if (message.optString("magic") != MELOX_LAN_MAGIC) return
         if (message.optInt("v", 0) != MELOX_LAN_VERSION) return
         if (message.optString("type") != "discover" && message.optString("type") != "announce") return
-        // The claimed deviceId is broadcast publicly and proves nothing, so
-        // discovery never treats a prober as trusted and never returns
-        // playback state. Trust is decided only after the PIN handshake.
+        // Pre-auth discovery must not leak the stable device id, hardware
+        // model or app version, and never claims trust or playback state.
+        // The id here is a rotating ephemeral id; the stable identity is
+        // only revealed after the PIN challenge-response handshake.
         val reply = JSONObject()
             .put("magic", MELOX_LAN_MAGIC)
             .put("v", MELOX_LAN_VERSION)
             .put("type", "announce")
-            .put("deviceId", identity.deviceId)
-            .put("name", identity.deviceName)
+            .put("deviceId", identity.ephemeralDeviceId)
+            .put("name", identity.discoveryName)
             .put("platform", "android")
-            .put("model", android.os.Build.MODEL.orEmpty())
-            .put("appVersion", identity.appVersion)
-            .put("port", controlPort())
+            .put("port", controlPort)
             .put("pinRequired", true)
             .put("trusted", false)
             .put("capabilities", meloXJsonStringArray(listOf("control", "cast", "transfer", "together", MELOX_LAN_BARRIER)))
@@ -118,7 +117,7 @@ internal object MeloXLanDiscovery {
                 .put("magic", MELOX_LAN_MAGIC)
                 .put("v", MELOX_LAN_VERSION)
                 .put("type", "discover")
-                .put("deviceId", identity.deviceId)
+                .put("deviceId", identity.ephemeralDeviceId)
                 .put("nonce", UUID.randomUUID().toString())
             val bytes = request.toString().toByteArray(Charsets.UTF_8)
             val broadcast = runCatching { InetAddress.getByName("255.255.255.255") }.getOrNull()
@@ -155,7 +154,9 @@ internal object MeloXLanDiscovery {
                 if (message.optString("magic") != MELOX_LAN_MAGIC) continue
                 if (message.optString("type") != "announce") continue
                 val deviceId = message.optString("deviceId")
-                if (deviceId.isBlank() || deviceId == identity.deviceId) continue
+                if (deviceId.isBlank() || deviceId == identity.ephemeralDeviceId ||
+                    deviceId == identity.deviceId
+                ) continue
                 // Prefer the packet's real source over the self-reported
                 // address field, which a fake announce can point anywhere.
                 val address = packet.address.hostAddress.orEmpty()
@@ -165,8 +166,10 @@ internal object MeloXLanDiscovery {
                     deviceId = deviceId,
                     name = message.optString("name").ifBlank { "MeloX" },
                     platform = message.optString("platform"),
-                    model = message.optString("model"),
-                    appVersion = message.optString("appVersion"),
+                    // Model/version are no longer announced pre-auth; ignore
+                    // them even if a legacy peer still sends them.
+                    model = "",
+                    appVersion = "",
                     address = address,
                     port = port,
                     // Unauthenticated announce: trust/state claims are ignored.

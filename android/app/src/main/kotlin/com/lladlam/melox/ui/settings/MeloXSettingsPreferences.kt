@@ -443,7 +443,9 @@ object MeloXSettingsRuntime {
         internal set
     var showHighQualityPlaylists by mutableStateOf(true)
         internal set
-    var clipboardLinksEnabled by mutableStateOf(true)
+    // Clipboard reading is opt-in: default OFF. A stored explicit `true`
+    // (user turned it on in Settings) is still honoured on load below.
+    var clipboardLinksEnabled by mutableStateOf(false)
         internal set
     var hapticFeedbackEnabled by mutableStateOf(true)
         internal set
@@ -469,7 +471,7 @@ object MeloXSettingsRuntime {
         internal set
     var playlistSearchBarHidden by mutableStateOf(false)
         internal set
-    var playlistShowArtwork by mutableStateOf(false)
+    var playlistShowArtwork by mutableStateOf(true)
         internal set
 
     private var initialized = false
@@ -507,7 +509,7 @@ object MeloXSettingsRuntime {
         defaultTab = MeloXSettingsPreferences.string(app, "general_default_tab", "Home")
         rememberLibraryPage = MeloXSettingsPreferences.boolean(app, "library_remember_page", true)
         defaultLibraryPage = MeloXSettingsPreferences.string(app, "library_default_page", "Songs")
-        clipboardLinksEnabled = MeloXSettingsPreferences.boolean(app, "general_clipboard_links", true)
+        clipboardLinksEnabled = MeloXSettingsPreferences.boolean(app, "general_clipboard_links", false)
         systemFontScope = MeloXFontPolicy.normalize(
             MeloXSettingsPreferences.string(app, "system_font_scope", MeloXFontPolicy.DEFAULT_SCOPE),
         )
@@ -522,6 +524,17 @@ object MeloXSettingsRuntime {
         themeMode = runCatching {
             MeloXThemeMode.valueOf(MeloXSettingsPreferences.string(app, "theme_mode", MeloXThemeMode.System.name))
         }.getOrDefault(MeloXThemeMode.System)
+        // Default-appearance migration: Sonify is the new-install default, but
+        // an existing install that never chose an appearance was on the classic
+        // MeloX look; silently flipping it is a surprise. Pin existing installs
+        // (any prior settings present) to MeloX once; fresh installs get Sonify.
+        if (!MeloXSettingsPreferences.contains(app, "page_appearance")) {
+            val existingInstall = MeloXSettingsPreferences.hasAnySettings(app)
+            MeloXSettingsPreferences.setString(
+                app, "page_appearance",
+                if (existingInstall) MeloXPageAppearance.MeloX.name else MeloXPageAppearance.Sonify.name,
+            )
+        }
         pageAppearance = runCatching {
             MeloXPageAppearance.valueOf(MeloXSettingsPreferences.string(app, "page_appearance", MeloXPageAppearance.Sonify.name))
         }.getOrDefault(MeloXPageAppearance.Sonify)
@@ -595,7 +608,12 @@ object MeloXSettingsRuntime {
         smartQueueEnabled = MeloXPlaybackModePreferences.smartQueue(app)
         transitionUiEnabled = MeloXSettingsPreferences.boolean(app, "transition_ui_enabled", false)
         playlistSearchBarHidden = MeloXSettingsPreferences.boolean(app, "library_playlist_search_hidden", false)
-        playlistShowArtwork = MeloXSettingsPreferences.boolean(app, "library_playlist_show_artwork", false)
+        // Default ON (playlists showed artwork before this toggle existed);
+        // persist the migrated value so the settings toggle agrees.
+        if (!MeloXSettingsPreferences.contains(app, "library_playlist_show_artwork")) {
+            MeloXSettingsPreferences.setBoolean(app, "library_playlist_show_artwork", true)
+        }
+        playlistShowArtwork = MeloXSettingsPreferences.boolean(app, "library_playlist_show_artwork", true)
         showLyricTranslation = MeloXSettingsPreferences.boolean(app, "lyrics_translation", true)
         automaticLyricSelectionEnabled = MeloXSettingsPreferences.boolean(app, "lyrics_auto_select", true)
         lyricStrongBindingEnabled = MeloXSettingsPreferences.boolean(app, "experimental_lyric_strong_binding", false)
@@ -750,7 +768,7 @@ object MeloXSettingsRuntime {
         musicArea = MeloXSettingsPreferences.string(app, "music_area", "鍏ㄩ儴")
         showPlaylistPlayCount = MeloXSettingsPreferences.boolean(app, "content_playlist_play_count", true)
         showHighQualityPlaylists = MeloXSettingsPreferences.boolean(app, "content_high_quality_playlist", true)
-        clipboardLinksEnabled = MeloXSettingsPreferences.boolean(app, "general_clipboard_links", true)
+        clipboardLinksEnabled = MeloXSettingsPreferences.boolean(app, "general_clipboard_links", false)
         hapticFeedbackEnabled = MeloXSettingsPreferences.boolean(app, "general_haptic_feedback", true)
         swipeFullAction = runCatching {
             MeloXSwipeFullAction.valueOf(
@@ -788,6 +806,11 @@ object MeloXSettingsPreferences {
 
     fun boolean(context: Context, key: String, default: Boolean = false): Boolean =
         prefs(context).getBoolean(key, default)
+
+    fun contains(context: Context, key: String): Boolean = prefs(context).contains(key)
+
+    /** True when this install already has any persisted settings (not fresh). */
+    fun hasAnySettings(context: Context): Boolean = prefs(context).all.isNotEmpty()
 
     fun string(context: Context, key: String, default: String = ""): String =
         prefs(context).getString(key, default) ?: default
@@ -1148,27 +1171,179 @@ object MeloXSettingsPreferences {
     }
 
     fun resetRecommendedPlayerSettings(context: Context) {
-        prefs(context).edit()
-            .remove("player_background_mode")
-            .remove("player_shell")
-            .remove("player_flowing_backdrop")
-            .remove("player_artwork_motion")
-            .remove("player_background_isolation")
-            .remove("player_frosted_glass")
+        // Explicit key list (no prefix sweep): a prefix sweep deleted the
+        // custom-background path (orphaning/deleting the imported image on
+        // next prune), page appearance, the playback cache cap and the sleep
+        // timer, none of which the confirmation copy promised. Deliberately
+        // NOT reset: player_custom_background_path (file kept, re-selectable),
+        // page_appearance, playback_cache_limit_bytes, playback_sleep_timer_*,
+        // playback_reporting_enabled, accounts/downloads/legal consent.
+        // Equalizer custom bands are equalizer_custom_band_<index> (bounded).
+        val keys = listOf(
+            "automix_analyze_streaming",
+            "automix_fade_curve",
+            "automix_fallback",
+            "automix_fixed_duration_ms",
+            "automix_max_tempo_adjustment",
+            "automix_minimum_confidence",
+            "automix_mode",
+            "automix_preload_lead_ms",
+            "automix_skip_quiet_opening",
+            "automix_smart_queue_analysis_limit",
+            "automix_tail_cut_bars",
+            "automix_tempo_matching",
+            "automix_transition_bars",
+            "equalizer_enabled",
+            "equalizer_preamp_db",
+            "equalizer_preset",
+            "floating_lyrics_enabled",
+            "floating_lyrics_font_size",
+            "floating_lyrics_high_contrast",
+            "floating_lyrics_mode",
+            "floating_lyrics_secondary_mode",
+            "immersive_playback",
+            "lyric_language",
+            "lyrics_advance_ms",
+            "lyrics_advance_word_by_word",
+            "lyrics_auto_follow",
+            "lyrics_auto_select",
+            "lyrics_background_frame_rate",
+            "lyrics_blur_strength",
+            "lyrics_cascade_bounce",
+            "lyrics_cascade_bounce_enabled",
+            "lyrics_cascade_bounce_gradient",
+            "lyrics_cascade_catch_up_ratio",
+            "lyrics_cascade_chase_gradient",
+            "lyrics_cascade_delay_increase_ms",
+            "lyrics_cascade_delay_ms",
+            "lyrics_cascade_duration_ms",
+            "lyrics_cascade_following_delay_ms",
+            "lyrics_dim_amount",
+            "lyrics_distance_blur_scale",
+            "lyrics_focus_color_lead_ms",
+            "lyrics_focus_position",
+            "lyrics_focus_scale",
+            "lyrics_follow_delay_ms",
+            "lyrics_font_scale",
+            "lyrics_font_weight",
+            "lyrics_glow_enabled",
+            "lyrics_glow_long_tones_only",
+            "lyrics_glow_strength",
+            "lyrics_hidden_blur_scale",
+            "lyrics_highlight_gradient_reduction",
+            "lyrics_highlight_gradient_width",
+            "lyrics_inactive_opacity",
+            "lyrics_interface_auto_hide_ms",
+            "lyrics_interlude_countdown",
+            "lyrics_lift_mode",
+            "lyrics_long_press_share",
+            "lyrics_long_tone_detection",
+            "lyrics_long_tone_strength",
+            "lyrics_long_tone_threshold_ms",
+            "lyrics_notification_artwork",
+            "lyrics_notification_background_only",
+            "lyrics_notification_dismiss_paused",
+            "lyrics_notification_fallback",
+            "lyrics_notification_next_line",
+            "lyrics_notification_progress",
+            "lyrics_notification_subtitle_template",
+            "lyrics_notification_title_template",
+            "lyrics_notifications_enabled",
+            "lyrics_pseudo_timing",
+            "lyrics_qq_bracket_backing",
+            "lyrics_recognition_fallback",
+            "lyrics_reduce_motion",
+            "lyrics_refresh_rate",
+            "lyrics_rendering_quality",
+            "lyrics_romanization",
+            "lyrics_romanization_display_mode",
+            "lyrics_romanization_font_scale",
+            "lyrics_romanization_opacity",
+            "lyrics_scale_bounce",
+            "lyrics_scale_bounce_duration_ms",
+            "lyrics_scale_bounce_enabled",
+            "lyrics_scroll_hide_threshold_dp",
+            "lyrics_skyline_ambient_blur",
+            "lyrics_skyline_ambient_drift",
+            "lyrics_skyline_ambient_font_size",
+            "lyrics_skyline_ambient_lines",
+            "lyrics_skyline_ambient_max_characters",
+            "lyrics_skyline_ambient_max_tilt",
+            "lyrics_skyline_ambient_max_visible",
+            "lyrics_skyline_ambient_opacity",
+            "lyrics_skyline_current_font_size",
+            "lyrics_skyline_current_max_scale",
+            "lyrics_skyline_current_spacing",
+            "lyrics_skyline_current_width",
+            "lyrics_skyline_enabled",
+            "lyrics_skyline_keep_awake",
+            "lyrics_skyline_next_font_size",
+            "lyrics_skyline_next_opacity",
+            "lyrics_skyline_song_info",
+            "lyrics_snap_threshold_ms",
+            "lyrics_spacing_scale",
+            "lyrics_style",
+            "lyrics_tap_seek",
+            "lyrics_text_pv_animation_speed",
+            "lyrics_text_pv_motion_intensity",
+            "lyrics_text_pv_style",
+            "lyrics_translation",
+            "lyrics_translation_display_mode",
+            "lyrics_translation_font_scale",
+            "lyrics_translation_opacity",
+            "lyrics_word_bounce_enabled",
+            "lyrics_word_by_word",
+            "notification_focus_protocol",
+            "notification_left_action",
+            "notification_right_action",
+            "playback_allow_other_apps",
+            "playback_auto_mix",
+            "playback_cloud_shuffle",
+            "playback_heart_mode_on_launch",
+            "playback_pause_on_noisy",
+            "playback_prefetch_metered",
+            "playback_prefetch_next",
+            "playback_previous_restarts",
+            "playback_save_queue",
+            "playback_show_volume_slider",
+            "playback_skip_unavailable",
+            "playback_volume_mode",
+            "player_artwork_motion",
+            "player_background_isolation",
+            "player_background_mode",
+            "player_flowing_backdrop",
+            "player_flowing_brightness",
+            "player_flowing_mix_boost",
+            "player_flowing_saturation",
+            "player_flowing_speed",
+            "player_frosted_glass",
+            "player_keep_screen_on",
+            "player_screen_awake_mode",
+            "player_shell",
+            "player_show_quality_tip",
+            "reduce_motion",
+            "system_lyrics_enabled",
+            "system_lyrics_title_mode",
+        )
+        val editor = prefs(context).edit()
+        keys.forEach { editor.remove(it) }
+        for (index in 0 until 32) editor.remove("equalizer_custom_band_$index")
+        editor
             .remove(KEY_PLAYER_TRANSITION_DURATION_MS)
-            // 鈿?2026-10-06锛氳繛**杩佺Щ鏍囪**涓€璧锋竻鎺夛紝鍚﹀垯銆屾仮澶嶉粯璁ゃ€嶅悗鏍囪浠嶅湪
-            //   鈬?杩佺Щ閫昏緫涓嶅啀璺戙€傛竻鎺夊悗涓嬫璇诲彇璧伴璇诲垎鏀?鈬?鍥炲埌**姝ｅ紡榛樿**銆?
-            //   鈿?褰撳墠鐢熸晥鐨勬槸 **v3** 鏍囪锛堟。浣嶈〃閲嶅垝 270/360/460/600/780锛?
-            //     榛樿 460锛夛紱v2 鏍囪宸插簾寮冿紝涓€骞舵竻鎺変互鍏嶆畫鐣欍€?
             .remove(KEY_PLAYER_TRANSITION_DURATION_MIGRATED_V3)
-            .remove("page_appearance")
-            .remove("lyrics_style")
-            .remove("lyrics_rendering_quality")
-            .remove("lyrics_text_pv_style")
-            .remove("lyrics_text_pv_motion_intensity")
-            .remove("lyrics_text_pv_animation_speed")
             .apply()
+        // Floating lyrics default to off: stop the overlay service too, or it
+        // keeps showing with the toggle already reset.
+        runCatching {
+            context.applicationContext.stopService(
+                android.content.Intent(
+                    context.applicationContext,
+                    com.lladlam.melox.platform.floating.MeloXFloatingLyricsService::class.java,
+                ),
+            )
+        }
         MeloXPlaybackModePreferences.reset(context)
         MeloXSettingsRuntime.initialize(context.applicationContext, force = true)
+
     }
 }

@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -36,6 +37,7 @@ import androidx.compose.material3.Text
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -116,7 +118,7 @@ fun MeloXGlassButton(
     }
     val buttonTint = when (style) {
         MeloXGlassButtonStyle.Bordered -> tint
-        MeloXGlassButtonStyle.BorderedProminent -> MeloXSystemColors.Red
+        MeloXGlassButtonStyle.BorderedProminent -> MeloXBrandRed
         MeloXGlassButtonStyle.Plain -> Color.Transparent
         // Do not paint a full-strength red tint over the destructive surface;
         // the label is already red, which made "退出" disappear on the dialog.
@@ -124,14 +126,14 @@ fun MeloXGlassButton(
     }
     val buttonSurface = when {
         surfaceColor != Color.Unspecified -> surfaceColor
-        style == MeloXGlassButtonStyle.BorderedProminent -> MeloXSystemColors.Red.copy(alpha = 0.92f)
-        style == MeloXGlassButtonStyle.Destructive -> MeloXSystemColors.Red.copy(alpha = 0.12f)
+        style == MeloXGlassButtonStyle.BorderedProminent -> MeloXBrandRed.copy(alpha = 0.92f)
+        style == MeloXGlassButtonStyle.Destructive -> MeloXDestructiveRed.copy(alpha = 0.12f)
         style == MeloXGlassButtonStyle.Plain -> Color.Transparent
         else -> Color.Unspecified
     }
     val contentColor = when (style) {
         MeloXGlassButtonStyle.BorderedProminent -> Color.White
-        MeloXGlassButtonStyle.Destructive -> MeloXSystemColors.Red
+        MeloXGlassButtonStyle.Destructive -> MeloXDestructiveRed
         else -> MaterialTheme.colorScheme.onSurface
     }
     Row(
@@ -154,6 +156,7 @@ fun MeloXGlassButton(
             )
              .then(if (enabled && !MeloXSettingsRuntime.frostedGlassEnabled) interactiveHighlight.modifier else Modifier)
              .then(if (enabled && !MeloXSettingsRuntime.frostedGlassEnabled) interactiveHighlight.gestureModifier else Modifier)
+            .heightIn(min = 40.dp)
             .padding(contentPadding),
         horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically,
@@ -178,18 +181,25 @@ fun MeloXGlassIconButton(
         enabled = enabled,
         shape = CircleShape,
         contentPadding = PaddingValues(10.dp),
-        modifier = modifier.semantics {
+        modifier = modifier.sizeIn(minWidth = 40.dp, minHeight = 40.dp).semantics {
             this.contentDescription = contentDescription ?: symbol.sfSymbolName
         },
     ) {
         MeloXSymbolIcon(
             symbol = symbol,
             modifier = Modifier.size(24.dp),
-            color = if (selected) MeloXSystemColors.Red else MaterialTheme.colorScheme.onSurface,
-            variant = if (selected) MeloXSymbolVariant.Fill else MeloXSymbolVariant.Regular,
+            color = if (selected) MeloXBrandRed else MaterialTheme.colorScheme.onSurface,
+            variant = if (selected) MeloXSymbolVariant.Emphasized else MeloXSymbolVariant.Regular,
         )
     }
 }
+
+/**
+ * Label for a [MeloXGlassToggle] hosted in a list row: the row provides its
+ * title so the switch announces what it controls instead of a bare
+ * "switch, on/off". An explicit contentDescription on the toggle wins.
+ */
+val LocalMeloXToggleLabel = compositionLocalOf<String?> { null }
 
 /** Compact iOS-style switch used by settings and provider controls. */
 @Composable
@@ -198,7 +208,9 @@ fun MeloXGlassToggle(
     onCheckedChange: (Boolean) -> Unit,
     enabled: Boolean = true,
     modifier: Modifier = Modifier,
+    contentDescription: String? = null,
 ) {
+    val toggleLabel = contentDescription ?: LocalMeloXToggleLabel.current
     val dark = isMeloXDarkTheme()
     val accent = if (dark) Color(0xFF30D158) else Color(0xFF34C759)
     val track = if (dark) Color(0xFF787880).copy(alpha = 0.36f) else Color(0xFF787878).copy(alpha = 0.20f)
@@ -260,10 +272,11 @@ fun MeloXGlassToggle(
     Box(
         modifier = modifier
             .width(64.dp)
-            .height(28.dp)
+            .height(40.dp)
             .semantics {
                 role = Role.Switch
                 toggleableState = ToggleableState(checked)
+                toggleLabel?.let { this.contentDescription = it }
                 if (!enabled) disabled()
                 onClick {
                     if (enabled) onCheckedChange(!checked)
@@ -445,12 +458,12 @@ fun MeloXGlassToolbarButton(
         modifier = modifier,
         shape = MeloXShapes.capsule,
         style = if (selected) MeloXGlassButtonStyle.BorderedProminent else MeloXGlassButtonStyle.Bordered,
-                tint = if (selected) MeloXSystemColors.Red.copy(alpha = 0.22f) else Color.Unspecified,
+                tint = if (selected) MeloXBrandRed.copy(alpha = 0.22f) else Color.Unspecified,
         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
     ) {
         Text(
             text = title,
-            color = if (selected) MeloXSystemColors.Red else MaterialTheme.colorScheme.onSurface,
+            color = if (selected) MeloXBrandRed else MaterialTheme.colorScheme.onSurface,
             style = MaterialTheme.typography.labelLarge,
         )
     }
@@ -512,7 +525,7 @@ fun MeloXGlassSegmentedControl(
         val count = items.size.coerceAtLeast(1)
         val gap = 4.dp
         val segmentWidth = (maxWidth - gap * (count - 1)) / count
-        val segmentHeight = 36.dp
+        val segmentHeight = 40.dp
         val index = selectedIndex.coerceIn(0, count - 1)
         val lensMotion = if (MeloXSettingsRuntime.reduceMotion) snap<Dp>()
         else spring<Dp>(dampingRatio = 0.82f, stiffness = 380f)

@@ -38,7 +38,7 @@ class ResolverApiClientTest {
         val api = ResolverApiClient(client(200, { """{"url":"https://cdn.test/a.mp3"}""".toResponseBody("application/json".toMediaType()) }, requests), { now })
         repeat(3) { assertNotNull(api.resolve(settings, track, AudioQualityTier.High)) }
         assertEquals(1, requests.get())
-        now += 120_001
+        now += 600_001
         api.resolve(settings, track, AudioQualityTier.High)
         assertEquals(2, requests.get())
 
@@ -59,6 +59,16 @@ class ResolverApiClientTest {
         assertEquals(1, requests.get())
         now += 60_001
         api.resolve(settings, track, AudioQualityTier.High)
+        assertEquals(2, requests.get())
+    }
+
+    @Test fun singleTrack403DoesNotBanTheWholeResolverIdentity() {
+        var now = 10_000L
+        val requests = AtomicInteger()
+        val api = ResolverApiClient(client(403, { "{}".toResponseBody("application/json".toMediaType()) }, requests), { now })
+        // One rights-blocked track: the next track must still be attempted.
+        assertNull(api.resolve(settings, track, AudioQualityTier.High))
+        assertNull(api.resolve(settings, track.copy(id = MusicResourceId(MusicSource.Netease, "456")), AudioQualityTier.High))
         assertEquals(2, requests.get())
     }
 

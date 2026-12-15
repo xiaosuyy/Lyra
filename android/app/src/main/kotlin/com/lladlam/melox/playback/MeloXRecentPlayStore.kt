@@ -83,7 +83,11 @@ internal object MeloXRecentPlayStore {
      * 只按 mediaId 去重会显示两遍；这里按歌曲身份合并，保留 playedAtMs 更新的记录。
      */
     fun dedupedEntries(context: Context): List<Entry> {
-        val entries = read(context.applicationContext)
+        val tombstones = readTombstones(context.applicationContext)
+        val entries = read(context.applicationContext).filter { entry ->
+            val deletedAt = lyraKeyOf(entry)?.let(tombstones::get)
+            deletedAt == null || entry.playedAtMs > deletedAt
+        }
         if (entries.size <= 1) return entries
         val best = LinkedHashMap<String, Entry>()
         entries.forEach { entry ->
@@ -99,6 +103,37 @@ internal object MeloXRecentPlayStore {
     }
 
     /**
+     * Display merge with a server-side recent list (e.g. NetEase recent):
+     * local delete tombstones win, same logical song dedupes to the newest.
+     * UI must use this instead of concatenating lists, otherwise a deleted
+     * entry immediately reappears from the server copy.
+     */
+    fun mergedDisplayEntries(context: Context, serverEntries: List<Entry>): List<Entry> {
+        val tombstones = readTombstones(context.applicationContext)
+        val best = LinkedHashMap<String, Entry>()
+        (read(context.applicationContext) + serverEntries).forEach { entry ->
+            val deletedAt = lyraKeyOf(entry)?.let(tombstones::get)
+            if (deletedAt != null && entry.playedAtMs <= deletedAt) return@forEach
+            val key = TrackDedupe.songKey(
+                entry.title,
+                entry.artist,
+                entry.durationMs.takeIf { it > 0L },
+            )
+            val current = best[key]
+            if (current == null || entry.playedAtMs > current.playedAtMs) best[key] = entry
+        }
+        return best.values.sortedByDescending { it.playedAtMs }
+    }
+
+    /** Account switch (replace/clear): drop entries + tombstones. */
+    @Synchronized
+    fun clearForAccountChange(context: Context) {
+        val app = context.applicationContext
+        prefs(app).edit().putString(KeyEntries, "[]").putString(KeyTombstones, "{}").apply()
+        revisionState.intValue++
+    }
+
+    /**
      * WebDAV 同步恢复。`incoming` 是合并后的**全量**清单：
      *  - 远端/合并结果按 mediaId 并入本地，同一首歌取 playedAt 较新的一条；
      *  - 墓碑（删除时间晚于播放）过滤掉——重播晚于删除则复活；
@@ -109,34 +144,46 @@ internal object MeloXRecentPlayStore {
      */
     @Synchronized
     fun restore(context: Context, incoming: List<Entry>): Int {
-        if (incoming.isEmpty()) return 0
         val app = context.applicationContext
         val tombstones = readTombstones(app)
         val current = read(app)
-        val byId = current.associateBy { it.mediaId }.toMutableMap()
+        // Authoritative for syncable entries: the merged list is the union, so
+        // a syncable local entry missing from it was deleted (tombstone) or
+        // truncated past MaxEntries — keeping it creates zombie history that
+        // re-uploads forever. Non-syncable entries (local files) are kept.
+        // An empty merged list therefore clears syncable zombies too.
+        val byId = current
+            .filter { lyraKeyOf(it) == null }
+            .associateBy { it.mediaId }
+            .toMutableMap()
         var added = 0
+        var changed = byId.size != current.size
         incoming.forEach { remote ->
             val lyraKey = lyraKeyOf(remote)
             val deletedAt = lyraKey?.let(tombstones::get)
             if (deletedAt != null && remote.playedAtMs <= deletedAt) return@forEach
-            val existing = byId[remote.mediaId]
-            if (existing == null || remote.playedAtMs > existing.playedAtMs) {
-                byId[remote.mediaId] = remote
-                if (existing == null) added++
-            }
+            val existing = current.firstOrNull { it.mediaId == remote.mediaId }
+                ?: byId[remote.mediaId]
+            if (existing == null) added++
+            // Always take the merged entry so playedAt/resume updates persist
+            // even when the entry already existed locally.
+            if (byId[remote.mediaId] != remote) changed = true
+            byId[remote.mediaId] = remote
         }
-        var removed = 0
-        byId.values.toList().forEach { entry ->
-            if (incoming.none { it.mediaId == entry.mediaId }) {
-                val deletedAt = lyraKeyOf(entry)?.let(tombstones::get)
-                if (deletedAt != null && entry.playedAtMs <= deletedAt) {
-                    byId.remove(entry.mediaId)
-                    removed++
-                }
-            }
+        // Dedupe same logical song under different mediaIds, newest wins.
+        val deduped = LinkedHashMap<String, Entry>()
+        byId.values.forEach { entry ->
+            val key = TrackDedupe.songKey(
+                entry.title,
+                entry.artist,
+                entry.durationMs.takeIf { it > 0L },
+            )
+            val existing = deduped[key]
+            if (existing == null || entry.playedAtMs > existing.playedAtMs) deduped[key] = entry
         }
-        if (added == 0 && removed == 0 && byId.size == current.size) return 0
-        write(app, byId.values.sortedByDescending { it.playedAtMs }.take(MaxEntries))
+        val result = deduped.values.sortedByDescending { it.playedAtMs }.take(MaxEntries)
+        if (!changed && result == current) return 0
+        write(app, result)
         revisionState.intValue++
         return added
     }
@@ -182,10 +229,105 @@ internal object MeloXRecentPlayStore {
             // be reopened from the recent list, so don't keep it.
             return
         }
-        val updated = (listOf(entry) + read(app).filterNot { it.mediaId == item.mediaId })
-            .take(MaxEntries)
+        val logicalKey = TrackDedupe.songKey(
+            entry.title,
+            entry.artist,
+            entry.durationMs.takeIf { it > 0L },
+        )
+        val updated = (listOf(entry) + read(app).filterNot {
+            it.mediaId == item.mediaId ||
+                TrackDedupe.songKey(it.title, it.artist, it.durationMs.takeIf { d -> d > 0L }) == logicalKey
+        }).take(MaxEntries)
         write(app, updated)
         revisionState.intValue++
+        // History changed: mark dirty for the next sync without scheduling a
+        // quick sync on every single play.
+        runCatching {
+            com.lladlam.melox.core.sync.webdav.WebDavSyncManager.get(app).markSyncDirtyOnly()
+        }
+    }
+
+    /**
+     * Records a play start without a MediaItem (DLNA cast, reporter-side
+     * start write). Same dedupe/tombstone semantics as [record]: a fresh
+     * play after a delete resurrects the entry via its newer playedAt.
+     * An existing entry's standardJson is preserved when the new write
+     * does not carry one, so plugin tracks stay reconstructable.
+     */
+    @Synchronized
+    fun recordEntry(
+        context: Context,
+        mediaId: String,
+        sourceValue: String?,
+        resourceId: String?,
+        title: String,
+        artist: String,
+        album: String,
+        artworkUrl: String?,
+        durationMs: Long,
+        resumePositionMs: Long = 0L,
+        playedAtMs: Long = System.currentTimeMillis(),
+    ) {
+        if (mediaId.isBlank() || title.isBlank()) return
+        if (sourceValue == null && resourceId == null) return
+        val app = context.applicationContext
+        val current = read(app)
+        val logicalKey = TrackDedupe.songKey(
+            title, artist, durationMs.takeIf { it > 0L },
+        )
+        val existing = current.firstOrNull {
+            it.mediaId == mediaId ||
+                TrackDedupe.songKey(it.title, it.artist, it.durationMs.takeIf { d -> d > 0L }) == logicalKey
+        }
+        val entry = Entry(
+            mediaId = mediaId,
+            sourceValue = sourceValue ?: existing?.sourceValue,
+            resourceId = resourceId ?: existing?.resourceId,
+            title = title,
+            artist = artist.ifBlank { existing?.artist.orEmpty() },
+            album = album.ifBlank { existing?.album.orEmpty() },
+            artworkUrl = artworkUrl?.takeIf(String::isNotBlank) ?: existing?.artworkUrl,
+            durationMs = durationMs.takeIf { it > 0L } ?: existing?.durationMs ?: 0L,
+            standardJson = existing?.standardJson,
+            playedAtMs = playedAtMs,
+            resumePositionMs = resumePositionMs.coerceAtLeast(0L),
+        )
+        val updated = (listOf(entry) + current.filterNot {
+            it.mediaId == mediaId ||
+                TrackDedupe.songKey(it.title, it.artist, it.durationMs.takeIf { d -> d > 0L }) == logicalKey
+        }).take(MaxEntries)
+        write(app, updated)
+        revisionState.intValue++
+        runCatching {
+            com.lladlam.melox.core.sync.webdav.WebDavSyncManager.get(app).markSyncDirtyOnly()
+        }
+    }
+
+    /**
+     * Updates only the resume position (and playedAt, so sync merge keeps
+     * the freshest progress) of an existing entry. Called on a throttle
+     * from progress samples so resume never lags a whole threshold behind
+     * the actual position. No revision bump: the list itself did not
+     * change shape.
+     */
+    @Synchronized
+    fun updateResumePosition(context: Context, mediaId: String, resumePositionMs: Long) {
+        if (mediaId.isBlank() || resumePositionMs < 0L) return
+        val app = context.applicationContext
+        val current = read(app)
+        val index = current.indexOfFirst { it.mediaId == mediaId }
+        if (index < 0) return
+        val existing = current[index]
+        if (existing.resumePositionMs == resumePositionMs) return
+        val updated = current.toMutableList()
+        updated[index] = existing.copy(
+            resumePositionMs = resumePositionMs,
+            playedAtMs = maxOf(existing.playedAtMs, System.currentTimeMillis()),
+        )
+        write(app, updated)
+        runCatching {
+            com.lladlam.melox.core.sync.webdav.WebDavSyncManager.get(app).markSyncDirtyOnly()
+        }
     }
 
     /** 手动删除一条最近播放（记墓碑，同步后另一台设备也会删掉同一条）。 */
@@ -193,24 +335,62 @@ internal object MeloXRecentPlayStore {
     fun remove(context: Context, entry: Entry) {
         val app = context.applicationContext
         val current = read(app)
-        if (current.none { it.mediaId == entry.mediaId }) return
-        write(app, current.filterNot { it.mediaId == entry.mediaId })
-        val lyraKey = WebDavLyraCodec.entryLyraKey(entry) ?: return
-        val tombstones = readTombstones(app).toMutableMap()
-        tombstones[lyraKey] = System.currentTimeMillis()
-        writeTombstones(app, tombstones)
+        val logicalKey = TrackDedupe.songKey(
+            entry.title,
+            entry.artist,
+            entry.durationMs.takeIf { it > 0L },
+        )
+        val variants = current.filter {
+            it.mediaId == entry.mediaId ||
+                TrackDedupe.songKey(it.title, it.artist, it.durationMs.takeIf { d -> d > 0L }) == logicalKey
+        }
+        if (variants.isEmpty()) return
+        val variantIds = variants.mapTo(HashSet()) { it.mediaId }
+        write(app, current.filterNot { it.mediaId in variantIds })
+        val now = System.currentTimeMillis()
+        val records = readTombstoneRecords(app).toMutableMap()
+        (variants + entry).forEach { variant ->
+            lyraKeyOf(variant)?.let { key ->
+                records[key] = TombstoneRecord(now, records[key]?.deviceId.orEmpty())
+            }
+        }
+        if (records.isNotEmpty()) writeTombstoneRecords(app, records)
         revisionState.intValue++
+        runCatching {
+            com.lladlam.melox.core.sync.webdav.WebDavSyncManager.get(app).markLocalDataChanged()
+        }
     }
 
     /** 删除墓碑：mediaId → 删除时间（毫秒）。 */
     fun tombstones(context: Context): Map<String, Long> = readTombstones(context.applicationContext)
 
     fun restoreTombstones(context: Context, incoming: Map<String, Long>) {
+        restoreTombstoneRecords(
+            context,
+            incoming.mapValues { (_, at) -> TombstoneRecord(at, "") },
+        )
+    }
+
+    data class TombstoneRecord(val deletedAt: Long, val deviceId: String)
+
+    /** Tombstones with the deleting device preserved (sync convergence). */
+    fun tombstoneRecords(context: Context): Map<String, TombstoneRecord> =
+        readTombstoneRecords(context.applicationContext)
+
+    fun restoreTombstoneRecords(context: Context, incoming: Map<String, TombstoneRecord>) {
         if (incoming.isEmpty()) return
         val app = context.applicationContext
-        val merged = readTombstones(app).toMutableMap()
-        incoming.forEach { (id, at) -> merged[id] = maxOf(merged[id] ?: 0L, at) }
-        writeTombstones(app, merged)
+        val merged = readTombstoneRecords(app).toMutableMap()
+        incoming.forEach { (id, record) ->
+            val existing = merged[id]
+            merged[id] = when {
+                existing == null -> record
+                record.deletedAt > existing.deletedAt -> record
+                record.deletedAt == existing.deletedAt && existing.deviceId.isBlank() -> record
+                else -> existing
+            }
+        }
+        writeTombstoneRecords(app, merged)
     }
 
     /**
@@ -219,18 +399,38 @@ internal object MeloXRecentPlayStore {
      */
     fun lyraKeyOf(entry: Entry): String? = WebDavLyraCodec.entryLyraKey(entry)
 
-    private fun readTombstones(context: Context): Map<String, Long> {
+    private fun readTombstones(context: Context): Map<String, Long> =
+        readTombstoneRecords(context).mapValues { it.value.deletedAt }
+
+    private fun readTombstoneRecords(context: Context): Map<String, TombstoneRecord> {
         val raw = prefs(context).getString(KeyTombstones, null) ?: return emptyMap()
         val value = runCatching { JSONObject(raw) }.getOrNull() ?: run {
             backupCorruptValue(context, KeyTombstones, raw)
             return emptyMap()
         }
-        return buildMap { value.keys().forEach { key -> put(key, value.optLong(key)) } }
+        return buildMap {
+            value.keys().forEach { key ->
+                val entry = value.optJSONObject(key)
+                if (entry != null) {
+                    put(key, TombstoneRecord(entry.optLong("deletedAt"), entry.optString("deviceId")))
+                } else {
+                    // Legacy format: bare deletedAt number.
+                    put(key, TombstoneRecord(value.optLong(key), ""))
+                }
+            }
+        }
     }
 
-    private fun writeTombstones(context: Context, tombstones: Map<String, Long>) {
+    private fun writeTombstoneRecords(context: Context, tombstones: Map<String, TombstoneRecord>) {
         val value = JSONObject()
-        tombstones.forEach { (id, at) -> value.put(id, at) }
+        tombstones.forEach { (id, record) ->
+            value.put(
+                id,
+                JSONObject()
+                    .put("deletedAt", record.deletedAt)
+                    .put("deviceId", record.deviceId),
+            )
+        }
         prefs(context).edit().putString(KeyTombstones, value.toString()).apply()
     }
 
@@ -288,10 +488,8 @@ internal object MeloXRecentPlayStore {
 
     private fun backupCorruptValue(context: Context, key: String, raw: String) {
         if (raw.isBlank()) return
-        val backupKey = "$key.corrupt_backup"
-        if (prefs(context).getString(backupKey, null) == null) {
-            prefs(context).edit().putString(backupKey, raw).apply()
-        }
+        // Always keep the latest corrupt payload, not only the first.
+        prefs(context).edit().putString("$key.corrupt_backup", raw).apply()
     }
 
     private fun prefs(context: Context) =

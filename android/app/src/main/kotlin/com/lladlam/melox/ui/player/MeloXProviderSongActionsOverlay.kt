@@ -1,5 +1,9 @@
 package com.lladlam.melox.ui.player
 
+import com.lladlam.melox.ui.meloXUserMessage
+
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+
 import android.content.Context
 import android.content.Intent
 import androidx.activity.compose.BackHandler
@@ -17,7 +21,6 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -30,14 +33,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -47,7 +46,6 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -58,7 +56,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
 import com.lladlam.melox.R
-import com.lladlam.melox.core.account.NeteaseSessionStore
 import com.lladlam.melox.core.music.model.MusicArtistRef
 import com.lladlam.melox.core.music.model.MusicPlaylistSummary
 import com.lladlam.melox.core.music.model.MusicResourceId
@@ -77,13 +74,14 @@ import com.lladlam.melox.core.music.provider.loadAllMusicPages
 import com.lladlam.melox.core.music.provider.MeloXLegacyUiBridge
 import com.lladlam.melox.playback.PlaybackCommands
 import com.lladlam.melox.core.network.MeloXSearchKind
-import com.lladlam.melox.core.provider.bilibili.BilibiliLyricOffsetStore
 import com.lladlam.melox.core.provider.local.LocalRecognitionCoordinator
 import com.lladlam.melox.core.download.MeloXProviderDownloadStore
-import com.lladlam.melox.ui.glass.MeloXActionIcon
-import com.lladlam.melox.ui.glass.MeloXGlassButton
-import com.lladlam.melox.ui.glass.MeloXGlassButtonStyle
-import com.lladlam.melox.ui.glass.MeloXGlassDialog
+import com.lladlam.melox.ui.glass.MeloXSymbolIcon
+import com.lladlam.melox.ui.glass.MeloXGlassConfirmDialog
+import com.lladlam.melox.ui.glass.MeloXGlassTextField
+import com.lladlam.melox.ui.glass.MeloXInlineMessage
+import com.lladlam.melox.ui.glass.MeloXInlineMessageText
+import com.lladlam.melox.ui.glass.MeloXUndoSnackbar
 import com.lladlam.melox.ui.glass.MeloXSymbol
 import com.lladlam.melox.ui.glass.MeloXQuickActionTile
 import com.lladlam.melox.ui.animation.meloXPanelEnter
@@ -125,20 +123,57 @@ internal fun MeloXProviderSongActionsOverlay(
     track: MusicTrack? = null,
     onEditPlaylistTrack: (() -> Unit)? = null,
 ) {
+    // Route by SOURCE: a NetEase track always gets the full NetEase menu and
+    // the NetEase download store, even if an entry point handed it here.
+    val neteaseNumericId = identity
+        .takeIf { it.sourceId.builtIn == MusicSource.Netease }
+        ?.value?.toLongOrNull()?.takeIf { it > 0L }
+    if (neteaseNumericId != null) {
+        MeloXSongActionsOverlay(
+            song = com.lladlam.melox.core.model.SearchSong(
+                id = neteaseNumericId,
+                name = track?.title ?: state?.title.orEmpty().ifBlank { "未知歌曲" },
+                artists = track?.artistText ?: state?.artist.orEmpty(),
+                album = track?.album?.name ?: state?.album.orEmpty(),
+                albumId = track?.album?.id?.value?.toLongOrNull(),
+                artworkUrl = track?.artworkUrl ?: state?.artworkUrl,
+                durationMs = track?.durationMs ?: state?.durationMs ?: 0L,
+                providerTrack = track,
+            ),
+            queue = emptyList(),
+            visible = visible,
+            onDismiss = onDismiss,
+            playbackState = state,
+            onNavigateSearch = onNavigateSearch,
+            onShowSkyline = onShowSkyline,
+            onEditPlaylistTrack = onEditPlaylistTrack,
+        )
+        return
+    }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val registry = remember(context) { MeloXMusicProviders.create(context) }
-    val generation by registry.changes.collectAsState()
+    val generation by registry.changes.collectAsStateWithLifecycle()
     val provider = remember(identity.sourceId, generation) { registry[identity.sourceId] }
     val favoriteCapability = (provider as? FavoriteCapability)?.takeIf {
         identity.sourceId.builtIn != null || provider.supports(com.lladlam.melox.core.music.provider.MusicCapability.Favorites)
     }
+    // Download gate is the declared capability, for built-ins too: Spotify
+    // implements DownloadCapability only to refuse (no Download in its
+    // capability set), and the old built-in bypass offered a download that
+    // then cross-source substituted audio under a Spotify label.
     val downloadCapability = (provider as? DownloadCapability)?.takeIf {
-        identity.sourceId.builtIn != null || provider.supports(com.lladlam.melox.core.music.provider.MusicCapability.Download)
+        provider.supports(com.lladlam.melox.core.music.provider.MusicCapability.Download)
     }
-    // 没有原生下载接口的音源（QQ / 酷狗 / 酷我 / 汽水 / B站 / Jellyfin）直接用播放解析
-    // 的地址下载 —— 播的是哪个音源，下下来的就是哪个音源；本地歌曲本身已是文件，不再提供。
-    val playbackCapability = provider as? PlaybackCapability
+    // Playback-resolution download only for providers with no download
+    // interface at all that are known to allow it (Qishui). Providers that
+    // implement DownloadCapability without declaring Download (Spotify),
+    // preview-only sources (Apple Music) and plugins without the Download
+    // capability must not be offered a download via the playback path.
+    val playbackCapability = (provider as? PlaybackCapability)?.takeIf {
+        provider !is DownloadCapability &&
+            identity.sourceId.builtIn == MusicSource.Qishui
+    }
     val canDownload = identity.sourceId.builtIn != MusicSource.Local &&
         (downloadCapability != null || playbackCapability != null)
     val downloadStore = remember { MeloXProviderDownloadStore.get(context) }
@@ -184,20 +219,27 @@ internal fun MeloXProviderSongActionsOverlay(
     var showCreatePlaylist by remember(identity, visible, page) { mutableStateOf(false) }
     var newPlaylistName by androidx.compose.runtime.saveable.rememberSaveable(identity, visible, page) { mutableStateOf("") }
     var playlistsLoading by remember(identity) { mutableStateOf(false) }
+    var playlistsFailed by remember(identity) { mutableStateOf(false) }
+    var localPlaylistContains by remember(identity) { mutableStateOf<Set<String>>(emptySet()) }
+    var addedPlaylistKeys by remember(identity) { mutableStateOf<Set<String>>(emptySet()) }
+    var showDeleteDownloadConfirm by remember(identity, visible) { mutableStateOf(false) }
     var playlistWriteWorking by remember(identity) { mutableStateOf(false) }
     var actionStatus by remember(identity) { mutableStateOf<String?>(null) }
     var actionError by remember(identity) { mutableStateOf<String?>(null) }
     var recognitionWorking by remember(identity) { mutableStateOf(false) }
     var nativeFavoriteOpen by remember(identity, visible) { mutableStateOf(false) }
     var shareData by remember(identity, visible) { mutableStateOf<MusicShareData?>(null) }
-    if (nativeFavoriteOpen && provider is com.lladlam.melox.core.plugin.PluginMusicProvider && favoriteCapability != null) {
-        com.lladlam.melox.ui.search.PluginFavoriteDialog(provider, actionTrack) { nativeFavoriteOpen = false }
+    if (provider is com.lladlam.melox.core.plugin.PluginMusicProvider && favoriteCapability != null) {
+        com.lladlam.melox.ui.search.PluginFavoriteDialog(
+            provider, actionTrack,
+            dismiss = { nativeFavoriteOpen = false },
+            visible = nativeFavoriteOpen,
+        )
     }
     val downloaded = downloadStore.isDownloaded(identity)
     val downloading = downloadStore.isDownloading(identity)
-    val bilibiliOffsetState = if (identity.sourceId.builtIn == MusicSource.Bilibili) {
-        BilibiliLyricOffsetStore.state(context, identity.value)
-    } else null
+    // Per-track lyric offset is available for every source now.
+    val bilibiliOffsetState = LyricOffsetStore.state(context, identity)
 
     LaunchedEffect(identity, visible, unifiedFavoritesEnabled, unifiedFavoritesRevision) {
         if (visible && unifiedFavoritesEnabled) {
@@ -210,15 +252,63 @@ internal fun MeloXProviderSongActionsOverlay(
         }
     }
 
-    BackHandler(enabled = visible) {
-        if (page == ProviderSongActionPage.Main) onDismiss() else page = ProviderSongActionPage.Main
+    suspend fun loadPlaylists() {
+        playlistsLoading = true
+        playlistsFailed = false
+        actionStatus = null
+        actionError = null
+        val localProvider = localPlaylistProvider
+        runCatching {
+            withContext(Dispatchers.IO) {
+                if (localProvider != null) {
+                    val playlists = loadAllMusicPages(key = { it.id }) { p ->
+                        localProvider.writablePlaylists(page = p, pageSize = 50)
+                    }
+                    val contains = playlists.filter { playlist ->
+                        runCatching {
+                            localProvider.playlistDetail(playlist, page = 1, pageSize = 1_000)
+                                .tracks.any { it.id == actionTrack.id }
+                        }.getOrDefault(false)
+                    }.map { it.id.value }.toSet()
+                    playlists to contains
+                } else {
+                    emptyList<MusicPlaylistSummary>() to emptySet()
+                }
+            }
+        }.onSuccess { (playlists, contains) ->
+            localPlaylists = playlists
+            localPlaylistContains = contains
+        }.onFailure { failure ->
+            localPlaylists = emptyList()
+            playlistsFailed = true
+            actionError = failure.meloXUserMessage(context.getString(R.string.player_writable_playlists_failed))
+        }
+        val providerCapability = playlistWriteCapability
+        if (providerCapability != null && providerLoggedIn) {
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    loadAllMusicPages(key = { it.id }) { p ->
+                        providerCapability.writablePlaylists(page = p, pageSize = 50)
+                    }
+                }
+            }.onSuccess { playlists ->
+                writablePlaylists = playlists
+            }.onFailure { failure ->
+                writablePlaylists = emptyList()
+                playlistsFailed = true
+                actionError = failure.meloXUserMessage(context.getString(R.string.player_writable_playlists_failed))
+            }
+        } else {
+            writablePlaylists = emptyList()
+        }
+        playlistsLoading = false
     }
 
-    // 海报预览替换操作面板，关闭预览后才真正收起整个弹窗。
+    // 海报预览替换操作面板；取消/完成分享只收起预览，回到操作面板，
+    // 不再连操作层一起关。
     shareData?.let { data ->
         MusicSharePreviewDialog(data) {
             shareData = null
-            onDismiss()
         }
     }
 
@@ -230,6 +320,16 @@ internal fun MeloXProviderSongActionsOverlay(
             max = with(LocalConfiguration.current) { screenHeightDp.dp * 0.86f },
         ),
     ) {
+        // 系统返回先回主页、主页才收起整层。必须注册在 sheet 的 Dialog
+        // 窗口内，Activity 窗口的 BackHandler 收不到 Dialog 的返回。
+        // scrim 点按/下滑仍直接收起整层。
+        BackHandler {
+            if (page == ProviderSongActionPage.Main) {
+                onDismiss()
+            } else {
+                page = ProviderSongActionPage.Main
+            }
+        }
         AnimatedContent(
                     targetState = page,
                     transitionSpec = {
@@ -277,21 +377,49 @@ internal fun MeloXProviderSongActionsOverlay(
                                     if (canDownload) {
                                         MeloXQuickActionTile(
                                             label = when {
-                                                downloadStore.downloads.any { it.track.id == identity } -> stringResource(R.string.player_delete_download)
-                                                else -> {
+                                                downloadStore.isDownloaded(identity) -> stringResource(R.string.player_delete_download)
+                                                downloadStore.isDownloading(identity) -> {
                                                     val p = downloadStore.downloadProgress["${identity.sourceId.value}:${identity.value}"]
                                                     when {
-                                                        p != null && p >= 0f -> "下载中 ${(p * 100).toInt()}%"
-                                                        downloadStore.isDownloading(identity) -> stringResource(R.string.player_downloading)
-                                                        else -> stringResource(R.string.player_download_local)
+                                                        // -1f = unknown total; never a fake 0%.
+                                                        p != null && p > 0f -> "下载中 ${(p * 100).toInt()}%"
+                                                        else -> stringResource(R.string.player_downloading)
                                                     }
                                                 }
+                                                else -> stringResource(R.string.player_download_local)
                                             },
-                                            symbol = if (downloadStore.downloads.any { it.track.id == identity }) MeloXSymbol.Trash else MeloXSymbol.Download,
+                                            symbol = if (downloadStore.isDownloaded(identity)) MeloXSymbol.Trash else MeloXSymbol.Download,
                                             onClick = {
-                                                if (downloadStore.downloads.any { it.track.id == identity }) downloadStore.remove(identity) else {
-                                                    downloadStore.start(actionTrack)
-                                                    actionStatus = context.getString(R.string.player_download_queued, identity.sourceId.displayName)
+                                                when {
+                                                    // Downloading: progress/cancel, never a
+                                                    // re-start with a fake "queued" message.
+                                                    downloadStore.isDownloading(identity) -> {
+                                                        // Reversible: cancel now, undo restarts.
+                                                        downloadStore.cancel(identity)
+                                                        actionStatus = null
+                                                        MeloXUndoSnackbar.show(
+                                                            "已取消下载「${actionTrack.title}」",
+                                                        ) {
+                                                            downloadStore.start(actionTrack)
+                                                        }
+                                                    }
+                                                    downloadStore.isDownloaded(identity) ->
+                                                        showDeleteDownloadConfirm = true
+                                                    else -> {
+                                                        actionError = null
+                                                        downloadStore.start(actionTrack)
+                                                        actionStatus = if (downloadStore.isDownloading(identity)) {
+                                                            context.getString(R.string.player_download_queued, identity.sourceId.displayName)
+                                                        } else {
+                                                            null
+                                                        }
+                                                        if (!downloadStore.isDownloading(identity) &&
+                                                            !downloadStore.isDownloaded(identity)
+                                                        ) {
+                                                            actionError = downloadStore.errorFor(identity)
+                                                                ?: "下载未能开始，请重试"
+                                                        }
+                                                    }
                                                 }
                                             },
                                             modifier = Modifier.weight(1f),
@@ -302,69 +430,78 @@ internal fun MeloXProviderSongActionsOverlay(
                                         symbol = MeloXSymbol.AddToPlaylist,
                                         onClick = {
                                             page = ProviderSongActionPage.Playlists
-                                            playlistsLoading = true
-                                            actionStatus = null
-                                            actionError = null
-                                            scope.launch {
-                                                val localProvider = localPlaylistProvider
-                                                runCatching {
-                                                    withContext(Dispatchers.IO) {
-                                                        if (localProvider != null) {
-                                                            loadAllMusicPages(key = { it.id }) { p ->
-                                                                localProvider.writablePlaylists(page = p, pageSize = 50)
-                                                            }
-                                                        } else {
-                                                            emptyList()
-                                                        }
-                                                    }
-                                                }.onSuccess { playlists ->
-                                                    localPlaylists = playlists
-                                                }.onFailure { failure ->
-                                                    localPlaylists = emptyList()
-                                                    actionError = failure.message ?: context.getString(R.string.player_writable_playlists_failed)
-                                                }
-                                                val providerCapability = playlistWriteCapability
-                                                if (providerCapability != null && providerLoggedIn) {
-                                                    runCatching {
-                                                        withContext(Dispatchers.IO) {
-                                                            loadAllMusicPages(key = { it.id }) { p ->
-                                                                providerCapability.writablePlaylists(page = p, pageSize = 50)
-                                                            }
-                                                        }
-                                                    }.onSuccess { playlists ->
-                                                        writablePlaylists = playlists
-                                                        if (playlists.isEmpty() && localPlaylists.isEmpty()) {
-                                                            actionError = context.getString(R.string.player_no_user_playlists)
-                                                        }
-                                                    }.onFailure { failure ->
-                                                        writablePlaylists = emptyList()
-                                                        actionError = failure.message ?: context.getString(R.string.player_writable_playlists_failed)
-                                                    }
-                                                } else {
-                                                    writablePlaylists = emptyList()
-                                                }
-                                                playlistsLoading = false
-                                            }
+                                            scope.launch { loadPlaylists() }
                                         },
                                         modifier = Modifier.weight(1f),
                                     )
                                 }
                                 // 下载中实时进度条（B站 / QQ 等三方音源，播哪个下哪个）。
+                                // Unknown total (-1f) renders indeterminate.
                                 val providerProgressNow = downloadStore.downloadProgress["${identity.sourceId.value}:${identity.value}"]
-                                if (providerProgressNow != null && providerProgressNow >= 0f && downloadStore.isDownloading(identity)) {
+                                if (downloadStore.isDownloading(identity)) {
                                     Column(Modifier.fillMaxWidth().padding(bottom = 10.dp)) {
-                                        LinearProgressIndicator(
-                                            progress = { providerProgressNow },
-                                            modifier = Modifier.fillMaxWidth().height(4.dp),
+                                        Text(
+                                            when {
+                                                providerProgressNow != null && providerProgressNow > 0f ->
+                                                    "下载中 ${(providerProgressNow * 100).toInt()}%"
+                                                providerProgressNow != null && providerProgressNow < 0f ->
+                                                    "下载中（总大小未知）"
+                                                else -> "下载中…"
+                                            },
+                                            fontSize = 12.sp,
+                                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
+                                            modifier = Modifier.padding(bottom = 4.dp),
                                         )
+                                        if (providerProgressNow != null && providerProgressNow >= 0f) {
+                                            LinearProgressIndicator(
+                                                progress = { providerProgressNow.coerceIn(0f, 1f) },
+                                                modifier = Modifier.fillMaxWidth().height(4.dp),
+                                            )
+                                        } else {
+                                            LinearProgressIndicator(
+                                                modifier = Modifier.fillMaxWidth().height(4.dp),
+                                            )
+                                        }
                                     }
+                                }
+                                // Download errors surface with a retry entry.
+                                val downloadErrorNow = downloadStore.errorFor(identity)
+                                if (downloadErrorNow != null && !downloadStore.isDownloading(identity)) {
+                                    MeloXInlineMessageText(
+                                        MeloXInlineMessage.error("下载失败：$downloadErrorNow"),
+                                        fontSizeSp = 12,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                    )
+                                    ProviderActionItem("重试下载", MeloXSymbol.Refresh) {
+                                        actionError = null
+                                        downloadStore.retry(identity)
+                                        actionStatus = if (downloadStore.isDownloading(identity)) {
+                                            context.getString(R.string.player_download_queued, identity.sourceId.displayName)
+                                        } else {
+                                            null
+                                        }
+                                    }
+                                }
+                                if (showDeleteDownloadConfirm) {
+                                    MeloXGlassConfirmDialog(
+                                        title = "删除这首歌的下载？",
+                                        body = "${actionTrack.title}\n本地文件将一并删除，此操作不可撤销。",
+                                        confirmLabel = "删除",
+                                        destructive = true,
+                                        onConfirm = {
+                                            downloadStore.remove(identity)
+                                            actionStatus = "已删除下载"
+                                            showDeleteDownloadConfirm = false
+                                        },
+                                        onDismiss = { showDeleteDownloadConfirm = false },
+                                    )
                                 }
                                 // ★ 平板双栏专属：⋯ 里补一条进「天际歌词」的通道（2026-10-07）。
                                 //   放**第一条**（与 `MeloXSongActionsOverlay` 同位置）—— 它切的是
                                 //   "整屏呈现方式"，与下面那一串歌曲操作不是一类。`onShowSkyline`
                                 //   为 null（手机 / 竖屏）时整行不渲染，旧菜单逐像素不变。
                                 onShowSkyline?.let { openSkyline ->
-                                    ProviderActionItem(stringResource(R.string.player_skyline_lyrics), "☰") {
+                                    ProviderActionItem(stringResource(R.string.player_skyline_lyrics), MeloXSymbol.Lyrics) {
                                         openSkyline()
                                         onDismiss()
                                     }
@@ -372,7 +509,7 @@ internal fun MeloXProviderSongActionsOverlay(
                                 if (identity.sourceId.builtIn == MusicSource.Local) {
                                     ProviderActionItem(
                                         title = if (recognitionWorking) stringResource(R.string.player_recognizing) else stringResource(R.string.player_recognize),
-                                        symbol = "⌁",
+                                        symbol = MeloXSymbol.Microphone,
                                         enabled = !recognitionWorking,
                                     ) {
                                         recognitionWorking = true
@@ -387,90 +524,135 @@ internal fun MeloXProviderSongActionsOverlay(
                                                 } ?: context.getString(R.string.player_no_match)
                                                 onLocalMetadataChanged()
                                             }.onFailure {
-                                                actionError = it.message ?: context.getString(R.string.player_recognize_failed)
+                                                actionError = it.meloXUserMessage(context.getString(R.string.player_recognize_failed))
                                             }
                                             recognitionWorking = false
                                         }
                                     }
                                 }
-                                if (favoriteCapability != null || unifiedFavoritesEnabled) {
-                                    if (provider is com.lladlam.melox.core.plugin.PluginMusicProvider) {
-                                        if (favoriteCapability != null) ProviderActionItem("音源收藏状态", "♡") { nativeFavoriteOpen = true }
+                                // Favorite row always present. Modes:
+                                //  - unified on: facade (local + NetEase mirror outbox)
+                                //  - unified off + state capability: platform state/write
+                                //  - unified off + write-only capability: honest
+                                //    "状态未知" until our own write establishes state
+                                //  - unified off + no capability / not logged in:
+                                //    explicit local-favorites fallback (toggleable)
+                                run {
+                                    val useLocalFallback = !unifiedFavoritesEnabled &&
+                                        (favoriteCapability == null || !providerLoggedIn)
+                                    val localFavoriteState = if (useLocalFallback) {
+                                        MeloXUnifiedFavorites.contains(context, actionTrack)
+                                    } else {
+                                        null
+                                    }
+                                    if (provider is com.lladlam.melox.core.plugin.PluginMusicProvider &&
+                                        favoriteCapability != null
+                                    ) {
+                                        ProviderActionItem("音源收藏状态", MeloXSymbol.Heart) { nativeFavoriteOpen = true }
                                     }
                                     ProviderActionItem(
                                         title = when {
-                                            !unifiedFavoritesEnabled && !providerLoggedIn ->
-                                                stringResource(R.string.player_login_for_favorites, identity.sourceId.displayName)
                                             favoriteWorking -> stringResource(R.string.player_updating_favorites)
+                                            useLocalFallback && localFavoriteState == true ->
+                                                "取消收藏（本地「我喜欢」）"
+                                            useLocalFallback && favoriteCapability != null && !providerLoggedIn ->
+                                                "收藏到本地「我喜欢」（未登录${identity.sourceId.displayName}）"
+                                            useLocalFallback -> "收藏到本地「我喜欢」"
                                             favoriteKnownState == true -> stringResource(R.string.player_remove_favorite)
-                                            else -> stringResource(R.string.player_add_favorite)
+                                            favoriteKnownState == false -> stringResource(R.string.player_add_favorite)
+                                            else -> "收藏到${identity.sourceId.displayName}（状态未知）"
                                         },
-                                        symbol = if (favoriteKnownState == true) "♥" else "♡",
-                                        enabled = (unifiedFavoritesEnabled || providerLoggedIn) && !favoriteWorking,
+                                        symbol = MeloXSymbol.Heart,
+                                        enabled = !favoriteWorking,
                                     ) {
-                                        val targetFavorite = favoriteKnownState != true
-                                        if (unifiedFavoritesEnabled) {
-                                            favoriteKnownState = MeloXUnifiedFavorites.toggle(context, actionTrack)
-                                            favoriteWorking = true
-                                            actionError = null
-                                            // Mirror into the owning provider as well. NetEase's
-                                            // library refresh reads /api/song/like/get, so a
-                                            // local-only write disappeared on the next refresh.
-                                            scope.launch {
-                                                runCatching {
-                                                    if (identity.sourceId.builtIn == MusicSource.Netease) {
-                                                        com.lladlam.melox.core.network.NeteaseMusicOperationsClient(
-                                                            cookieProvider = { NeteaseSessionStore.readCookie(context) },
-                                                        ).setSongLiked(identity.value.toLong(), targetFavorite)
-                                                    }
-                                                }
-                                                favoriteWorking = false
-                                            }
-                                            actionStatus = if (favoriteKnownState == true) {
-                                                context.getString(R.string.player_added_favorite, "Lyra「我喜欢」")
-                                            } else {
-                                                context.getString(R.string.player_removed_favorite, "Lyra「我喜欢」")
-                                            }
-                                            return@ProviderActionItem
-                                        }
-                                        val capability = favoriteCapability ?: return@ProviderActionItem
+                                        if (favoriteWorking) return@ProviderActionItem
                                         favoriteWorking = true
                                         actionStatus = null
                                         actionError = null
                                         scope.launch {
-                                            runCatching {
-                                                capability.setFavorite(actionTrack, targetFavorite)
-                                            }.onSuccess {
-                                                favoriteKnownState = targetFavorite
-                                                actionStatus = if (targetFavorite) {
-                                                    context.getString(R.string.player_added_favorite, identity.sourceId.displayName)
-                                                } else {
-                                                    context.getString(R.string.player_removed_favorite, identity.sourceId.displayName)
+                                            try {
+                                                when {
+                                                    unifiedFavoritesEnabled || useLocalFallback -> {
+                                                        // Desired state read fresh from the
+                                                        // store; UI shows the write result.
+                                                        val pendingBefore = MeloXUnifiedFavorites
+                                                            .pendingMirrorEntries(context)
+                                                            .map { it.songId to it.liked }.toSet()
+                                                        val desired = !MeloXUnifiedFavorites
+                                                            .contains(context, actionTrack)
+                                                        val result = MeloXUnifiedFavorites.setFavorite(
+                                                            context,
+                                                            actionTrack,
+                                                            desired,
+                                                        )
+                                                        favoriteKnownState = result
+                                                        MeloXUnifiedFavorites.flushMirrorOutbox(context)
+                                                        val mirrorPending = MeloXUnifiedFavorites
+                                                            .pendingMirrorEntries(context)
+                                                            .any { (it.songId to it.liked) !in pendingBefore }
+                                                        actionStatus = when {
+                                                            mirrorPending && result ->
+                                                                "已收藏，同步到网易云待重试"
+                                                            mirrorPending ->
+                                                                "已取消收藏，同步到网易云待重试"
+                                                            result ->
+                                                                context.getString(R.string.player_added_favorite, "Lyra「我喜欢」")
+                                                            else ->
+                                                                context.getString(R.string.player_removed_favorite, "Lyra「我喜欢」")
+                                                        }
+                                                    }
+                                                    else -> {
+                                                        val capability = favoriteCapability
+                                                            ?: error("当前音源不支持收藏")
+                                                        // State capability: re-query so the
+                                                        // desired state never comes from a
+                                                        // stale snapshot. Write-only: unknown
+                                                        // state first writes favorite=true
+                                                        // (idempotent), after which our own
+                                                        // write makes the state known and
+                                                        // unfavorite becomes possible.
+                                                        val current = if (capability is com.lladlam.melox.core.music.provider.FavoriteStateCapability) {
+                                                            capability.isFavorite(actionTrack)
+                                                        } else {
+                                                            favoriteKnownState
+                                                        }
+                                                        val desired = current != true
+                                                        capability.setFavorite(actionTrack, desired)
+                                                        favoriteKnownState = desired
+                                                        actionStatus = if (desired) {
+                                                            context.getString(R.string.player_added_favorite, identity.sourceId.displayName)
+                                                        } else {
+                                                            context.getString(R.string.player_removed_favorite, identity.sourceId.displayName)
+                                                        }
+                                                    }
                                                 }
-                                            }.onFailure { failure ->
-                                                actionError = failure.message ?: context.getString(R.string.player_favorite_failed)
+                                            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                                                throw cancelled
+                                            } catch (failure: Exception) {
+                                                actionError = failure.message
+                                                    ?: context.getString(R.string.player_favorite_failed)
+                                            } finally {
+                                                favoriteWorking = false
                                             }
-                                            favoriteWorking = false
                                         }
                                     }
                                 }
-
-                                ProviderActionItem(stringResource(R.string.player_play_next), "▷") {
+                                ProviderActionItem(stringResource(R.string.player_play_next), MeloXSymbol.Next) {
                                     PlaybackCommands.playNext(context, MeloXLegacyUiBridge.track(actionTrack))
                                     onDismiss()
                                 }
-                                ProviderActionItem(stringResource(R.string.player_add_to_queue), "+") {
+                                ProviderActionItem(stringResource(R.string.player_add_to_queue), MeloXSymbol.Queue) {
                                     PlaybackCommands.addToQueue(context, MeloXLegacyUiBridge.track(actionTrack))
                                     onDismiss()
                                 }
-                                ProviderActionItem(stringResource(R.string.player_system_share), "↗") {
+                                ProviderActionItem(stringResource(R.string.player_system_share), MeloXSymbol.Share) {
                                     shareData = MusicShareManager.dataFor(actionTrack)
                                 }
                                 onEditPlaylistTrack?.let { edit ->
-                                    ProviderActionItem(stringResource(R.string.playlist_actions), "•••") { onDismiss(); edit() }
+                                    ProviderActionItem(stringResource(R.string.playlist_actions), MeloXSymbol.Ellipsis) { onDismiss(); edit() }
                                 }
                                 if (identity.sourceId.builtIn != MusicSource.Bilibili && !actionTrack.album?.name.isNullOrBlank() && onNavigateSearch != null) {
-                                    ProviderActionItem(stringResource(R.string.player_go_album, actionTrack.album!!.name), "▣") {
+                                    ProviderActionItem(stringResource(R.string.player_go_album, actionTrack.album!!.name), MeloXSymbol.MusicNote) {
                                         val target = actionTrack.album.name
                                         MeloXSearchLaunchBus.post(target, MeloXSearchKind.Albums)
                                         onDismiss()
@@ -478,7 +660,7 @@ internal fun MeloXProviderSongActionsOverlay(
                                     }
                                 }
                                 if (identity.sourceId.builtIn != MusicSource.Bilibili && actionTrack.artists.isNotEmpty() && onNavigateSearch != null) {
-                                    ProviderActionItem(stringResource(R.string.player_go_artist, actionTrack.artistText), "♬") {
+                                    ProviderActionItem(stringResource(R.string.player_go_artist, actionTrack.artistText), MeloXSymbol.Person) {
                                         val target = actionTrack.artists.first().name
                                         MeloXSearchLaunchBus.post(target, MeloXSearchKind.Artists)
                                         onDismiss()
@@ -490,17 +672,29 @@ internal fun MeloXProviderSongActionsOverlay(
 
                             ProviderSongActionPage.Sleep -> {
                                 listOf(15, 30, 45, 60, 90).forEach { minutes ->
-                                    ProviderActionItem(stringResource(R.string.player_sleep_minutes, minutes), "◷") {
+                                    ProviderActionItem(stringResource(R.string.player_sleep_minutes, minutes), MeloXSymbol.Clock) {
                                         state?.setSleepTimer(minutes)
                                         onDismiss()
                                     }
                                 }
+                                ProviderActionItem("播完本曲后暂停", MeloXSymbol.Clock) {
+                                    state?.setSleepTimerEndOfTrack()
+                                    onDismiss()
+                                }
+                                if (state != null && state.sleepTimerEndOfTrack) {
+                                    ProviderActionItem("已设置：播完本曲后暂停", MeloXSymbol.Clock, enabled = false) {}
+                                    ProviderActionItem(stringResource(R.string.player_cancel_sleep), MeloXSymbol.Xmark) {
+                                        state.cancelSleepTimer()
+                                        onDismiss()
+                                    }
+                                }
                                 if (state != null && state.sleepTimerEndRealtimeMs > 0L) {
-                                    val remainingMinutes = ((state.sleepTimerEndRealtimeMs - System.currentTimeMillis()) / 60_000L)
-                                        .coerceAtLeast(1L).toInt()
+                                    val remainingMinutes = com.lladlam.melox.playback.MeloXSleepTimer
+                                        .remainingMinutesCeil(state.sleepTimerEndRealtimeMs)
                                     ProviderActionItem(
                                         stringResource(R.string.player_sleep_remaining, remainingMinutes),
-                                        "◷",
+                                        MeloXSymbol.Clock,
+                                        enabled = false,
                                     ) {}
                                     ProviderActionItem(
                                         stringResource(
@@ -508,20 +702,21 @@ internal fun MeloXProviderSongActionsOverlay(
                                             android.text.format.DateFormat.getTimeFormat(context)
                                                 .format(java.util.Date(state.sleepTimerEndRealtimeMs)),
                                         ),
-                                        "◷",
+                                        MeloXSymbol.Clock,
+                                        enabled = false,
                                     ) {}
-                                    ProviderActionItem(stringResource(R.string.player_cancel_sleep), "×") {
+                                    ProviderActionItem(stringResource(R.string.player_cancel_sleep), MeloXSymbol.Xmark) {
                                         state.cancelSleepTimer()
                                         onDismiss()
                                     }
                                 }
-                                ProviderActionItem(stringResource(R.string.player_back), "‹") { page = ProviderSongActionPage.Main }
+                                ProviderActionItem(stringResource(R.string.player_back), MeloXSymbol.ChevronLeft) { page = ProviderSongActionPage.Main }
                             }
 
                             ProviderSongActionPage.Playlists -> {
                                 ProviderActionItem(
                                     title = stringResource(R.string.player_new_playlist),
-                                    symbol = "＋",
+                                    symbol = MeloXSymbol.Plus,
                                     enabled = !playlistWriteWorking,
                                 ) {
                                     createPlaylistLocally = true
@@ -531,7 +726,7 @@ internal fun MeloXProviderSongActionsOverlay(
                                 if (playlistSyncCapability != null && providerLoggedIn) {
                                     ProviderActionItem(
                                         title = "${stringResource(R.string.player_new_playlist)} · ${identity.sourceId.displayName}",
-                                        symbol = "＋",
+                                        symbol = MeloXSymbol.Plus,
                                         enabled = !playlistWriteWorking,
                                     ) {
                                         createPlaylistLocally = false
@@ -539,17 +734,56 @@ internal fun MeloXProviderSongActionsOverlay(
                                         showCreatePlaylist = true
                                     }
                                 }
+                                if (playlistsFailed && !playlistsLoading) {
+                                    ProviderActionItem("歌单加载失败，点击重试", MeloXSymbol.Refresh) {
+                                        scope.launch { loadPlaylists() }
+                                    }
+                                }
+                                if (playlistWriteCapability != null && !providerLoggedIn) {
+                                    Text(
+                                        "未登录${identity.sourceId.displayName}，仅显示本地歌单；登录后可添加至${identity.sourceId.displayName}歌单",
+                                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = .55f),
+                                        fontSize = 12.sp,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                    )
+                                } else if (playlistWriteCapability == null &&
+                                    identity.sourceId.builtIn != MusicSource.Local
+                                ) {
+                                    Text(
+                                        "${identity.sourceId.displayName}不支持在线歌单写入，仅显示本地歌单",
+                                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = .55f),
+                                        fontSize = 12.sp,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                    )
+                                }
                                 if (playlistsLoading) {
-                                    ProviderActionItem(stringResource(R.string.player_loading_writable), "…", enabled = false) {}
+                                    ProviderActionItem(stringResource(R.string.player_loading_writable), MeloXSymbol.Ellipsis, enabled = false) {}
                                 } else {
+                                    // 歌单列表自带限高滚动区，「返回」始终在屏内。
+                                    Column(
+                                        Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(
+                                                max = with(LocalConfiguration.current) {
+                                                    screenHeightDp.dp * 0.48f
+                                                },
+                                            )
+                                            .verticalScroll(rememberScrollState()),
+                                    ) {
                                     if (localPlaylists.isNotEmpty()) {
                                         PageHeading(stringResource(R.string.player_local_playlists))
                                         localPlaylists.forEach { playlist ->
+                                            val alreadyIn = playlist.id.value in localPlaylistContains ||
+                                                "local:${playlist.id.value}" in addedPlaylistKeys
                                             ProviderActionItem(
-                                                title = playlist.title,
-                                                symbol = "▣",
+                                                title = if (alreadyIn) "${playlist.title} · 已在歌单中" else playlist.title,
+                                                symbol = if (alreadyIn) MeloXSymbol.Check else MeloXSymbol.List,
                                                 enabled = !playlistWriteWorking,
                                             ) {
+                                                if (alreadyIn) {
+                                                    actionStatus = "已在歌单「${playlist.title}」中"
+                                                    return@ProviderActionItem
+                                                }
                                                 val provider = localPlaylistProvider ?: return@ProviderActionItem
                                                 playlistWriteWorking = true
                                                 actionError = null
@@ -560,10 +794,11 @@ internal fun MeloXProviderSongActionsOverlay(
                                                             provider.addTrackToPlaylist(actionTrack, playlist)
                                                         }
                                                     }.onSuccess {
+                                                        addedPlaylistKeys = addedPlaylistKeys + "local:${playlist.id.value}"
                                                         actionStatus = context.getString(R.string.player_added_to_playlist, playlist.title)
                                                         page = ProviderSongActionPage.Main
                                                     }.onFailure { failure ->
-                                                        actionError = failure.message ?: context.getString(R.string.player_add_playlist_failed)
+                                                        actionError = failure.meloXUserMessage(context.getString(R.string.player_add_playlist_failed))
                                                     }
                                                     playlistWriteWorking = false
                                                 }
@@ -573,11 +808,16 @@ internal fun MeloXProviderSongActionsOverlay(
                                     if (writablePlaylists.isNotEmpty()) {
                                         PageHeading(identity.sourceId.displayName)
                                         writablePlaylists.forEach { playlist ->
+                                            val alreadyIn = "provider:${playlist.id.sourceId.value}:${playlist.id.value}" in addedPlaylistKeys
                                             ProviderActionItem(
-                                                title = playlist.title,
-                                                symbol = "▣",
+                                                title = if (alreadyIn) "${playlist.title} · 已在歌单中" else playlist.title,
+                                                symbol = if (alreadyIn) MeloXSymbol.Check else MeloXSymbol.List,
                                                 enabled = !playlistWriteWorking,
                                             ) {
+                                                if (alreadyIn) {
+                                                    actionStatus = "已在歌单「${playlist.title}」中"
+                                                    return@ProviderActionItem
+                                                }
                                                 val capability = playlistWriteCapability ?: return@ProviderActionItem
                                                 playlistWriteWorking = true
                                                 actionError = null
@@ -588,25 +828,30 @@ internal fun MeloXProviderSongActionsOverlay(
                                                             capability.addTrackToPlaylist(actionTrack, playlist)
                                                         }
                                                     }.onSuccess {
+                                                        addedPlaylistKeys = addedPlaylistKeys +
+                                                            "provider:${playlist.id.sourceId.value}:${playlist.id.value}"
                                                         actionStatus = context.getString(R.string.player_added_to_playlist, playlist.title)
                                                         page = ProviderSongActionPage.Main
                                                     }.onFailure { failure ->
-                                                        actionError = failure.message ?: context.getString(R.string.player_add_playlist_failed)
+                                                        // Duplicate/rejected adds surface;
+                                                        // never fake success.
+                                                        actionError = failure.meloXUserMessage(context.getString(R.string.player_add_playlist_failed))
                                                     }
                                                     playlistWriteWorking = false
                                                 }
                                             }
                                         }
                                     }
-                                    if (localPlaylists.isEmpty() && writablePlaylists.isEmpty()) {
-                                        ProviderActionItem(stringResource(R.string.player_no_writable), "—", enabled = false) {}
+                                    }
+                                    if (localPlaylists.isEmpty() && writablePlaylists.isEmpty() && !playlistsFailed) {
+                                        ProviderActionItem(stringResource(R.string.player_no_writable), MeloXSymbol.Unknown, enabled = false) {}
                                     }
                                 }
-                                ProviderActionItem(stringResource(R.string.player_back), "‹") { page = ProviderSongActionPage.Main }
+                                ProviderActionItem(stringResource(R.string.player_back), MeloXSymbol.ChevronLeft) { page = ProviderSongActionPage.Main }
                             }
                         }
-                        if (target == ProviderSongActionPage.Main && identity.sourceId.builtIn == MusicSource.Bilibili) {
-                            val persistedOffset = bilibiliOffsetState?.value ?: 0
+                        if (target == ProviderSongActionPage.Main) {
+                            val persistedOffset = bilibiliOffsetState.value
                             var displayedOffset by remember(identity.value, persistedOffset) {
                                 mutableIntStateOf(persistedOffset)
                             }
@@ -630,87 +875,108 @@ internal fun MeloXProviderSongActionsOverlay(
                                     },
                                     onValueChange = { quantized ->
                                         displayedOffset = quantized.toInt()
-                                        BilibiliLyricOffsetStore.write(context, identity.value, quantized.toInt())
+                                        LyricOffsetStore.write(context, identity, quantized.toInt())
                                     },
-                                    valueRange = -5_000f..5_000f,
+                                    valueRange = -30_000f..30_000f,
                                     stepSize = 100f,
                                     visibilityThreshold = 1f,
                                     contentDescription = stringResource(R.string.player_lyric_offset),
                                 )
                             }
+                            // 歌词对齐换源可撤销：恢复原投稿作为播放/下载音源。
+                            val bilibiliProvider = provider as? com.lladlam.melox.core.provider.bilibili.BilibiliProvider
+                            var hasAlignment by remember(identity, visible) {
+                                mutableStateOf(bilibiliProvider?.hasLyricAlignment(actionTrack) == true)
+                            }
+                            if (hasAlignment && bilibiliProvider != null) {
+                                ProviderActionItem("恢复原视频音源（撤销歌词对齐换源）", MeloXSymbol.ChevronLeft) {
+                                    if (bilibiliProvider.revertLyricAlignment(actionTrack)) {
+                                        hasAlignment = false
+                                        actionStatus = "已恢复原视频音源"
+                                    }
+                                }
+                            }
                         }
                         ProviderActionStatus(actionStatus, actionError)
                         if (showCreatePlaylist) {
-                            MeloXGlassDialog(
-                                visible = true,
-                                onDismiss = { if (!playlistWriteWorking) showCreatePlaylist = false },
-                            ) {
-                                Text(
-                                    stringResource(R.string.player_new_playlist),
-                                    fontWeight = FontWeight.Bold,
-                                )
-                                OutlinedTextField(
-                                    value = newPlaylistName,
-                                    onValueChange = { newPlaylistName = it },
-                                    singleLine = true,
-                                    label = { Text(stringResource(R.string.player_playlist_name)) },
-                                    modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
-                                )
-                                Row(
-                                    Modifier.fillMaxWidth().padding(top = 16.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                ) {
-                                    MeloXGlassButton(
-                                        onClick = { if (!playlistWriteWorking) showCreatePlaylist = false },
-                                        modifier = Modifier.weight(1f),
-                                        enabled = !playlistWriteWorking,
-                                        contentPadding = PaddingValues(vertical = 11.dp),
-                                    ) { Text(stringResource(android.R.string.cancel)) }
-                                    MeloXGlassButton(
-                                        onClick = {
-                                            if (playlistWriteWorking) return@MeloXGlassButton
-                                            val name = newPlaylistName.trim().ifBlank {
-                                                context.getString(R.string.player_new_playlist)
-                                            }
-                                            playlistWriteWorking = true
-                                            actionError = null
-                                            actionStatus = null
-                                            scope.launch {
-                                                runCatching {
-                                                    withContext(Dispatchers.IO) {
-                                                        if (createPlaylistLocally) {
-                                                            val local = localPlaylistProvider
-                                                                ?: error("本地歌单不可用")
-                                                            val created = local.createPlaylist(name)
-                                                            local.addTrackToPlaylist(actionTrack, created)
-                                                            created
-                                                        } else {
-                                                            val sync = playlistSyncCapability
-                                                                ?: error("当前音源不支持创建歌单")
-                                                            val write = playlistWriteCapability
-                                                                ?: error("当前音源不支持添加歌曲到歌单")
-                                                            val created = sync.createPlaylist(name)
-                                                            write.addTrackToPlaylist(actionTrack, created)
-                                                            created
-                                                        }
-                                                    }
-                                                }.onSuccess { created ->
-                                                    showCreatePlaylist = false
-                                                    actionStatus = context.getString(R.string.player_added_to_playlist, created.title)
-                                                    page = ProviderSongActionPage.Main
-                                                }.onFailure { failure ->
-                                                    actionError = failure.message ?: context.getString(R.string.player_playlist_create_failed)
+                            MeloXGlassConfirmDialog(
+                                title = stringResource(R.string.player_new_playlist),
+                                confirmLabel = stringResource(R.string.player_create_and_add),
+                                busy = playlistWriteWorking,
+                                busyLabel = "创建中…",
+                                // Failure stays inline in the dialog; writing
+                                // it to the sheet layer would hide it.
+                                error = actionError,
+                                onConfirm = {
+                                    if (playlistWriteWorking) return@MeloXGlassConfirmDialog
+                                    val name = newPlaylistName.trim().ifBlank {
+                                        context.getString(R.string.player_new_playlist)
+                                    }
+                                    playlistWriteWorking = true
+                                    actionError = null
+                                    actionStatus = null
+                                    scope.launch {
+                                        var createdTitle: String? = null
+                                        runCatching {
+                                            withContext(Dispatchers.IO) {
+                                                if (createPlaylistLocally) {
+                                                    val local = localPlaylistProvider
+                                                        ?: error("本地歌单不可用")
+                                                    val created = local.createPlaylist(name)
+                                                    createdTitle = created.title
+                                                    local.addTrackToPlaylist(actionTrack, created)
+                                                    created
+                                                } else {
+                                                    val sync = playlistSyncCapability
+                                                        ?: error("当前音源不支持创建歌单")
+                                                    val write = playlistWriteCapability
+                                                        ?: error("当前音源不支持添加歌曲到歌单")
+                                                    val created = sync.createPlaylist(name)
+                                                    createdTitle = created.title
+                                                    write.addTrackToPlaylist(actionTrack, created)
+                                                    created
                                                 }
-                                                playlistWriteWorking = false
                                             }
+                                        }.onSuccess { created ->
+                                            showCreatePlaylist = false
+                                            actionStatus = context.getString(
+                                                R.string.player_added_to_playlist, created.title,
+                                            )
+                                            page = ProviderSongActionPage.Main
+                                        }.onFailure { failure ->
+                                            actionError = if (createdTitle != null) {
+                                                "歌单「$createdTitle」已创建，但添加歌曲失败：" +
+                                                    failure.meloXUserMessage("请重试")
+                                            } else {
+                                                failure.meloXUserMessage(context.getString(
+                                                    R.string.player_playlist_create_failed,
+                                                ))
+                                            }
+                                            if (createdTitle != null) {
+                                                showCreatePlaylist = false
+                                                loadPlaylists()
+                                            }
+                                        }
+                                        playlistWriteWorking = false
+                                    }
+                                },
+                                onDismiss = {
+                                    if (!playlistWriteWorking) showCreatePlaylist = false
+                                },
+                                extraContent = {
+                                    MeloXGlassTextField(
+                                        value = newPlaylistName,
+                                        onValueChange = {
+                                            newPlaylistName = it
+                                            actionError = null
                                         },
-                                        modifier = Modifier.weight(1f),
-                                        enabled = !playlistWriteWorking,
-                                        style = MeloXGlassButtonStyle.BorderedProminent,
-                                        contentPadding = PaddingValues(vertical = 11.dp),
-                                    ) { Text(stringResource(R.string.player_create_and_add)) }
-                                }
-                            }
+                                        modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+                                        placeholder = {
+                                            Text(stringResource(R.string.player_playlist_name))
+                                        },
+                                    )
+                                },
+                            )
                         }
         }
     }
@@ -724,23 +990,18 @@ private fun ProviderActionStatus(
     error: String?,
 ) {
     status?.let { message ->
-        Text(
-            message,
-            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.66f),
-            fontSize = 12.sp,
+        MeloXInlineMessageText(
+            MeloXInlineMessage.success(message), fontSizeSp = 12,
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
         )
     }
     error?.let { message ->
-        Text(
-            message,
-            color = Color(0xFFFF8A80),
-            fontSize = 12.sp,
+        MeloXInlineMessageText(
+            MeloXInlineMessage.error(message), fontSizeSp = 12,
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
         )
     }
 }
-
 @Composable
 private fun PageHeading(title: String) {
     Text(
@@ -755,7 +1016,7 @@ private fun PageHeading(title: String) {
 @Composable
 private fun ProviderActionItem(
     title: String,
-    symbol: String,
+    symbol: MeloXSymbol,
     enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
@@ -763,11 +1024,11 @@ private fun ProviderActionItem(
     MeloXIosListRow(
         title = title,
         leading = {
-            MeloXActionIcon(
-                token = symbol,
+            MeloXSymbolIcon(
+                symbol = symbol,
                 color = foreground.copy(alpha = if (enabled) .82f else .31f),
-                enabled = enabled,
                 modifier = Modifier.size(22.dp),
+                iconSize = 21.sp,
             )
         },
         onClick = if (enabled) onClick else null,

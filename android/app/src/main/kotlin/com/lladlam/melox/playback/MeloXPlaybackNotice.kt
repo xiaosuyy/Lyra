@@ -5,7 +5,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
-import android.widget.Toast
+import com.lladlam.melox.ui.glass.MeloXToast
 
 /**
  * 播放链路里唯一的用户可见反馈出口。
@@ -25,6 +25,12 @@ object MeloXPlaybackNotice {
     const val NEED_MEMBERSHIP = "该歌曲需要会员或版权权限"
     const val LOGIN_EXPIRED = "登录状态已失效，请重新登录后再播放"
     const val PLAYBACK_FAILED = "播放失败，请稍后重试"
+    const val REGION_RESTRICTED = "当前地区不可播放"
+    const val COPYRIGHT_RESTRICTED = "当前版权不可播放"
+    const val RATE_LIMITED = "请求过于频繁，请稍后重试"
+    const val RESOLVE_TIMEOUT = "音源解析超时，请稍后重试"
+    const val MODE_OFF = "自动换源已关闭，当前歌曲无可播放音源"
+    const val CONSENT_OFF = "第三方音源未授权，当前歌曲无可播放音源"
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -50,7 +56,7 @@ object MeloXPlaybackNotice {
     }
 
     private fun showNow(context: Context, text: String) {
-        runCatching { Toast.makeText(context.applicationContext, text, Toast.LENGTH_SHORT).show() }
+        runCatching { MeloXToast.show(context.applicationContext, text) }
             .onFailure { Log.w(TAG, "Unable to show playback notice", it) }
     }
 
@@ -60,9 +66,49 @@ object MeloXPlaybackNotice {
      * 在 ExoPlayer 里会被包成 [androidx.media3.common.PlaybackException]，
      * 原始中文文案留在 cause 链里，所以整条链都参与匹配。
      */
+    /**
+     * The specific provider reason buried in the cause chain (e.g. Qishui
+     * spade-encrypted audio, region/copyright/membership), or null when the
+     * chain only carries generic player text. Callers show this instead of
+     * collapsing every failure to "暂无可播放音源".
+     */
+    fun specificReason(error: Throwable?): String? =
+        messageChain(error).lineSequence()
+            .map(String::trim)
+            .firstOrNull { line ->
+                line.length in 6..120 &&
+                    !line.startsWith("Source error") &&
+                    !line.contains("ExoPlayer") &&
+                    listOf(
+                        "汽水", "加密", "地区", "版权", "会员", "权限", "登录",
+                        "试听", "本地", "格式", "暂不支持", "没有返回", "未返回",
+                    ).any(line::contains)
+            }
+
     fun describe(error: Throwable?, offline: Boolean): String {
+        // Structured resolver reason wins: membership/region/copyright/
+        // login/mode/consent/offline/rate/timeout stay distinct instead
+        // of flattening into "没有可播放音源".
+        structuredReason(error)?.let { reason ->
+            return when (reason) {
+                PlaybackFailureReason.Membership -> NEED_MEMBERSHIP
+                PlaybackFailureReason.Region -> REGION_RESTRICTED
+                PlaybackFailureReason.Copyright -> COPYRIGHT_RESTRICTED
+                PlaybackFailureReason.LoginRequired -> LOGIN_EXPIRED
+                PlaybackFailureReason.ModeOff -> MODE_OFF
+                PlaybackFailureReason.ConsentOff -> CONSENT_OFF
+                PlaybackFailureReason.MembershipOnlyRestricted -> MODE_OFF
+                PlaybackFailureReason.Offline -> NETWORK_UNAVAILABLE
+                PlaybackFailureReason.Network -> NETWORK_UNAVAILABLE
+                PlaybackFailureReason.RateLimited -> RATE_LIMITED
+                PlaybackFailureReason.Timeout -> RESOLVE_TIMEOUT
+                PlaybackFailureReason.Unavailable -> NO_SOURCE
+            }
+        }
         val chain = messageChain(error)
         return when {
+            // Specific provider reason (Qishui encrypted, etc.) beats generic.
+            !offline && specificReason(error) != null -> specificReason(error)!!
             offline && chain.contains("下载") -> OFFLINE_NO_DOWNLOADS
             offline -> NETWORK_UNAVAILABLE
             chain.contains("音源") || chain.contains("没有可播放") || chain.contains("版权") -> NO_SOURCE
@@ -71,6 +117,19 @@ object MeloXPlaybackNotice {
             chain.contains("登录") || chain.contains("cookie") -> LOGIN_EXPIRED
             else -> PLAYBACK_FAILED
         }
+    }
+
+    private fun structuredReason(error: Throwable?): PlaybackFailureReason? {
+        var current = error
+        var depth = 0
+        while (current != null && depth++ < 8) {
+            when (current) {
+                is PlaybackSkipException -> return current.reason
+                is PlaybackHoldException -> return current.reason
+            }
+            current = current.cause
+        }
+        return null
     }
 
     private fun messageChain(error: Throwable?): String = buildString {

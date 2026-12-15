@@ -196,14 +196,20 @@ class MeloXAutomaticLyricsSelectionTest {
     fun versionedTracksRequireSameVersionLabelAndStrictDuration() {
         assertTrue(isSafeCrossProviderLyricMatch("提瓦特民谣 DJ版", "宴宁", 240_000, track("提瓦特民谣 DJ版", "宴宁", 240_800)))
         assertFalse(isSafeCrossProviderLyricMatch("提瓦特民谣 DJ版", "宴宁", 240_000, track("提瓦特民谣 Remix", "宴宁", 240_000)))
-        assertFalse(isSafeCrossProviderLyricMatch("提瓦特民谣 DJ版", "宴宁", 240_000, track("提瓦特民谣 DJ版", "宴宁", 242_000)))
+        assertTrue(isSafeCrossProviderLyricMatch("提瓦特民谣 DJ版", "宴宁", 240_000, track("提瓦特民谣 DJ Version", "宴宁", 242_000)))
+        assertFalse(isSafeCrossProviderLyricMatch("提瓦特民谣 DJ版", "宴宁", 240_000, track("提瓦特民谣 DJ版", "宴宁", 243_000)))
     }
 
     @Test
-    fun exactOriginalRequiresArtistAndTwoSecondDurationWindow() {
-        assertTrue(isSafeCrossProviderLyricMatch("提瓦特民谣", "宴宁", 240_000, track("提瓦特民谣", "宴宁 / 陶典", 241_500)))
+    fun exactOriginalRequiresArtistAndThreeSecondDurationWindow() {
+        assertTrue(isSafeCrossProviderLyricMatch("提瓦特民谣", "宴宁", 240_000, track("提瓦特民谣", "宴宁 / 陶典", 243_000)))
         assertFalse(isSafeCrossProviderLyricMatch("提瓦特民谣", "宴宁", 240_000, track("提瓦特民谣", "其他歌手", 240_000)))
-        assertFalse(isSafeCrossProviderLyricMatch("提瓦特民谣", "宴宁", 240_000, track("提瓦特民谣", "宴宁", 243_000)))
+        assertFalse(isSafeCrossProviderLyricMatch("提瓦特民谣", "宴宁", 240_000, track("提瓦特民谣", "宴宁", 244_000)))
+        // Bracket/feat credits are not identity; empty artist falls back to
+        // exact title + duration evidence instead of a blanket reject.
+        assertTrue(isSafeCrossProviderLyricMatch("提瓦特民谣 (feat. 陶典)", "宴宁", 240_000, track("提瓦特民谣", "宴宁", 240_500)))
+        assertTrue(isSafeCrossProviderLyricMatch("提瓦特民谣", "", 240_000, track("提瓦特民谣", "宴宁", 240_500)))
+        assertFalse(isSafeCrossProviderLyricMatch("提瓦特民谣 Part 1", "宴宁", 240_000, track("提瓦特民谣 Part 2", "宴宁", 240_000)))
     }
 
     @Test

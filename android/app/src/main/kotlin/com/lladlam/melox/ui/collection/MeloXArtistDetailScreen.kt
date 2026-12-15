@@ -40,26 +40,38 @@ internal fun MeloXArtistDetailScreen(id: Long, onBack: () -> Unit) {
         NeteaseCollectionDetailsClient(cookieProvider = { NeteaseSessionStore.readCookie(app) })
     }
     val scope = rememberCoroutineScope()
-    var detail by rememberRetainedPageState(id) { mutableStateOf<MeloXArtistDetail?>(null) }
-    var loading by remember(id) { mutableStateOf(detail == null) }
-    var refreshing by remember(id) { mutableStateOf(false) }
-    var error by remember(id) { mutableStateOf<String?>(null) }
-    var followed by rememberSaveable(id) { mutableStateOf<Boolean?>(null) }
-    var followBusy by remember(id) { mutableStateOf(false) }
-    var selectedSong by remember(id) { mutableStateOf<SearchSong?>(null) }
-    var selectedQueue by remember(id) { mutableStateOf<List<SearchSong>>(emptyList()) }
-    var allSongs by rememberRetainedPageState(id) { mutableStateOf<List<SearchSong>>(emptyList()) }
-    var selectedAlbumId by rememberSaveable(id) { mutableStateOf<Long?>(null) }
+    val accountKey = remember(app) {
+        NeteaseSessionStore.readCookie(app).hashCode().toLong()
+    }
+    var detail by rememberRetainedPageState(id, accountKey) { mutableStateOf<MeloXArtistDetail?>(null) }
+    var loading by remember(id, accountKey) { mutableStateOf(detail == null) }
+    var refreshing by remember(id, accountKey) { mutableStateOf(false) }
+    var error by remember(id, accountKey) { mutableStateOf<String?>(null) }
+    var followed by rememberSaveable(id, accountKey) { mutableStateOf<Boolean?>(null) }
+    var followBusy by remember(id, accountKey) { mutableStateOf(false) }
+    var selectedSong by remember(id, accountKey) { mutableStateOf<SearchSong?>(null) }
+    var selectedQueue by remember(id, accountKey) { mutableStateOf<List<SearchSong>>(emptyList()) }
+    var allSongs by rememberRetainedPageState(id, accountKey) { mutableStateOf<List<SearchSong>>(emptyList()) }
+    var selectedAlbumId by rememberSaveable(id, accountKey) { mutableStateOf<Long?>(null) }
 
     suspend fun loadArtistSongs(): List<SearchSong> {
         val collected = mutableListOf<SearchSong>()
         var offset = 0
+        // 上限 500 首；分页失败不再静默吞掉，已加载部分保留并提示。
         while (offset < 500) {
-            val page = runCatching { client.artistSongs(id, 100, offset) }.getOrDefault(emptyList())
+            val page = runCatching { client.artistSongs(id, 100, offset) }
+                .getOrElse { failure ->
+                    if (collected.isEmpty()) throw failure
+                    error = "歌曲列表加载不完整（已加载 ${collected.size} 首）：${failure.meloXUserMessage("网络错误")}"
+                    return collected
+                }
             if (page.isEmpty()) break
             collected += page
             if (page.size < 100) break
             offset += page.size
+        }
+        if (collected.size >= 500) {
+            error = error ?: "仅显示前 500 首歌曲"
         }
         return collected
     }
@@ -72,19 +84,23 @@ internal fun MeloXArtistDetailScreen(id: Long, onBack: () -> Unit) {
                 detail = it
                 followed = it.followed
             }
-            .onFailure { error = it.message ?: "歌手加载失败" }
+            .onFailure { error = it.meloXUserMessage("歌手加载失败") }
         if (allSongs.isEmpty() || showRefresh) {
-            allSongs = loadArtistSongs()
+            runCatching { loadArtistSongs() }
+                .onSuccess { allSongs = it }
+                .onFailure { if (error == null) error = it.meloXUserMessage("歌手歌曲加载失败") }
         }
         loading = false
         refreshing = false
     }
 
-    LaunchedEffect(id) {
+    LaunchedEffect(id, accountKey) {
         if (detail == null) {
             reloadArtist(showRefresh = false)
         } else if (allSongs.isEmpty()) {
-            allSongs = loadArtistSongs()
+            runCatching { loadArtistSongs() }
+                .onSuccess { allSongs = it }
+                .onFailure { if (error == null) error = it.meloXUserMessage("歌手歌曲加载失败") }
         }
     }
 
@@ -103,7 +119,8 @@ internal fun MeloXArtistDetailScreen(id: Long, onBack: () -> Unit) {
             onBack = onBack,
             onPlay = { queue, index ->
                 val song = queue.getOrNull(index) ?: return@ArtistDetail
-                PlaybackCommands.playQueue(context, queue, song.id)
+                val rotated = queue.drop(index) + queue.take(index)
+                PlaybackCommands.playQueue(context, rotated, song.id)
             },
             onMoreSong = { song, queue ->
                 selectedSong = song
@@ -117,7 +134,7 @@ internal fun MeloXArtistDetailScreen(id: Long, onBack: () -> Unit) {
                 scope.launch {
                     runCatching { client.setArtistFollowed(id, target) }
                         .onSuccess { followed = target }
-                        .onFailure { error = it.message ?: "关注操作失败" }
+                        .onFailure { error = it.meloXUserMessage("关注操作失败") }
                     followBusy = false
                 }
             },

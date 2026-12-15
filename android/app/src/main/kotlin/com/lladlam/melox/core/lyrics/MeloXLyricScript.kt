@@ -92,7 +92,9 @@ object MeloXLyricScriptConverter {
     @androidx.annotation.RequiresApi(29)
     private fun transliterate(value: String, script: MeloXLyricScript): String {
         val converter = if (script == MeloXLyricScript.Simplified) toSimplified else toTraditional
-        return converter?.transliterate(value) ?: value
+        // ICU Transliterator is not thread-safe; lyric matching folds
+        // titles on parallel worker threads through convertText.
+        return converter?.let { synchronized(it) { it.transliterate(value) } } ?: value
     }
 
     @androidx.annotation.RequiresApi(29)

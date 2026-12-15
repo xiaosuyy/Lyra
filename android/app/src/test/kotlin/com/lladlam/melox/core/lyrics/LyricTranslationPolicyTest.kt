@@ -40,6 +40,28 @@ class LyricTranslationPolicyTest {
     }
 
     @Test
+    fun detectsByDominanceNotMerePresence() {
+        // English song with a short Chinese hook is still English.
+        assertEquals(
+            "en",
+            LyricTranslationPolicy.detectLanguage(
+                listOf("We were both young when I first saw you and you were mine 夜空"),
+            ),
+        )
+        // Chinese song quoting a Japanese phrase is still Chinese.
+        assertEquals(
+            "zh",
+            LyricTranslationPolicy.detectLanguage(
+                listOf("夜空中最亮的星能否听清那仰望的人心底的孤独和叹息 ありがとう"),
+            ),
+        )
+        assertEquals(
+            "ru",
+            LyricTranslationPolicy.detectLanguage(listOf("Я помню чудное мгновенье передо мной")),
+        )
+    }
+
+    @Test
     fun returnsNullWhenSignalIsWeak() {
         assertNull(LyricTranslationPolicy.detectLanguage(listOf("♪ ♪ ♪")))
     }

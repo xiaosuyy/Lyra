@@ -37,6 +37,7 @@ internal object PluginDownloadTransfer {
                 if (response.code in setOf(401, 403)) throw AccessRejected(response.code)
                 if (response.code !in setOf(200, 206)) throw IOException("NETWORK_REQUEST_FAILED")
                 require(response.header("Content-Encoding").let { it == null || it.equals("identity", true) }) { "INVALID_ARGUMENT" }
+                require(!isProbablyErrorPage(response.header("Content-Type"), ByteArray(0))) { "INVALID_ARGUMENT" }
                 val body = requireNotNull(response.body)
                 val etag = response.header("ETag")?.takeIf(::strongEtag)
                 val total: Long

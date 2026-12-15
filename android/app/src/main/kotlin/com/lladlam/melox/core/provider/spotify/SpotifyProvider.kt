@@ -31,6 +31,7 @@ import com.lladlam.melox.core.music.provider.PlaylistWriteCapability
 import com.lladlam.melox.core.music.provider.SearchCapability
 import com.lladlam.melox.core.music.provider.UserLibraryCapability
 import android.net.Uri
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -52,7 +53,9 @@ class SpotifyProvider(
     LibraryCollectionCapability, PlaylistSyncCapability {
     private val appContext = context.applicationContext
     private val api = SpotifyApiClient(context, clientId, httpClient)
-    private val librespot = SpotifyLibrespotPlayback(appContext, clientId)
+    // One process-wide librespot session/device, however many provider
+    // registries get built around it.
+    private val librespot = SpotifyLibrespotPlayback.shared(appContext, clientId)
     private val lyricsClient = LrcLibLyricsClient(httpClient)
     private val oauth = SpotifyOAuth(appContext, clientId, httpClient)
 
@@ -140,47 +143,131 @@ class SpotifyProvider(
             if (track.id.sourceId.builtIn != MusicSource.Spotify) {
                 return@coroutineScope PlaybackResolution.Unavailable("Spotify provider 只能解析 Spotify 曲目")
             }
-            val spSession = SpotifySessionStore.read(appContext)
+            // Podcast episodes and local files ride along in playlists but can
+            // never be streamed from Spotify's catalogue: skip them with a
+            // classified reason instead of a generic failure (or a wrong-song
+            // cross-source match for a local file).
+            unplayableKind(track.id.value)?.let { reason ->
+                return@coroutineScope PlaybackResolution.Unavailable(reason)
+            }
+            var spSession = SpotifySessionStore.read(appContext)
             if (!spSession.isLoggedIn) {
                 return@coroutineScope PlaybackResolution.LoginRequired
             }
-            // Ensure the librespot session is connected.
-            runCatching { librespot.connect(spSession.accessToken, spSession.accountId) }
-                .onFailure { /* will fall through to the cross-source fallback */ }
-            if (librespot.isConnected) {
-                val result = runCatching {
-                    librespot.resolveToFile(track.id.value).getOrThrow()
-                }
-                result.onSuccess { file ->
-                    return@coroutineScope PlaybackResolution.Playable(
-                        url = Uri.fromFile(file).toString(),
-                        requestedQuality = quality,
-                        actualQuality = AudioQualityTier.High,
-                        format = "ogg",
-                        bitrate = null,
-                    )
+            // The playback path used to present an expired access token as-is;
+            // refresh first when it is due (stored librespot credentials can
+            // still save the attempt if the refresh itself fails).
+            if (spSession.needsRefresh() && spSession.refreshToken.isNotBlank()) {
+                try {
+                    spSession = oauth.refresh(spSession)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    // Fall through with the old session; connect may still work
+                    // from stored credentials, and the fallback remains.
                 }
             }
-            // Fallback: match against other sources.
+            if (spSession.accountId.isBlank()) {
+                // The decrypted cache is account-scoped, so playback needs a
+                // confirmed account id even if the token alone would connect.
+                try {
+                    api.accountSummary()
+                    spSession = SpotifySessionStore.read(appContext)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    // Classified below / cross-source fallback.
+                }
+            }
+            var failure: Exception? = null
+            if (spSession.accountId.isNotBlank()) {
+                try {
+                    librespot.connect(spSession.accessToken, spSession.accountId)
+                    val resolved = librespot
+                        .resolveToFile(track.id.value, quality, track.durationMs)
+                        .getOrThrow()
+                    val bitrateKbps = resolved.bitrateKbps
+                    return@coroutineScope PlaybackResolution.Playable(
+                        url = Uri.fromFile(resolved.file).toString(),
+                        requestedQuality = quality,
+                        // Honest tier from the file actually selected: Spotify
+                        // tops out at 320 kbps lossy, never Lossless/Hi-Res.
+                        actualQuality = when {
+                            bitrateKbps == null -> null
+                            bitrateKbps >= 256 -> AudioQualityTier.High
+                            else -> AudioQualityTier.Standard
+                        },
+                        format = resolved.format,
+                        bitrate = bitrateKbps?.times(1_000),
+                        // Honor the cache file's own expiry (sidecar age),
+                        // capped at 24h; a deleted/expired file must not be
+                        // replayed from an outer resolver cache forever.
+                        expiresAtEpochMs = minOf(
+                            resolved.expiresAtEpochMs,
+                            System.currentTimeMillis() + 24L * 60L * 60L * 1_000L),
+                    )
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    failure = error
+                }
+            }
+            // Permanent account/catalogue answers are reported as themselves
+            // instead of being masked by a cross-source substitute; the
+            // outer fallback chain may then apply its own gated stages.
+            classifyPermanentFailure(failure)?.let { return@coroutineScope it }
+            // Internal cross-source matching sends title/artist to other
+            // providers: same consent + mode gate as every fallback stage.
+            // MembershipOnly only allows it for membership-class failures
+            // (handled above as structured answers), so it never runs here
+            // for plain network/catalogue failures.
+            val mode = com.lladlam.melox.playback.PlaybackFallbackModeStore.read(appContext)
+            val consent = com.lladlam.melox.playback.PlaybackFallbackModeStore
+                .thirdPartyConsentCurrent(appContext)
+            if (!consent || mode != com.lladlam.melox.playback.PlaybackFallbackMode.Smart) {
+                return@coroutineScope PlaybackResolution.Unavailable(
+                    failure?.message?.take(200)
+                        ?: "Spotify 播放失败，且自动换源未开启")
+            }
             resolveFallback(track, quality)
         }
 
+    /**
+     * Export gate: decrypted Spotify audio is playback-only. The cache file
+     * must never be handed to the download/export pipeline, so this returns a
+     * classified refusal instead of a playable file URL.
+     */
     override suspend fun resolveDownload(track: MusicTrack, quality: AudioQualityTier): PlaybackResolution {
-        if (track.id.sourceId.builtIn != MusicSource.Spotify) {
-            return PlaybackResolution.Unavailable("Spotify provider 只能下载 Spotify 曲目")
-        }
-        val session = SpotifySessionStore.read(appContext)
-        if (!session.isLoggedIn) return PlaybackResolution.LoginRequired
-        val file = runCatching {
-            librespot.connect(session.accessToken, session.accountId)
-            librespot.resolveToFile(track.id.value).getOrThrow()
-        }.getOrElse { return PlaybackResolution.Unavailable(it.message ?: "Spotify 下载失败") }
-        return PlaybackResolution.Playable(
-            url = android.net.Uri.fromFile(file).toString(),
-            requestedQuality = quality,
-            actualQuality = AudioQualityTier.High,
-            format = "ogg",
+        // Deliberately throws instead of returning a non-Playable
+        // resolution: the download store treats any non-Playable result as
+        // a cue to reuse LastPlayable / cross-source fallback and then
+        // label that audio as this Spotify track. A classified refusal
+        // must be terminal — no substitute audio under a Spotify identity.
+        // capabilities deliberately omits MusicCapability.Download, and
+        // the UI gates on that; this is the backstop for direct callers.
+        throw IllegalStateException(
+            "UNSUPPORTED_OPERATION: Spotify 曲目受授权限制，只能在应用内播放，不能下载或导出",
         )
+    }
+
+    /** Classified skip reason for playlist entries Spotify cannot stream. */
+    private fun unplayableKind(trackId: String): String? = when {
+        trackId.startsWith(EPISODE_ID_PREFIX) ->
+            "Spotify 播客单集暂不支持播放，已跳过"
+        trackId.startsWith(LOCAL_ID_PREFIX) ->
+            "Spotify 本地文件不在云端曲库，无法播放，已跳过"
+        else -> null
+    }
+
+    private fun classifyPermanentFailure(failure: Exception?): PlaybackResolution? {
+        val message = failure?.message.orEmpty().lowercase()
+        return when {
+            "premium" in message -> PlaybackResolution.SubscriptionRequired
+            "region" in message || "not available in" in message ->
+                PlaybackResolution.RegionRestricted
+            "copyright" in message -> PlaybackResolution.CopyrightRestricted
+            else -> null
+        }
     }
 
     private suspend fun resolveFallback(track: MusicTrack, quality: AudioQualityTier): PlaybackResolution {
@@ -195,19 +282,50 @@ class SpotifyProvider(
             providers.map { provider ->
                 async {
                     val search = provider as? SearchCapability ?: return@async emptyList<MusicTrack>()
-                    runCatching { search.searchSongs(query, 1, 10).items }.getOrDefault(emptyList())
+                    try {
+                        search.searchSongs(query, 1, 10).items
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        emptyList()
+                    }
                 }
             }
         }.awaitAll().flatten()
         val ranked = SpotifyTrackMatcher.rank(track, candidates)
+        var heldPreview: PlaybackResolution.Preview? = null
+        var structured: PlaybackResolution? = null
         for (match in ranked) {
             val provider = providers.firstOrNull { it.sourceId == match.candidate.id.sourceId }
             val playback = provider as? PlaybackCapability ?: continue
-            when (val resolution = runCatching { playback.resolvePlayback(match.candidate, quality) }.getOrNull()) {
-                is PlaybackResolution.Playable, is PlaybackResolution.Preview -> return resolution
+            val resolution = try {
+                playback.resolvePlayback(match.candidate, quality)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            }
+            when (resolution) {
+                is PlaybackResolution.Playable -> return resolution
+                // Preview is a last resort, never a direct return while a
+                // full source may still answer.
+                is PlaybackResolution.Preview ->
+                    if (heldPreview == null) heldPreview = resolution
+                PlaybackResolution.SubscriptionRequired,
+                PlaybackResolution.RegionRestricted,
+                PlaybackResolution.CopyrightRestricted,
+                PlaybackResolution.LoginRequired,
+                -> if (structured == null) structured = resolution
                 else -> Unit
             }
         }
-        return PlaybackResolution.Unavailable("未找到可可靠匹配的非 Spotify 音源")
+        return heldPreview ?: structured
+            ?: PlaybackResolution.Unavailable("未找到可可靠匹配的非 Spotify 音源")
+    }
+
+    companion object {
+        /** Id prefixes minted by SpotifyJsonMapper for unstreamable entries. */
+        const val EPISODE_ID_PREFIX = "episode:"
+        const val LOCAL_ID_PREFIX = "local:"
     }
 }

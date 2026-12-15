@@ -1,5 +1,8 @@
 package com.lladlam.melox.ui.glass
 
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
@@ -193,11 +196,11 @@ private fun <T> MeloXPopupSelector(
                 .padding(horizontal = 2.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-                Text(value, style = MeloXTypography.body.inheritAmbientFamily(), color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
+                Text(value, style = MeloXTypography.body.inheritAmbientFamily(), color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.68f))
                 MeloXSymbolIcon(
                     MeloXSymbol.ChevronUpDown,
                     Modifier.padding(start = 9.dp),
-                    MaterialTheme.colorScheme.onSurface.copy(alpha = 0.4f),
+                    MaterialTheme.colorScheme.onSurface.copy(alpha = 0.68f),
                     // SF glyphs render at iconSize; a fixed Modifier.size() only
                     // constrains the layout box and lets the 24sp ink overflow
                     // into the value text.
@@ -361,16 +364,17 @@ private fun MeloXPopupMenuItem(title: String, checked: Boolean, enabled: Boolean
             .fillMaxWidth()
             .height(44.dp)
             .background(Color.Black.copy(alpha = .15f * highlight.pressProgress), MeloXShapes.capsule)
-            .clickable(enabled = enabled, interactionSource = null, indication = null, onClick = onClick)
+            .clickable(enabled = enabled, interactionSource = null, indication = null, role = androidx.compose.ui.semantics.Role.RadioButton, onClick = onClick)
+            .semantics { selected = checked }
             .then(if (enabled) highlight.modifier else Modifier)
             .then(if (enabled) highlight.gestureModifier else Modifier)
             .padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(Modifier.width(24.dp), contentAlignment = Alignment.Center) {
-            if (checked) MeloXSymbolIcon(MeloXSymbol.Check, Modifier.size(17.dp), MeloXSystemColors.Red)
+            if (checked) MeloXSymbolIcon(MeloXSymbol.Check, Modifier.size(17.dp), MeloXBrandRed)
         }
-        Text(title, style = MeloXTypography.body.inheritAmbientFamily(), modifier = Modifier.weight(1f).padding(start = 8.dp))
+        Text(title, style = MeloXTypography.body.inheritAmbientFamily(), fontWeight = if (checked) androidx.compose.ui.text.font.FontWeight.SemiBold else null, modifier = Modifier.weight(1f).padding(start = 8.dp))
     }
 }
 
@@ -386,119 +390,4 @@ fun MeloXSettingsDropdown(
 ) {
     var selected by remember { mutableStateOf(MeloXSettingsPreferences.string(context, prefKey, default)) }
     MeloXSettingsDropdown(title, selected, items, { selected = it; MeloXSettingsPreferences.setString(context, prefKey, it) }, grouped = grouped, showTopSeparator = showTopSeparator)
-}
-
-/** One row in the reusable liquid-glass selection dropdown. */
-data class MeloXGlassSelectionItem(
-    val title: String,
-    val checked: Boolean = false,
-    val enabled: Boolean = true,
-    val onClick: () -> Unit,
-)
-
-/**
- * Reusable version of the settings detail dropdown's liquid-glass menu.
- * Used by the player title menu and the Sonify library secondary-page sort
- * menus so they share the exact same morph/material instead of Material's
- * DropdownMenu.
- */
-@Composable
-fun MeloXGlassSelectionPopup(
-    expanded: Boolean,
-    anchorBounds: IntRect,
-    items: List<MeloXGlassSelectionItem>,
-    onDismiss: () -> Unit,
-) {
-    var popupAlive by remember { mutableStateOf(false) }
-    var opensAbove by remember { mutableStateOf(false) }
-    val progress = remember { Animatable(0f) }
-    val targetHeightPx = with(androidx.compose.ui.platform.LocalDensity.current) {
-        meloXSettingsMenuHeight(items.size).roundToPx()
-    }
-    LaunchedEffect(expanded) {
-        if (expanded) {
-            popupAlive = true
-            progress.animateTo(
-                targetValue = 1f,
-                animationSpec = spring(
-                    dampingRatio = .82f,
-                    stiffness = MeloXMotion.DropdownStiffness,
-                    visibilityThreshold = .001f,
-                ),
-            )
-        } else {
-            progress.animateTo(
-                targetValue = 0f,
-                animationSpec = spring(
-                    dampingRatio = .82f,
-                    stiffness = MeloXMotion.DropdownStiffness,
-                    visibilityThreshold = .001f,
-                ),
-            )
-            popupAlive = false
-        }
-    }
-    if (popupAlive && anchorBounds.width > 0 && anchorBounds.height > 0) {
-        val provider = remember(anchorBounds, targetHeightPx) {
-            MeloXAnchoredPopupPositionProvider(anchorBounds, targetHeightPx) { opensAbove = it }
-        }
-        Popup(
-            popupPositionProvider = provider,
-            onDismissRequest = onDismiss,
-            properties = PopupProperties(
-                focusable = expanded,
-                dismissOnBackPress = expanded,
-                dismissOnClickOutside = expanded,
-            ),
-        ) {
-            MeloXPopupGlassMenu(
-                backdrop = meloXGlassBackdrop(),
-                progress = progress.value,
-                velocity = progress.velocity,
-                interactive = expanded,
-                opensAbove = opensAbove,
-                collapsedSize = IntSize(anchorBounds.width, anchorBounds.height),
-                itemCount = items.size,
-            ) {
-                items.forEach { item ->
-                    MeloXPopupMenuItem(
-                        title = item.title,
-                        checked = item.checked,
-                        enabled = item.enabled,
-                    ) {
-                        item.onClick()
-                        onDismiss()
-                    }
-                }
-            }
-        }
-    }
-}
-
-private class MeloXAnchoredPopupPositionProvider(
-    private val anchor: IntRect,
-    private val targetMenuHeightPx: Int,
-    private val onDirectionResolved: (Boolean) -> Unit,
-) : PopupPositionProvider {
-    private var opensAbove: Boolean? = null
-
-    override fun calculatePosition(
-        anchorBounds: IntRect,
-        windowSize: IntSize,
-        layoutDirection: LayoutDirection,
-        popupContentSize: IntSize,
-    ): IntOffset {
-        val above = opensAbove ?: run {
-            val roomBelow = windowSize.height - anchor.bottom
-            val roomAbove = anchor.top
-            (roomBelow < targetMenuHeightPx && roomAbove > roomBelow).also {
-                opensAbove = it
-                onDirectionResolved(it)
-            }
-        }
-        val x = (anchor.right - popupContentSize.width)
-            .coerceIn(0, (windowSize.width - popupContentSize.width).coerceAtLeast(0))
-        val y = if (above) anchor.bottom - popupContentSize.height else anchor.top
-        return IntOffset(x, y.coerceIn(0, (windowSize.height - popupContentSize.height).coerceAtLeast(0)))
-    }
 }

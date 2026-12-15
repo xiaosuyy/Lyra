@@ -15,6 +15,8 @@
  */
 package com.lladlam.melox.ui.sonify.library
 
+import com.lladlam.melox.ui.meloXUserMessage
+
 import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Build
@@ -38,12 +40,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -76,11 +75,16 @@ import com.lladlam.melox.core.music.provider.MeloXLegacyUiBridge
 import com.lladlam.melox.core.music.provider.CatalogSearchCapability
 import com.lladlam.melox.core.music.provider.MeloXMusicProviders
 import com.lladlam.melox.core.music.provider.MeloXUnifiedFavorites
+import com.lladlam.melox.core.music.provider.LibraryCollectionCapability
 import com.lladlam.melox.core.music.provider.PlaylistCapability
+import com.lladlam.melox.core.music.provider.PlaylistSyncCapability
 import com.lladlam.melox.core.music.provider.loadAllAlbumTracks
 import com.lladlam.melox.core.music.provider.loadAllArtistTracks
 import com.lladlam.melox.core.music.provider.loadAllPlaylistTracks
 import com.lladlam.melox.core.network.NeteaseCollectionDetailsClient
+import com.lladlam.melox.core.network.NeteaseMusicOperationsClient
+import com.lladlam.melox.core.sync.webdav.WebDavCloudPlaylistsStore
+import com.lladlam.melox.core.sync.webdav.WebDavLyraCodec
 import com.lladlam.melox.core.provider.local.LocalMusicRepository
 import com.lladlam.melox.core.provider.local.LocalProvider
 import com.lladlam.melox.core.provider.local.LocalMediaScanner
@@ -91,12 +95,18 @@ import com.lladlam.melox.ui.animation.meloXPageExit
 import com.lladlam.melox.ui.glass.LocalMeloXIconScale
 import com.lladlam.melox.ui.glass.MeloXGlassButton
 import com.lladlam.melox.ui.glass.MeloXGlassButtonStyle
+import com.lladlam.melox.ui.glass.MeloXGlassConfirmDialog
 import com.lladlam.melox.ui.glass.MeloXGlassDialog
+import com.lladlam.melox.ui.glass.MeloXGlassTextField
+import com.lladlam.melox.ui.glass.MeloXToast
 import com.lladlam.melox.ui.glass.MeloXSymbol
 import com.lladlam.melox.ui.glass.MeloXTypography
 import com.lladlam.melox.ui.glass.inheritAmbientFamily
 import androidx.compose.ui.text.font.FontWeight
 import com.lladlam.melox.ui.library.MeloXUnifiedAlbumDetailScreen
+import com.lladlam.melox.ui.library.providerAccountKey
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import com.lladlam.melox.ui.library.MeloXUnifiedPlaylistDetailScreen
 import com.lladlam.melox.ui.library.MeloXUnifiedSongListDetailScreen
 import com.lladlam.melox.ui.player.MeloXSongActionsOverlay
@@ -118,6 +128,8 @@ internal fun SonifyLibraryHost(
     errorMessage: String?,
     onRefresh: () -> Unit,
     onOpenSettings: (() -> Unit)? = null,
+    /** Real login entry for the online section (NetEase login / services page). */
+    onLogin: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val appContext = context.applicationContext
@@ -136,13 +148,81 @@ internal fun SonifyLibraryHost(
     val playlistCapability = provider as? PlaylistCapability
     val albumCapability = provider as? AlbumCapability
     val artistCapability = provider as? ArtistCapability
+    val playlistSyncCapability = provider as? PlaylistSyncCapability
+    val libraryCollectionCapability = provider as? LibraryCollectionCapability
+    val operationsClient = remember(appContext) {
+        NeteaseMusicOperationsClient(cookieProvider = { NeteaseSessionStore.readCookie(appContext) })
+    }
+    // 账号指纹：切账号后所有账号相关缓存（每日推荐/收藏专辑/关注艺人）失效，
+    // 旧账号数据不能在新账号下展示或被操作。统一 ProviderAccountManager
+    // accountId（非网易源切号同样失效）+ 回前台重读（换号在别的 Activity）。
+    var resumeTick by remember { mutableIntStateOf(0) }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        resumeTick++
+        session.reloadFromStorage()
+    }
+    val accountKey = remember(source, resumeTick, session.cookie, session.profile?.userId) {
+        providerAccountKey(appContext, source)
+    }
+    fun toast(message: String) {
+        MeloXToast.show(context, message)
+    }
 
-    val stack = remember { mutableStateListOf<SonifyLibraryRoute>(SonifyLibraryRoute.Hub) }
-    var navForward by remember { mutableStateOf(true) }
+    // 导航栈随音源重置：切服务后旧服务的深层页面不能残留（能力对象已换新服务，
+    // 拿旧 id 查询必然报错/错位）。
+    val stack = remember(source, accountKey) {
+        // Consume 设置「资料库默认页」 in Sonify too. Remember-last-page is
+        // handled by the retained host stack while the process lives; the
+        // default page is the cold-entry route. Podcasts/Cloud have no
+        // Sonify route and fall back to the hub.
+        fun routeFor(name: String): SonifyLibraryRoute? = when (name) {
+            "Songs", "LocalSongs" -> SonifyLibraryRoute.LocalSongs
+            "Playlists" -> SonifyLibraryRoute.Playlists
+            "OnlinePlaylists" -> SonifyLibraryRoute.OnlinePlaylists
+            "History", "RecentSongs" -> SonifyLibraryRoute.RecentSongs
+            "Downloads", "DownloadProgress" -> SonifyLibraryRoute.DownloadProgress
+            "Artists", "LibraryArtists" -> SonifyLibraryRoute.LibraryArtists
+            "Albums", "CollectedAlbums" -> SonifyLibraryRoute.CollectedAlbums
+            else -> null
+        }
+        // Remember-last-page wins over the default page (same interplay as
+        // the classic appearance); default applies on first entry.
+        val initial = if (
+            com.lladlam.melox.ui.settings.MeloXSettingsRuntime.rememberLibraryPage
+        ) {
+            routeFor(
+                com.lladlam.melox.ui.settings.MeloXSettingsPreferences
+                    .string(appContext, "library_last_page_sonify", ""),
+            ) ?: routeFor(
+                com.lladlam.melox.ui.settings.MeloXSettingsRuntime.defaultLibraryPage,
+            )
+        } else {
+            routeFor(
+                com.lladlam.melox.ui.settings.MeloXSettingsRuntime.defaultLibraryPage,
+            )
+        }
+        mutableStateListOf<SonifyLibraryRoute>(
+            SonifyLibraryRoute.Hub,
+            *listOfNotNull(initial).toTypedArray(),
+        )
+    }
+    var navForward by remember(source, accountKey) { mutableStateOf(true) }
+    var lastPushAtMs by remember(source, accountKey) { mutableStateOf(0L) }
+    var lastPushKey by remember(source, accountKey) { mutableStateOf<String?>(null) }
     fun push(route: SonifyLibraryRoute) {
+        val now = System.currentTimeMillis()
+        val key = route.contentKey
+        // 防抖：300ms 内重复 push 同一页（连点）只进一层；栈顶已是该页也不重复压。
+        if (stack.lastOrNull()?.contentKey == key) return
+        if (key == lastPushKey && now - lastPushAtMs < 300L) return
+        lastPushAtMs = now
+        lastPushKey = key
         navForward = true
         stack.add(route)
     }
+    /** 按页面自身所属音源取 provider，而不是当前选中的服务。 */
+    fun providerFor(sourceId: com.lladlam.melox.core.music.model.SourceId) =
+        runCatching { MeloXMusicProviders.create(appContext)[sourceId] }.getOrNull()
     fun pop() {
         if (stack.size > 1) {
             navForward = false
@@ -151,35 +231,62 @@ internal fun SonifyLibraryHost(
     }
     BackHandler(enabled = stack.size > 1) { pop() }
 
-    var selectedSong by remember { mutableStateOf<SearchSong?>(null) }
-    var selectedQueue by remember { mutableStateOf<List<SearchSong>>(emptyList()) }
-    var openAddToPlaylistFlag by remember { mutableStateOf(false) }
+    var selectedSong by remember(source, accountKey) { mutableStateOf<SearchSong?>(null) }
+    var selectedQueue by remember(source, accountKey) { mutableStateOf<List<SearchSong>>(emptyList()) }
+    var openAddToPlaylistFlag by remember(source, accountKey) { mutableStateOf(false) }
 
-    // 新建歌单命名 / 本地歌单重命名对话框状态。
-    var showCreatePlaylistDialog by remember { mutableStateOf(false) }
-    var createPlaylistName by remember { mutableStateOf("") }
-    var renamingTarget by remember { mutableStateOf<SonifyPlaylistTarget?>(null) }
-    var renamePlaylistName by remember { mutableStateOf("") }
+    // 新建歌单命名 / 歌单重命名对话框状态。createOnline=false 建本地歌单，
+    // true 建当前音源的在线歌单（网易云/Spotify/YouTube/Jellyfin 等）。
+    var showCreatePlaylistDialog by remember(source, accountKey) { mutableStateOf(false) }
+    var createOnlinePlaylist by remember(source, accountKey) { mutableStateOf(false) }
+    var createPlaylistName by remember(source, accountKey) { mutableStateOf("") }
+    var createPlaylistError by remember(source, accountKey) { mutableStateOf<String?>(null) }
+    var createPlaylistBusy by remember(source, accountKey) { mutableStateOf(false) }
+    var renamingTarget by remember(source, accountKey) { mutableStateOf<SonifyPlaylistTarget?>(null) }
+    var renamePlaylistName by remember(source, accountKey) { mutableStateOf("") }
+    var renamePlaylistError by remember(source, accountKey) { mutableStateOf<String?>(null) }
+    var renamePlaylistBusy by remember(source, accountKey) { mutableStateOf(false) }
+    var deletingTarget by remember(source, accountKey) { mutableStateOf<SonifyPlaylistTarget?>(null) }
+    var deletePlaylistBusy by remember(source, accountKey) { mutableStateOf(false) }
+    var deletePlaylistError by remember(source, accountKey) { mutableStateOf<String?>(null) }
 
     // 「导入本地歌曲」候选扫描与勾选导入。
-    var showImportDialog by remember { mutableStateOf(false) }
-    var importCandidates by remember { mutableStateOf<List<com.lladlam.melox.core.provider.local.LocalTrackRecord>>(emptyList()) }
-    var importSelected by remember { mutableStateOf<Set<String>>(emptySet()) }
-    var importLoading by remember { mutableStateOf(false) }
+    var showImportDialog by remember(source, accountKey) { mutableStateOf(false) }
+    var importCandidates by remember(source, accountKey) { mutableStateOf<List<com.lladlam.melox.core.provider.local.LocalTrackRecord>>(emptyList()) }
+    var importSelected by remember(source, accountKey) { mutableStateOf<Set<String>>(emptySet()) }
+    var importLoading by remember(source, accountKey) { mutableStateOf(false) }
 
-    var dailySongs by remember { mutableStateOf<List<SearchSong>>(emptyList()) }
-    var dailyLoading by remember { mutableStateOf(false) }
-    var dailyError by remember { mutableStateOf<String?>(null) }
+    var dailySongs by remember(source, accountKey) { mutableStateOf<List<SearchSong>>(emptyList()) }
+    var dailyLoading by remember(source, accountKey) { mutableStateOf(false) }
+    var dailyError by remember(source, accountKey) { mutableStateOf<String?>(null) }
 
-    var neteaseAlbums by remember { mutableStateOf<List<com.lladlam.melox.core.network.MeloXAlbumSummary>?>(null) }
-    var neteaseAlbumsLoading by remember { mutableStateOf(false) }
-    var neteaseAlbumsError by remember { mutableStateOf<String?>(null) }
+    var neteaseAlbums by remember(source, accountKey) {
+        mutableStateOf<List<com.lladlam.melox.core.network.MeloXAlbumSummary>?>(null)
+    }
+    var neteaseAlbumsLoading by remember(source, accountKey) { mutableStateOf(false) }
+    var neteaseAlbumsError by remember(source, accountKey) { mutableStateOf<String?>(null) }
 
-    var neteaseArtists by remember { mutableStateOf<List<MusicArtistSummary>?>(null) }
-    var neteaseArtistsLoading by remember { mutableStateOf(false) }
-    var neteaseArtistsError by remember { mutableStateOf<String?>(null) }
+    var neteaseArtists by remember(source, accountKey) { mutableStateOf<List<MusicArtistSummary>?>(null) }
+    var neteaseArtistsLoading by remember(source, accountKey) { mutableStateOf(false) }
+    var neteaseArtistsError by remember(source, accountKey) { mutableStateOf<String?>(null) }
 
     val current = stack.last()
+    LaunchedEffect(current) {
+        val name = when (current) {
+            SonifyLibraryRoute.LocalSongs -> "LocalSongs"
+            SonifyLibraryRoute.Playlists -> "Playlists"
+            SonifyLibraryRoute.OnlinePlaylists -> "OnlinePlaylists"
+            SonifyLibraryRoute.RecentSongs -> "RecentSongs"
+            SonifyLibraryRoute.DownloadProgress -> "DownloadProgress"
+            SonifyLibraryRoute.LibraryArtists -> "LibraryArtists"
+            SonifyLibraryRoute.CollectedAlbums -> "CollectedAlbums"
+            else -> null
+        }
+        if (name != null) {
+            com.lladlam.melox.ui.settings.MeloXSettingsPreferences
+                .setString(appContext, "library_last_page_sonify", name)
+        }
+    }
     LaunchedEffect(current) {
         when (current) {
             SonifyLibraryRoute.DailyRecommendations -> {
@@ -190,7 +297,7 @@ internal fun SonifyLibraryHost(
                         dailySongs = it
                         dailyError = null
                     }
-                    .onFailure { dailyError = it.message ?: "每日推荐加载失败" }
+                    .onFailure { dailyError = it.meloXUserMessage("每日推荐加载失败") }
                 dailyLoading = false
             }
 
@@ -202,7 +309,7 @@ internal fun SonifyLibraryHost(
                         neteaseAlbums = it
                         neteaseAlbumsError = null
                     }
-                    .onFailure { neteaseAlbumsError = it.message ?: "收藏专辑加载失败" }
+                    .onFailure { neteaseAlbumsError = it.meloXUserMessage("收藏专辑加载失败") }
                 neteaseAlbumsLoading = false
             }
 
@@ -216,7 +323,7 @@ internal fun SonifyLibraryHost(
                         neteaseArtists = it
                         neteaseArtistsError = null
                     }
-                    .onFailure { neteaseArtistsError = it.message ?: "关注艺人加载失败" }
+                    .onFailure { neteaseArtistsError = it.meloXUserMessage("关注艺人加载失败") }
                 neteaseArtistsLoading = false
             }
 
@@ -226,7 +333,14 @@ internal fun SonifyLibraryHost(
 
     val likedSongs = snapshot?.likedSongs.orEmpty()
     val downloadStore = remember(appContext) { MeloXDownloadStore.get(appContext) }
-    val activeDownloadCount = downloadStore.activeDownloads.size + downloadStore.pausedDownloads.size
+    val providerDownloadStore = remember(appContext) {
+        com.lladlam.melox.core.download.MeloXProviderDownloadStore.get(appContext)
+    }
+    // 下载入口计数含 provider 任务与暂停任务，不能只有暂停/provider 时消失。
+    val activeDownloadCount = downloadStore.activeDownloads.size +
+        downloadStore.pausedDownloads.size +
+        providerDownloadStore.activeDownloads.count { it.value } +
+        providerDownloadStore.downloadErrors.size
     // 收藏曲库/摘要读 SharedPreferences JSON，数据多时是可感知的 IO：必须在后台
     // 线程读，组合期同步读会卡滑动与页面切换的首帧。
     var unifiedFavoriteTracks by remember { mutableStateOf<List<SearchSong>>(emptyList()) }
@@ -262,19 +376,28 @@ internal fun SonifyLibraryHost(
         context, audioPermission,
     ) == PackageManager.PERMISSION_GRANTED
     fun startImportScan() {
+        if (importLoading) return
         scope.launch {
             importLoading = true
-            val candidates = runCatching {
-                withContext(Dispatchers.IO) { localMediaScanner.scanCandidates() }
-            }.getOrNull().orEmpty()
-            val existing = withContext(Dispatchers.IO) {
-                localMusicRepository.tracks().map { it.fileKey }.toSet()
+            val result = runCatching {
+                withContext(Dispatchers.IO) {
+                    val candidates = localMediaScanner.scanCandidates()
+                    val existing = localMusicRepository.tracks().map { it.fileKey }.toSet()
+                    candidates to existing
+                }
             }
-            importCandidates = candidates
-            // 默认只勾选「新增」的歌（本机还没进曲库的），已导入的默认不勾。
-            importSelected = candidates.map { it.fileKey }.filter { it !in existing }.toSet()
             importLoading = false
-            showImportDialog = true
+            result.onSuccess { (candidates, existing) ->
+                importCandidates = candidates
+                // 默认只勾选「新增」的歌（本机还没进曲库的），已导入的默认不勾。
+                importSelected = candidates.map { it.fileKey }.filter { it !in existing }.toSet()
+                showImportDialog = true
+            }.onFailure { failure ->
+                localSongsError = failure.message
+                    ?: localProvider.scanGuidance()?.message
+                    ?: "扫描本地歌曲失败"
+                toast(localSongsError.orEmpty())
+            }
         }
     }
     val audioPermissionLauncher = rememberLauncherForActivityResult(
@@ -283,7 +406,8 @@ internal fun SonifyLibraryHost(
         if (granted) {
             startImportScan()
         } else {
-            localSongsError = "需要音乐读取权限才能扫描本地歌曲，请在系统设置中允许"
+            localSongsError = localProvider.scanGuidance()?.message
+                ?: "需要音乐读取权限才能扫描本地歌曲，请在系统设置中允许"
         }
     }
     fun requestImportScan() {
@@ -318,40 +442,62 @@ internal fun SonifyLibraryHost(
                         ),
                         providedSongs = songs,
                         localPlaylistKey = playlist.id,
+                        domainLabel = "本地",
                     )
                 }
-                songs to playlists
+                Triple(songs, playlists, localProvider.scanGuidance())
             }
-        }.onSuccess { (songs, playlists) ->
+        }.onSuccess { (songs, playlists, guidance) ->
             localSongs = songs
             localPlaylistTargets = playlists
+            // Permission-loss / failed-scan recovery guidance instead of a
+            // silently empty local library.
+            if (songs.isEmpty() && guidance != null) {
+                localSongsError = guidance.message
+            }
         }.onFailure {
             localSongs = emptyList()
             localPlaylistTargets = emptyList()
-            localSongsError = it.message ?: "本地歌曲加载失败"
+            localSongsError = it.message
+                ?: localProvider.scanGuidance()?.message
+                ?: "本地歌曲加载失败"
         }
     }
 
     // 最近播放 = 本机记录的所有渠道播放 + 网易云服务端最近播放（未在本机记录过的）。
     // 本机 store 读在后台线程（同上，主线程读会卡帧）。
-    var localRecentSongs by remember { mutableStateOf<List<SearchSong>>(emptyList()) }
-    LaunchedEffect(MeloXRecentPlayStore.revision) {
-        localRecentSongs = withContext(Dispatchers.IO) {
-            MeloXRecentPlayStore.dedupedEntries(appContext)
-                .mapNotNull { entry -> entry.toMusicTrack()?.let(MeloXLegacyUiBridge::track) }
-        }
-    }
-    val recentSongs = remember(localRecentSongs, snapshot, source, onlineAvailable) {
-        val serverRecents = if (source == MusicSource.Netease && onlineAvailable) {
-            snapshot?.recentSongs.orEmpty()
+    var localRecentSongs by remember(accountKey) { mutableStateOf<List<SearchSong>>(emptyList()) }
+    // 服务端最近播放先转成 Entry 再走 mergedDisplayEntries：本地删除墓碑
+    // 必须压住服务端副本，否则删掉的记录立刻从服务端列表重现。
+    val serverRecentEntries = remember(snapshot, source, onlineAvailable, accountKey) {
+        if (source == MusicSource.Netease && onlineAvailable) {
+            snapshot?.recentSongs.orEmpty().mapIndexed { index, song ->
+                MeloXRecentPlayStore.Entry(
+                    mediaId = song.id.toString(),
+                    sourceValue = "netease",
+                    resourceId = song.id.toString(),
+                    title = song.name,
+                    artist = song.artists,
+                    album = song.album,
+                    artworkUrl = song.artworkUrl,
+                    durationMs = song.durationMs,
+                    standardJson = null,
+                    // 服务端列表无播放时间：用递减的伪时间保持其相对顺序，
+                    // 且不晚于本机真实记录的合并裁决（墓碑比较仍生效）。
+                    playedAtMs = 1L + (snapshot?.recentSongs.orEmpty().size - index),
+                )
+            }
         } else {
             emptyList()
         }
-        val seen = localRecentSongs.mapTo(mutableSetOf()) { it.recentPlayKey() }
-        // 同步回来的记录 mediaId 可能和本机不同（数字 id vs melox: 前缀），
-        // 仅按 mediaId 去重会出现「同一首歌两遍」；这里再按歌曲身份合并一次。
-        (localRecentSongs + serverRecents.filter { seen.add(it.recentPlayKey()) }).dedupeRecentSongs()
     }
+    LaunchedEffect(MeloXRecentPlayStore.revision, serverRecentEntries, accountKey) {
+        localRecentSongs = withContext(Dispatchers.IO) {
+            MeloXRecentPlayStore.mergedDisplayEntries(appContext, serverRecentEntries)
+                .mapNotNull { entry -> entry.toMusicTrack()?.let(MeloXLegacyUiBridge::track) }
+        }
+    }
+    val recentSongs = localRecentSongs
 
     // 歌单 = 自建/收藏歌单（不含「我喜欢的音乐」与本地收藏）。
     val onlinePlaylistTargets = remember(snapshot, likedSongs, onlineAvailable) {
@@ -399,6 +545,8 @@ internal fun SonifyLibraryHost(
                             isMeloXLocal = true,
                         ),
                         providedSongs = songs,
+                        cloudPlaylistId = item.id,
+                        domainLabel = "云端 · WebDAV",
                     )
                 }
         }
@@ -430,13 +578,20 @@ internal fun SonifyLibraryHost(
                         neteaseArtistId = artist.resourceId.toLongOrNull()
                             ?.takeIf { artist.sourceValue.equals("neteaseArtist", ignoreCase = true) },
                         syncSource = artist.sourceValue,
+                        syncResourceId = artist.resourceId.takeIf(String::isNotBlank),
                     )
                 }
         }
     }
     val localArtistTargets: List<SonifyArtistTarget> = remember(syncedArtistTargets) {
+        // 同名不同人（不同平台 id）不能按名字吞掉；无 id 的手动条目才按名字去重。
         val seen = HashSet<String>()
-        syncedArtistTargets.filter { seen.add(it.name.lowercase()) }
+        syncedArtistTargets.filter { target ->
+            val identity = target.syncResourceId?.let { "${target.syncSource}:$it" }
+                ?: target.neteaseArtistId?.let { "netease:$it" }
+                ?: "name:${target.name.lowercase()}"
+            seen.add(identity)
+        }
     }
     val onlineArtistTargets: List<SonifyArtistTarget> = remember(source, providerArtists, neteaseArtists) {
         if (source == MusicSource.Netease) {
@@ -475,6 +630,151 @@ internal fun SonifyLibraryHost(
         }
     }
 
+    // —— 歌单管理按域分发：本地 / 云端(WebDAV) / provider 在线 / 网易云在线。
+    // 任何一域都不许落到另一域的接口（尤其云端正 id 不能当网易云歌单 id）。
+    // 能力门控前置：不支持在线新建/重命名的域在打开表单前就说明。
+    // 网易云在线歌单无可用重命名接口 ⇒ 不给入口。
+    fun onlineCreateUnsupportedReason(): String? = when {
+        source == MusicSource.Netease ->
+            if (session.isLoggedIn) null else "请先登录网易云再新建在线歌单"
+        playlistSyncCapability != null -> null
+        else -> "${source.displayName} 不支持新建在线歌单，可在「歌单」页新建本地歌单"
+    }
+
+    fun renameUnsupportedReason(target: SonifyPlaylistTarget): String? = when {
+        target.cloudPlaylistId != null || target.localPlaylistKey != null -> null
+        target.summary.providerPlaylist != null -> {
+            val backing = target.summary.providerPlaylist
+            if (providerFor(backing.id.sourceId) is PlaylistSyncCapability) {
+                null
+            } else {
+                "${backing.id.sourceId.displayName} 不支持重命名歌单"
+            }
+        }
+        target.isNeteaseOnlinePlaylist -> "网易云歌单暂不支持在 Lyra 内重命名"
+        else -> "该歌单不支持重命名"
+    }
+
+    fun validatePlaylistName(name: String): String? = when {
+        name.isBlank() -> "歌单名称不能为空"
+        name.length > 40 -> "歌单名称不能超过 40 个字符（当前 ${name.length} 个）"
+        else -> null
+    }
+
+    fun renamePlaylistTarget(target: SonifyPlaylistTarget, name: String, onDone: (String?) -> Unit) {
+        scope.launch {
+            val failure = runCatching {
+                withContext(Dispatchers.IO) {
+                    when {
+                        target.cloudPlaylistId != null -> {
+                            if (!WebDavCloudPlaylistsStore.rename(appContext, target.cloudPlaylistId, name)) {
+                                error("云端歌单重命名失败")
+                            }
+                        }
+                        target.localPlaylistKey != null -> localProvider.renamePlaylist(
+                            com.lladlam.melox.core.music.model.MusicPlaylistSummary(
+                                id = com.lladlam.melox.core.music.model.MusicResourceId(
+                                    MusicSource.Local, target.localPlaylistKey,
+                                ),
+                                title = target.summary.name,
+                                trackCount = target.summary.trackCount,
+                            ),
+                            name,
+                        )
+                        target.summary.providerPlaylist != null -> {
+                            val backing = target.summary.providerPlaylist
+                            val sync = providerFor(backing.id.sourceId) as? PlaylistSyncCapability
+                                ?: error("${backing.id.sourceId.displayName} 不支持重命名歌单")
+                            sync.renamePlaylist(backing, name)
+                        }
+                        target.isNeteaseOnlinePlaylist ->
+                            error("网易云歌单暂不支持在 Lyra 内重命名")
+                        else -> error("该歌单不支持重命名")
+                    }
+                }
+            }.exceptionOrNull()
+            if (failure == null) {
+                localSongsRevision++
+                onRefresh()
+            }
+            onDone(failure?.meloXUserMessage("重命名失败"))
+        }
+    }
+
+    fun deletePlaylistTarget(target: SonifyPlaylistTarget, onDone: (String?) -> Unit) {
+        scope.launch {
+            val failure = runCatching {
+                withContext(Dispatchers.IO) {
+                    when {
+                        target.cloudPlaylistId != null -> {
+                            if (!WebDavCloudPlaylistsStore.delete(appContext, target.cloudPlaylistId)) {
+                                error("云端歌单删除失败")
+                            }
+                        }
+                        target.localPlaylistKey != null -> localProvider.deletePlaylist(
+                            com.lladlam.melox.core.music.model.MusicPlaylistSummary(
+                                id = com.lladlam.melox.core.music.model.MusicResourceId(
+                                    MusicSource.Local, target.localPlaylistKey,
+                                ),
+                                title = target.summary.name,
+                                trackCount = target.summary.trackCount,
+                            ),
+                        )
+                        target.summary.providerPlaylist != null -> {
+                            val backing = target.summary.providerPlaylist
+                            val sync = providerFor(backing.id.sourceId) as? PlaylistSyncCapability
+                                ?: error("${backing.id.sourceId.displayName} 不支持删除歌单")
+                            if (!sync.canDeletePlaylists) {
+                                error("${backing.id.sourceId.displayName} 不支持删除歌单")
+                            }
+                            sync.deletePlaylist(backing)
+                        }
+                        target.isNeteaseOnlinePlaylist -> {
+                            val uid = session.profile?.userId
+                            if (uid == null || target.summary.creatorUserId == null ||
+                                target.summary.creatorUserId == uid
+                            ) {
+                                operationsClient.deletePlaylist(target.summary.id)
+                            } else {
+                                operationsClient.setPlaylistSubscribed(target.summary.id, false)
+                            }
+                        }
+                        else -> error("该歌单不支持删除")
+                    }
+                }
+            }.exceptionOrNull()
+            if (failure == null) {
+                localSongsRevision++
+                onRefresh()
+            }
+            onDone(failure?.meloXUserMessage("删除失败"))
+        }
+    }
+
+    fun createPlaylistTarget(name: String, online: Boolean, onDone: (String?) -> Unit) {
+        scope.launch {
+            val failure = runCatching {
+                withContext(Dispatchers.IO) {
+                    if (!online) {
+                        localProvider.createPlaylist(name)
+                    } else if (source == MusicSource.Netease) {
+                        if (!session.isLoggedIn) error("请先登录网易云")
+                        operationsClient.createPlaylist(name, privatePlaylist = false)
+                    } else {
+                        val sync = playlistSyncCapability
+                            ?: error("${source.displayName} 不支持新建在线歌单")
+                        sync.createPlaylist(name)
+                    }
+                }
+            }.exceptionOrNull()
+            if (failure == null) {
+                localSongsRevision++
+                onRefresh()
+            }
+            onDone(failure?.meloXUserMessage("新建歌单失败"))
+        }
+    }
+
     val pageBackground = MaterialTheme.colorScheme.background
     AnimatedContent(
         targetState = current,
@@ -510,6 +810,7 @@ internal fun SonifyLibraryHost(
                     isMeloXLocal = true,
                 ),
                 providedSongs = unifiedFavoriteTracks,
+                domainLabel = "本地",
             )
             val localEntries = buildList {
                 add(
@@ -540,16 +841,31 @@ internal fun SonifyLibraryHost(
                 if (activeDownloadCount > 0) add(
                     SonifyLibraryEntry(
                         label = "下载",
-                        subtitle = "$activeDownloadCount 首正在下载",
+                        subtitle = "$activeDownloadCount 首下载任务",
                         icon = MeloXSymbol.Download,
                     ) {
                         push(SonifyLibraryRoute.DownloadProgress)
                     },
                 )
             }
-            // 在线区依赖账号：未登录时整段不展示，本地区不受影响。
+            // 在线区依赖账号：未登录时展示登录引导（而不是整段消失让用户
+            // 以为歌单丢了）；艺人/专辑入口按 LibraryCollectionCapability
+            // 门控——QQ 有该能力就展示，无能力的源不给恒空入口。
             val onlineEntries = buildList {
-                if (onlineAvailable) {
+                if (!onlineAvailable) {
+                    if (source != MusicSource.Local) {
+                        add(
+                            SonifyLibraryEntry(
+                                label = "在线音乐",
+                                subtitle = "登录 ${source.displayName} 后显示在线歌单、艺人与专辑",
+                                icon = MeloXSymbol.Person,
+                            ) {
+                                if (onLogin != null) onLogin()
+                                else toast("请先在「音乐服务」中登录 ${source.displayName}")
+                            },
+                        )
+                    }
+                } else {
                     if (source == MusicSource.Netease) {
                         add(
                             SonifyLibraryEntry("每日推荐", icon = MeloXSymbol.Calendar) {
@@ -562,9 +878,9 @@ internal fun SonifyLibraryHost(
                             push(SonifyLibraryRoute.OnlinePlaylists)
                         },
                     )
-                    // QQ 音乐的关注艺人接口只回名字不回头像，收藏专辑也常为空，
-                    // 展示出来体验不好，先隐藏这两项（艺人/专辑数据仍同步保留）。
-                    if (source != MusicSource.QQMusic) {
+                    val hasCollections = source == MusicSource.Netease ||
+                        libraryCollectionCapability != null
+                    if (hasCollections) {
                         add(
                             SonifyLibraryEntry("在线艺人", icon = MeloXSymbol.Person) {
                                 push(SonifyLibraryRoute.OnlineArtists)
@@ -594,7 +910,7 @@ internal fun SonifyLibraryHost(
             onBack = { pop() },
             onPlay = { queue, index ->
                 val song = queue.getOrNull(index) ?: return@SonifyNormalMusicPage
-                PlaybackCommands.playQueue(context, queue, song.id)
+                PlaybackCommands.playQueue(context, queue.rotatedAt(index), song.id)
             },
             onMore = { song, queue ->
                 selectedSong = song
@@ -621,7 +937,7 @@ internal fun SonifyLibraryHost(
             onBack = { pop() },
             onPlay = { queue, index ->
                 val song = queue.getOrNull(index) ?: return@SonifyNormalMusicPage
-                PlaybackCommands.playQueue(context, queue, song.id)
+                PlaybackCommands.playQueue(context, queue.rotatedAt(index), song.id)
             },
             onMore = { song, queue ->
                 selectedSong = song
@@ -639,7 +955,7 @@ internal fun SonifyLibraryHost(
                     dailyError = null
                     runCatching { libraryClient.dailyRecommendedSongs() }
                         .onSuccess { dailySongs = it }
-                        .onFailure { dailyError = it.message ?: "每日推荐加载失败" }
+                        .onFailure { dailyError = it.meloXUserMessage("每日推荐加载失败") }
                     dailyLoading = false
                 }
             },
@@ -651,7 +967,7 @@ internal fun SonifyLibraryHost(
                     dailyLoading = true
                     runCatching { libraryClient.dailyRecommendedSongs() }
                         .onSuccess { dailySongs = it }
-                        .onFailure { dailyError = it.message ?: "每日推荐加载失败" }
+                        .onFailure { dailyError = it.meloXUserMessage("每日推荐加载失败") }
                     dailyLoading = false
                 }
             },
@@ -666,7 +982,7 @@ internal fun SonifyLibraryHost(
             onBack = { pop() },
             onPlay = { queue, index ->
                 val song = queue.getOrNull(index) ?: return@SonifyNormalMusicPage
-                PlaybackCommands.playQueue(context, queue, song.id)
+                PlaybackCommands.playQueue(context, queue.rotatedAt(index), song.id)
             },
             onMore = { song, queue ->
                 selectedSong = song
@@ -680,9 +996,14 @@ internal fun SonifyLibraryHost(
             },
             onDeleteSong = { song ->
                 scope.launch {
-                    withContext(Dispatchers.IO) {
-                        song.providerTrack?.id?.value?.let(localMusicRepository::removeTrack)
-                    }
+                    val failure = runCatching {
+                        withContext(Dispatchers.IO) {
+                            val key = song.providerTrack?.id?.value
+                                ?: error("这首歌没有本地曲目记录")
+                            localMusicRepository.removeTrack(key)
+                        }
+                    }.exceptionOrNull()
+                    if (failure != null) toast(failure.meloXUserMessage("删除失败"))
                     localSongsRevision++
                 }
             },
@@ -704,7 +1025,7 @@ internal fun SonifyLibraryHost(
                         neteaseAlbumsLoading = true
                         runCatching { detailsClient.savedAlbums(userId = session.profile?.userId ?: 0L) }
                             .onSuccess { neteaseAlbums = it }
-                            .onFailure { neteaseAlbumsError = it.message ?: "收藏专辑加载失败" }
+                            .onFailure { neteaseAlbumsError = it.meloXUserMessage("收藏专辑加载失败") }
                         neteaseAlbumsLoading = false
                     }
                 } else {
@@ -721,16 +1042,36 @@ internal fun SonifyLibraryHost(
             var loadedProviderSongs by remember(target) {
                 mutableStateOf<List<SearchSong>?>(target.localSongs.takeIf { it.isNotEmpty() })
             }
-            LaunchedEffect(target) {
+            var albumLoadError by remember(target) { mutableStateOf<String?>(null) }
+            var albumReloadToken by remember(target) { mutableIntStateOf(0) }
+            LaunchedEffect(target, albumReloadToken) {
                 if (target.neteaseAlbumId == null && target.localSongs.isEmpty() && loadedProviderSongs == null) {
+                    // 查专辑所属音源的 provider，不用当前选中服务的能力对象。
+                    val ownCapability = target.providerAlbum?.let { album ->
+                        providerFor(album.id.sourceId) as? AlbumCapability
+                    } ?: albumCapability
                     loadSonifyAlbum(
                         target = target,
                         detailsClient = detailsClient,
-                        albumCapability = albumCapability,
+                        albumCapability = ownCapability,
                     ).onSuccess { loadedProviderSongs = it.songs }
+                        .onFailure { albumLoadError = it.meloXUserMessage("专辑加载失败") }
                 }
             }
             when {
+                albumLoadError != null && loadedProviderSongs == null -> SonifyNormalMusicPage(
+                    title = target.title,
+                    songs = emptyList(),
+                    emptyText = "专辑暂无歌曲",
+                    error = albumLoadError,
+                    onBack = { pop() },
+                    onPlay = { _, _ -> },
+                    onMore = { _, _ -> },
+                    onRetry = {
+                        albumLoadError = null
+                        albumReloadToken++
+                    },
+                )
                 target.neteaseAlbumId != null -> MeloXUnifiedAlbumDetailScreen(
                     albumId = target.neteaseAlbumId,
                     onBack = { pop() },
@@ -772,7 +1113,7 @@ internal fun SonifyLibraryHost(
                         neteaseArtistsLoading = true
                         runCatching { detailsClient.followedArtists() }
                             .onSuccess { neteaseArtists = it }
-                            .onFailure { neteaseArtistsError = it.message ?: "关注艺人加载失败" }
+                            .onFailure { neteaseArtistsError = it.meloXUserMessage("关注艺人加载失败") }
                         neteaseArtistsLoading = false
                     }
                 } else {
@@ -789,36 +1130,69 @@ internal fun SonifyLibraryHost(
             onBack = { pop() },
             onPlay = { queue, index ->
                 val song = queue.getOrNull(index) ?: return@SonifyArtistPage
-                PlaybackCommands.playQueue(context, queue, song.id)
+                PlaybackCommands.playQueue(context, queue.rotatedAt(index), song.id)
             },
             onMoreSong = { song, queue ->
                 selectedSong = song
                 selectedQueue = queue
             },
             onOpenAlbum = { album -> push(SonifyLibraryRoute.Album(album.asSonifyTarget())) },
+            onOpenProviderAlbum = { album -> push(SonifyLibraryRoute.Album(album.asSonifyTarget())) },
             loadArtist = {
                 loadSonifyArtist(
                     context = context,
                     target = route.target,
                     detailsClient = detailsClient,
-                    artistCapability = artistCapability,
-                    // 跨平台关注联动：同步/手动关注库里已有同名艺人即显示已关注。
+                    artistCapability = route.target.providerArtist?.let { artist ->
+                        providerFor(artist.id.sourceId) as? ArtistCapability
+                    } ?: artistCapability,
+                    // 关注联动按身份匹配：有平台 id 只认 id；无 id 的手动条目
+                    // 才按名字（同名不同人不能互相冒充已关注）。
                     followedInSyncStore = com.lladlam.melox.core.music.provider.MeloXFollowedArtistsStore
                         .entries(appContext)
-                        .any { it.name.equals(route.target.name, ignoreCase = true) },
+                        .any { entry ->
+                            val target = route.target
+                            when {
+                                target.syncResourceId != null ->
+                                    entry.resourceId == target.syncResourceId &&
+                                        entry.sourceValue.equals(target.syncSource.orEmpty(), ignoreCase = true)
+                                target.neteaseArtistId != null ->
+                                    entry.resourceId == target.neteaseArtistId.toString()
+                                target.providerArtist != null ->
+                                    entry.resourceId == target.providerArtist.id.value
+                                else -> entry.resourceId.isBlank() &&
+                                    entry.name.equals(target.name, ignoreCase = true)
+                            }
+                        },
                 )
             },
             // 关注/取关只写本地关注列表（随 WebDAV 同步），不触碰任何在线平台的
-            // 真实关注状态；同一位歌手在哪个平台点效果一致，避免跨平台重复。
+            // 真实关注状态——这是明示的本地关注，操作后 toast 说明，不静默。
+            // 取关只删身份匹配的那条，同名不同人不连带。
             setFollowed = { followed ->
                 runCatching {
                     if (followed) {
                         com.lladlam.melox.core.music.provider.MeloXFollowedArtistsStore.add(appContext, route.target.name)
+                        toast("已本地关注「${route.target.name}」（未同步到平台账号）")
                     } else {
+                        val target = route.target
                         val entry = com.lladlam.melox.core.music.provider.MeloXFollowedArtistsStore
                             .entries(appContext)
-                            .firstOrNull { it.name.equals(route.target.name, ignoreCase = true) }
+                            .firstOrNull { candidate ->
+                                when {
+                                    target.syncResourceId != null ->
+                                        candidate.resourceId == target.syncResourceId &&
+                                            candidate.sourceValue.equals(target.syncSource.orEmpty(), ignoreCase = true)
+                                    target.neteaseArtistId != null ->
+                                        candidate.resourceId == target.neteaseArtistId.toString()
+                                    target.providerArtist != null ->
+                                        candidate.resourceId == target.providerArtist.id.value
+                                    else -> candidate.resourceId.isBlank() &&
+                                        candidate.name.equals(target.name, ignoreCase = true)
+                                }
+                            }
                         entry?.let { com.lladlam.melox.core.music.provider.MeloXFollowedArtistsStore.remove(appContext, it.key) }
+                        toast("已取消本地关注「${route.target.name}」")
                     }
                 }.map { }
             },
@@ -837,6 +1211,34 @@ internal fun SonifyLibraryHost(
             refreshing = loading,
             loading = loading && cloudAndOnlinePlaylistTargets.isEmpty(),
             error = errorMessage.takeIf { cloudAndOnlinePlaylistTargets.isEmpty() && onlineAvailable },
+            title = "在线歌单",
+            emptyText = if (onlineAvailable) {
+                "暂无在线歌单"
+            } else {
+                "登录 ${source.displayName} 后显示在线歌单"
+            },
+            onAddPlaylist = {
+                val unsupported = onlineCreateUnsupportedReason()
+                if (unsupported != null) {
+                    toast(unsupported)
+                } else {
+                    createOnlinePlaylist = true
+                    createPlaylistName = ""
+                    createPlaylistError = null
+                    showCreatePlaylistDialog = true
+                }
+            },
+            onRenamePlaylist = { target ->
+                val unsupported = renameUnsupportedReason(target)
+                if (unsupported != null) {
+                    toast(unsupported)
+                } else {
+                    renamingTarget = target
+                    renamePlaylistName = target.summary.name
+                    renamePlaylistError = null
+                }
+            },
+            onDeletePlaylist = { target -> deletePlaylistError = null; deletingTarget = target },
         )
 
         SonifyLibraryRoute.Playlists -> SonifyPlaylistsPage(
@@ -848,69 +1250,96 @@ internal fun SonifyLibraryHost(
             loading = loading && libraryPlaylistTargets.isEmpty(),
             error = errorMessage.takeIf { libraryPlaylistTargets.isEmpty() && onlineAvailable },
             onAddPlaylist = {
+                createOnlinePlaylist = false
                 createPlaylistName = ""
+                createPlaylistError = null
                 showCreatePlaylistDialog = true
             },
             onRenamePlaylist = { target ->
-                renamingTarget = target
-                renamePlaylistName = target.summary.name
-            },
-            onDeletePlaylist = { target ->
-                val key = target.localPlaylistKey ?: return@SonifyPlaylistsPage
-                scope.launch {
-                    runCatching {
-                        withContext(Dispatchers.IO) {
-                            localProvider.deletePlaylist(
-                                com.lladlam.melox.core.music.model.MusicPlaylistSummary(
-                                    id = com.lladlam.melox.core.music.model.MusicResourceId(MusicSource.Local, key),
-                                    title = target.summary.name,
-                                    trackCount = target.summary.trackCount,
-                                ),
-                            )
-                        }
-                    }
-                    localSongsRevision++
+                val unsupported = renameUnsupportedReason(target)
+                if (unsupported != null) {
+                    toast(unsupported)
+                } else {
+                    renamingTarget = target
+                    renamePlaylistName = target.summary.name
+                    renamePlaylistError = null
                 }
             },
+            onDeletePlaylist = { target -> deletePlaylistError = null; deletingTarget = target },
         )
 
         is SonifyLibraryRoute.Playlist -> {
-            val provided = route.target.providedSongs
-            val localPlaylistKey = route.target.localPlaylistKey
+            val target = route.target
+            val provided = target.providedSongs
             if (provided != null) {
                 MeloXUnifiedSongListDetailScreen(
-                    playlist = route.target.summary,
+                    playlist = target.summary,
                     songs = provided,
                     onBack = { pop() },
-                    source = if (route.target.summary.isMeloXLocal) null else MusicSource.Local,
-                    onRemoveFromPlaylist = localPlaylistKey?.let { key ->
+                    // 域由 target 显式决定，不从第一首歌的来源推导。
+                    source = target.summary.providerPlaylist?.id?.sourceId?.builtIn,
+                    domainLabel = target.resolvedDomainLabel,
+                    isNeteasePlaylist = target.isNeteaseOnlinePlaylist,
+                    onRemoveFromPlaylist = if (
+                        target.localPlaylistKey != null || target.cloudPlaylistId != null
+                    ) {
                         { song ->
-                            song.providerTrack?.let { track ->
-                                scope.launch {
-                                    runCatching {
-                                        withContext(Dispatchers.IO) {
-                                            localProvider.removeTrackFromPlaylist(
-                                                track,
-                                                com.lladlam.melox.core.music.model.MusicPlaylistSummary(
-                                                    id = com.lladlam.melox.core.music.model.MusicResourceId(MusicSource.Local, key),
-                                                    title = route.target.summary.name,
-                                                    trackCount = route.target.summary.trackCount,
-                                                ),
-                                            )
+                            scope.launch {
+                                val failure = runCatching {
+                                    withContext(Dispatchers.IO) {
+                                        when {
+                                            target.cloudPlaylistId != null -> {
+                                                val stableKey = song.providerTrack?.let { track ->
+                                                    WebDavLyraCodec.stableKeyOf(track)
+                                                } ?: WebDavLyraCodec.stableKeyOf(
+                                                    "netease", song.id.toString(),
+                                                )
+                                                if (!WebDavCloudPlaylistsStore.removeTrack(
+                                                        appContext, target.cloudPlaylistId, stableKey,
+                                                    )
+                                                ) {
+                                                    error("云端歌单移除歌曲失败")
+                                                }
+                                            }
+                                            target.localPlaylistKey != null -> {
+                                                val track = song.providerTrack
+                                                    ?: error("这首歌没有本地曲目记录，无法移除")
+                                                localProvider.removeTrackFromPlaylist(
+                                                    track,
+                                                    com.lladlam.melox.core.music.model.MusicPlaylistSummary(
+                                                        id = com.lladlam.melox.core.music.model.MusicResourceId(
+                                                            MusicSource.Local, target.localPlaylistKey,
+                                                        ),
+                                                        title = target.summary.name,
+                                                        trackCount = target.summary.trackCount,
+                                                    ),
+                                                )
+                                            }
+                                            else -> error("该歌单不支持移除歌曲")
                                         }
                                     }
+                                }.exceptionOrNull()
+                                if (failure != null) {
+                                    // 失败不做乐观移除：列表保持原样并明确报错。
+                                    toast(failure.meloXUserMessage("移除失败"))
+                                } else {
                                     val index = stack.indexOfLast {
-                                        it is SonifyLibraryRoute.Playlist && it.target.localPlaylistKey == key
+                                        it is SonifyLibraryRoute.Playlist &&
+                                            it.contentKey == route.contentKey
                                     }
                                     if (index >= 0) {
                                         val currentRoute = stack[index] as SonifyLibraryRoute.Playlist
-                                        val target = currentRoute.target
-                                        val remaining = target.providedSongs?.filterNot { it.id == song.id }
+                                        val current = currentRoute.target
+                                        val before = current.providedSongs.orEmpty()
+                                        // 本地/云端移除按歌曲身份删全部副本，计数按实际移除数扣。
+                                        val remaining = before.filterNot { it.id == song.id }
+                                        val removedCount = before.size - remaining.size
                                         stack[index] = currentRoute.copy(
-                                            target = target.copy(
-                                                summary = target.summary.copy(
-                                                    trackCount = (target.summary.trackCount - 1).coerceAtLeast(0),
-                                                    coverUrl = remaining?.firstNotNullOfOrNull { item ->
+                                            target = current.copy(
+                                                summary = current.summary.copy(
+                                                    trackCount = (current.summary.trackCount - removedCount)
+                                                        .coerceAtLeast(0),
+                                                    coverUrl = remaining.firstNotNullOfOrNull { item ->
                                                         item.artworkUrl?.takeIf(String::isNotBlank)
                                                     },
                                                 ),
@@ -922,12 +1351,16 @@ internal fun SonifyLibraryHost(
                                 }
                             }
                         }
+                    } else {
+                        null
                     },
                 )
             } else {
                 MeloXUnifiedPlaylistDetailScreen(
-                    playlist = route.target.summary,
+                    playlist = target.summary,
                     onBack = { pop() },
+                    domainLabel = target.resolvedDomainLabel,
+                    isNeteasePlaylist = target.isNeteaseOnlinePlaylist,
                 )
             }
         }
@@ -949,15 +1382,55 @@ internal fun SonifyLibraryHost(
     }
 
     if (showCreatePlaylistDialog) {
-        MeloXGlassDialog(visible = true, onDismiss = { showCreatePlaylistDialog = false }) {
-            Text("新建歌单", style = MeloXTypography.title2.inheritAmbientFamily(), fontWeight = FontWeight.Bold)
-            OutlinedTextField(
+        val existingNames = (libraryPlaylistTargets + onlinePlaylistTargets)
+            .map { it.summary.name }
+        val duplicateName = createPlaylistName.trim().isNotEmpty() &&
+            existingNames.any { it.equals(createPlaylistName.trim(), ignoreCase = true) }
+        MeloXGlassDialog(
+            visible = true,
+            onDismiss = { if (!createPlaylistBusy) showCreatePlaylistDialog = false },
+        ) {
+            Text(
+                if (createOnlinePlaylist) "新建在线歌单" else "新建歌单",
+                style = MeloXTypography.title2.inheritAmbientFamily(),
+                fontWeight = FontWeight.Bold,
+            )
+            Text(
+                if (createOnlinePlaylist) {
+                    onlineCreateUnsupportedReason()
+                        ?: "将在 ${source.displayName} 创建，不会改建本地歌单。"
+                } else {
+                    "本地歌单只保存在本机，不会同步到云端。"
+                },
+                fontSize = 13.sp,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
+                modifier = Modifier.padding(top = 6.dp),
+            )
+            MeloXGlassTextField(
                 value = createPlaylistName,
-                onValueChange = { createPlaylistName = it.take(40) },
-                singleLine = true,
-                label = { Text("歌单名称") },
+                onValueChange = {
+                    createPlaylistName = it
+                    createPlaylistError = null
+                },
+                placeholder = { Text("歌单名称") },
                 modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
             )
+            if (duplicateName) {
+                Text(
+                    "已有同名歌单，创建后将出现两个同名歌单（靠域徽标区分）。",
+                    fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.padding(top = 8.dp),
+                )
+            }
+            createPlaylistError?.let { message ->
+                Text(
+                    message,
+                    fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.padding(top = 8.dp),
+                )
+            }
             Row(
                 Modifier.fillMaxWidth().padding(top = 16.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -965,35 +1438,65 @@ internal fun SonifyLibraryHost(
                 MeloXGlassButton(
                     onClick = { showCreatePlaylistDialog = false },
                     modifier = Modifier.weight(1f),
+                    enabled = !createPlaylistBusy,
                     contentPadding = PaddingValues(vertical = 11.dp),
                 ) { Text("取消") }
                 MeloXGlassButton(
                     onClick = {
-                        val name = createPlaylistName.trim().ifBlank { "新建歌单" }
-                        showCreatePlaylistDialog = false
-                        scope.launch {
-                            runCatching { withContext(Dispatchers.IO) { localProvider.createPlaylist(name) } }
-                            localSongsRevision++
+                        val name = createPlaylistName.trim()
+                        val invalid = validatePlaylistName(name)
+                        if (invalid != null) {
+                            createPlaylistError = invalid
+                        } else if (!createPlaylistBusy) {
+                            createPlaylistBusy = true
+                            createPlaylistTarget(name, createOnlinePlaylist) { failure ->
+                                createPlaylistBusy = false
+                                if (failure == null) {
+                                    showCreatePlaylistDialog = false
+                                } else {
+                                    createPlaylistError = failure
+                                }
+                            }
                         }
                     },
                     modifier = Modifier.weight(1f),
+                    enabled = !createPlaylistBusy,
                     style = MeloXGlassButtonStyle.BorderedProminent,
                     contentPadding = PaddingValues(vertical = 11.dp),
-                ) { Text("创建") }
+                ) { Text(if (createPlaylistBusy) "创建中…" else "创建") }
             }
         }
     }
 
     renamingTarget?.let { target ->
-        MeloXGlassDialog(visible = true, onDismiss = { renamingTarget = null }) {
+        MeloXGlassDialog(
+            visible = true,
+            onDismiss = { if (!renamePlaylistBusy) renamingTarget = null },
+        ) {
             Text("重命名歌单", style = MeloXTypography.title2.inheritAmbientFamily(), fontWeight = FontWeight.Bold)
-            OutlinedTextField(
+            Text(
+                "${target.resolvedDomainLabel} · ${target.summary.name}",
+                fontSize = 13.sp,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
+                modifier = Modifier.padding(top = 6.dp),
+            )
+            MeloXGlassTextField(
                 value = renamePlaylistName,
-                onValueChange = { renamePlaylistName = it.take(40) },
-                singleLine = true,
-                label = { Text("歌单名称") },
+                onValueChange = {
+                    renamePlaylistName = it
+                    renamePlaylistError = null
+                },
+                placeholder = { Text("歌单名称") },
                 modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
             )
+            renamePlaylistError?.let { message ->
+                Text(
+                    message,
+                    fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.padding(top = 8.dp),
+                )
+            }
             Row(
                 Modifier.fillMaxWidth().padding(top = 16.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -1001,39 +1504,78 @@ internal fun SonifyLibraryHost(
                 MeloXGlassButton(
                     onClick = { renamingTarget = null },
                     modifier = Modifier.weight(1f),
+                    enabled = !renamePlaylistBusy,
                     contentPadding = PaddingValues(vertical = 11.dp),
                 ) { Text("取消") }
                 MeloXGlassButton(
                     onClick = {
-                        val key = target.localPlaylistKey
-                        val name = renamePlaylistName.trim().ifBlank { target.summary.name }
-                        renamingTarget = null
-                        if (key != null) {
-                            scope.launch {
-                                runCatching {
-                                    withContext(Dispatchers.IO) {
-                                        localProvider.renamePlaylist(
-                                            com.lladlam.melox.core.music.model.MusicPlaylistSummary(
-                                                id = com.lladlam.melox.core.music.model.MusicResourceId(MusicSource.Local, key),
-                                                title = target.summary.name,
-                                                trackCount = target.summary.trackCount,
-                                            ),
-                                            name,
-                                        )
-                                    }
+                        val name = renamePlaylistName.trim()
+                        val invalid = validatePlaylistName(name)
+                        if (invalid != null) {
+                            renamePlaylistError = invalid
+                        } else if (!renamePlaylistBusy) {
+                            renamePlaylistBusy = true
+                            renamePlaylistTarget(target, name) { failure ->
+                                renamePlaylistBusy = false
+                                if (failure == null) {
+                                    renamingTarget = null
+                                } else {
+                                    renamePlaylistError = failure
                                 }
-                                localSongsRevision++
                             }
                         }
                     },
                     modifier = Modifier.weight(1f),
+                    enabled = !renamePlaylistBusy,
                     style = MeloXGlassButtonStyle.BorderedProminent,
                     contentPadding = PaddingValues(vertical = 11.dp),
-                ) { Text("确定") }
+                ) { Text(if (renamePlaylistBusy) "保存中…" else "确定") }
             }
         }
     }
 
+    deletingTarget?.let { target ->
+        MeloXGlassConfirmDialog(
+            title = "删除歌单",
+            body = "确定删除${target.resolvedDomainLabel}歌单「${target.summary.name}」吗？" +
+                if (target.isNeteaseOnlinePlaylist &&
+                    target.summary.creatorUserId != null &&
+                    session.profile?.userId != null &&
+                    target.summary.creatorUserId != session.profile?.userId
+                ) {
+                    "这将取消收藏该歌单。"
+                } else {
+                    "歌单内的歌曲记录将一并移除，此操作不可撤销。"
+                },
+            confirmLabel = "删除",
+            destructive = true,
+            busy = deletePlaylistBusy,
+            busyLabel = "删除中…",
+            // Parity with classic: failure stays inline in the dialog with
+            // retry, never toast-and-close.
+            error = deletePlaylistError,
+            onConfirm = {
+                if (!deletePlaylistBusy) {
+                    deletePlaylistBusy = true
+                    deletePlaylistError = null
+                    deletePlaylistTarget(target) { failure ->
+                        deletePlaylistBusy = false
+                        if (failure == null) {
+                            deletingTarget = null
+                        } else {
+                            deletePlaylistError = failure
+                        }
+                    }
+                }
+            },
+            onDismiss = {
+                if (!deletePlaylistBusy) {
+                    deletingTarget = null
+                    deletePlaylistError = null
+                }
+            },
+        )
+    }
     if (showImportDialog) {
         MeloXGlassDialog(
             visible = true,
@@ -1048,7 +1590,7 @@ internal fun SonifyLibraryHost(
                     color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
                     modifier = Modifier.padding(bottom = 6.dp),
                 )
-                TextButton(
+                MeloXGlassButton(
                     onClick = {
                         importSelected = if (importSelected.size == importCandidates.size) {
                             emptySet()
@@ -1056,8 +1598,12 @@ internal fun SonifyLibraryHost(
                             importCandidates.map { it.fileKey }.toSet()
                         }
                     },
+                    style = MeloXGlassButtonStyle.Plain,
                 ) {
-                    Text(if (importSelected.size == importCandidates.size) "取消全选" else "全选")
+                    Text(
+                        if (importSelected.size == importCandidates.size) "取消全选" else "全选",
+                        fontSize = 14.sp,
+                    )
                 }
                 LazyColumn {
                     itemsIndexed(importCandidates, key = { index, track -> "import-$index-${track.fileKey}" }) { _, track ->
@@ -1106,32 +1652,51 @@ internal fun SonifyLibraryHost(
                 ) { Text("取消") }
                 MeloXGlassButton(
                     onClick = {
-                        val before = localMusicRepository.tracks().map { it.fileKey }.toSet()
-                        val selectedTracks = importCandidates.filter { it.fileKey in importSelected }
-                        val added = selectedTracks.count { it.fileKey !in before }
-                        showImportDialog = false
-                        scope.launch {
-                            withContext(Dispatchers.IO) { localMusicRepository.mergeTracks(selectedTracks) }
-                            // scanCandidates 不提取封面：导入后同步提取内嵌封面，
-                            // 完成后再刷新列表，避免「导入了但没封面」。
-                            withContext(Dispatchers.IO) { localMediaScanner.extractArtworkNow(selectedTracks) }
-                            localSongsRevision++
+                        if (!importLoading) {
+                            val selectedTracks = importCandidates.filter { it.fileKey in importSelected }
+                            importLoading = true
+                            scope.launch {
+                                // 全部 IO 在后台线程；完成消息只在真正导入结束后发。
+                                val result = runCatching {
+                                    withContext(Dispatchers.IO) {
+                                        val before = localMusicRepository.tracks()
+                                            .map { it.fileKey }.toSet()
+                                        val added = selectedTracks.count { it.fileKey !in before }
+                                        localMusicRepository.mergeTracks(selectedTracks)
+                                        // scanCandidates 不提取封面：导入后同步提取内嵌封面，
+                                        // 完成后再刷新列表，避免「导入了但没封面」。
+                                        localMediaScanner.extractArtworkNow(selectedTracks)
+                                        added
+                                    }
+                                }
+                                importLoading = false
+                                result.onSuccess { added ->
+                                    showImportDialog = false
+                                    localSongsRevision++
+                                    toast("已导入 ${selectedTracks.size} 首，新增 $added 首")
+                                }.onFailure { failure ->
+                                    toast(failure.meloXUserMessage("导入本地歌曲失败"))
+                                }
+                            }
                         }
-                        android.widget.Toast.makeText(
-                            context,
-                            "已导入 ${selectedTracks.size} 首，新增 $added 首",
-                            android.widget.Toast.LENGTH_SHORT,
-                        ).show()
                     },
                     modifier = Modifier.weight(1f),
                     enabled = !importLoading,
                     style = MeloXGlassButtonStyle.BorderedProminent,
                     contentPadding = PaddingValues(vertical = 11.dp),
-                ) { Text("导入") }
+                ) { Text(if (importLoading) "导入中…" else "导入") }
             }
         }
     }
 }
+
+/**
+ * 队列从被点中的那一首开始：playQueue 按 id 定位，重复歌会定位到第一份；
+ * 旋转队列后被点中的副本成为队首，后续顺序不变，前面的歌排到队尾，
+ * 完整队列不丢失。
+ */
+internal fun List<SearchSong>.rotatedAt(index: Int): List<SearchSong> =
+    if (index <= 0 || index >= size) this else drop(index) + take(index)
 
 /** Stable negative legacy id for a local (not provider-backed) playlist. */
 private fun localPlaylistLegacyId(value: String): Long {
@@ -1268,6 +1833,17 @@ private suspend fun loadSonifyPlaylist(
                 target.summary.coverUrl ?: (target.providedSongs ?: likedSongs).firstNotNullOfOrNull { it.artworkUrl },
             description = target.summary.description,
             songs = target.providedSongs ?: likedSongs,
+            creatorName = target.summary.creatorName,
+        )
+    }
+    if (target.providedSongs != null) {
+        // 本地/云端/我喜欢都由宿主提供歌曲；不能把所有 isMeloXLocal
+        // 都当成统一收藏（云端/本地歌单会串成我喜欢）。
+        return@runCatching SonifyPlaylistData(
+            name = target.summary.name,
+            artworkUrl = target.summary.coverUrl,
+            description = target.summary.description,
+            songs = target.providedSongs,
             creatorName = target.summary.creatorName,
         )
     }

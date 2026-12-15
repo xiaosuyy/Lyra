@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -44,7 +45,12 @@ import com.lladlam.melox.ui.account.BilibiliLoginScreen
 import com.lladlam.melox.ui.account.SpotifyLoginScreen
 import com.lladlam.melox.ui.account.YouTubeLoginScreen
 import com.lladlam.melox.ui.glass.meloXContentSurface
+import com.lladlam.melox.ui.glass.MeloXDialogButtonTier
 import com.lladlam.melox.ui.glass.MeloXGlassDialog
+import com.lladlam.melox.ui.glass.MeloXGlassDialogScaffold
+import com.lladlam.melox.ui.glass.MeloXInlineMessage
+import com.lladlam.melox.ui.glass.MeloXInlineMessageText
+import com.lladlam.melox.ui.glass.rememberLastNonNull
 import com.lladlam.melox.ui.glass.MeloXGlassButton
 import com.lladlam.melox.ui.glass.MeloXGlassButtonStyle
 import com.lladlam.melox.ui.glass.MeloXGlassSheet
@@ -53,6 +59,8 @@ import kotlinx.coroutines.launch
 
 private enum class ProviderAccountAction {
     Logout,
+    LogoutAll,
+    LogoutPlaybackOnly,
     SwitchAccount,
 }
 
@@ -95,9 +103,15 @@ fun ProviderSettingsHub(
     var showSpotifyLogin by remember(currentSource) { mutableStateOf(false) }
     var showYouTubeLogin by remember(currentSource) { mutableStateOf(false) }
     var loginRevision by remember(currentSource) { mutableStateOf(0) }
+    LaunchedEffect(loginRevision) {
+        if (loginRevision > 0 && accountManager.state(currentSource).loggedIn) {
+            com.lladlam.melox.ui.account.SessionExpiry.clear(context, currentSource)
+        }
+    }
     var pendingAccountAction by remember { mutableStateOf<PendingProviderAccountAction?>(null) }
     var showLiteVipClaim by remember { mutableStateOf(false) }
-    var liteVipClaimMessage by remember { mutableStateOf<String?>(null) }
+    var liteVipClaimMessage by remember { mutableStateOf<MeloXInlineMessage?>(null) }
+    var liteVipClaimBusy by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
 
     var unifiedEnabled by remember {
@@ -192,15 +206,14 @@ fun ProviderSettingsHub(
         onOpenMessages = onOpenMessages,
     )
 
-    if (showServiceDialog) {
-        val currentAccount = remember(loginRevision, currentSource, showServiceDialog) {
-            accountManager.state(currentSource)
-        }
-        MeloXGlassSheet(
-            visible = true,
-            onDismiss = { showServiceDialog = false },
-            modifier = Modifier.fillMaxHeight(0.88f),
-        ) {
+    val currentAccount = remember(loginRevision, currentSource, showServiceDialog) {
+        accountManager.state(currentSource)
+    }
+    MeloXGlassSheet(
+        visible = showServiceDialog,
+        onDismiss = { showServiceDialog = false },
+        modifier = Modifier.fillMaxHeight(0.88f),
+    ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -213,7 +226,7 @@ fun ProviderSettingsHub(
                         stringResource(R.string.provider_switch_source_hint),
                         fontSize = 12.sp,
                         lineHeight = 18.sp,
-                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.58f),
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.68f),
                     )
                     Spacer(Modifier.height(14.dp))
 
@@ -234,7 +247,7 @@ fun ProviderSettingsHub(
                     Text(
                         stringResource(R.string.provider_current_account),
                         fontSize = 13.sp,
-                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.48f),
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.68f),
                     )
                     Spacer(Modifier.height(7.dp))
 
@@ -242,12 +255,16 @@ fun ProviderSettingsHub(
                         currentSource.displayName,
                         when {
                             currentSource == MusicSource.Local -> stringResource(R.string.provider_local_no_login)
-                            currentAccount.loggedIn && !currentAccount.accountId.isNullOrBlank() ->
+                            com.lladlam.melox.ui.account.SessionExpiry.isExpired(context, currentSource) ->
+                            com.lladlam.melox.ui.account.SessionExpiry.message(currentSource) + " 点按重新登录"
+                        currentAccount.loggedIn && !currentAccount.accountId.isNullOrBlank() ->
                                 stringResource(R.string.provider_logged_in_id, currentAccount.accountId!!)
                             currentAccount.loggedIn -> stringResource(R.string.provider_logged_in)
                             else -> stringResource(R.string.provider_logged_out_tap)
                         },
-                        onClick = if (currentAccount.loggedIn) null else {
+                        onClick = if (currentAccount.loggedIn &&
+                            !com.lladlam.melox.ui.account.SessionExpiry.isExpired(context, currentSource)
+                        ) null else {
                             {
                                 showServiceDialog = false
                                 when (currentSource) {
@@ -261,7 +278,7 @@ fun ProviderSettingsHub(
                                     MusicSource.Bilibili -> showBilibiliLogin = true
                                      MusicSource.Spotify -> showSpotifyLogin = true
                                      MusicSource.YouTubeMusic -> showYouTubeLogin = true
-                                     MusicSource.Jellyfin -> Unit
+                                     MusicSource.Jellyfin -> onOpenServices()
                                     MusicSource.Local -> Unit
                                 }
                             }
@@ -309,7 +326,8 @@ fun ProviderSettingsHub(
                         Spacer(Modifier.height(8.dp))
                         ProviderSimpleCard(
                             stringResource(R.string.provider_logout_title, currentSource.displayName),
-                            stringResource(R.string.provider_logout_subtitle),
+                            com.lladlam.melox.ui.account.MeloXAccountSessionActions
+                                .logoutCopy(context, currentSource),
                             onClick = {
                                 showServiceDialog = false
                                 pendingAccountAction = PendingProviderAccountAction(
@@ -318,6 +336,34 @@ fun ProviderSettingsHub(
                                 )
                             },
                         )
+                        if (com.lladlam.melox.ui.account.MeloXAccountSessionActions
+                                .hasPlaybackAccount(context, currentSource)
+                        ) {
+                            Spacer(Modifier.height(8.dp))
+                            ProviderSimpleCard(
+                                "全部退出（主账号 + 播放账号）",
+                                "独立的播放账号也会一并退出，不再继续用于播放",
+                                onClick = {
+                                    showServiceDialog = false
+                                    pendingAccountAction = PendingProviderAccountAction(
+                                        source = currentSource,
+                                        action = ProviderAccountAction.LogoutAll,
+                                    )
+                                },
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            ProviderSimpleCard(
+                                "仅退出播放账号",
+                                "主账号保持登录，只清除独立播放账号",
+                                onClick = {
+                                    showServiceDialog = false
+                                    pendingAccountAction = PendingProviderAccountAction(
+                                        source = currentSource,
+                                        action = ProviderAccountAction.LogoutPlaybackOnly,
+                                    )
+                                },
+                            )
+                        }
                     }
 
                     Spacer(Modifier.height(16.dp))
@@ -331,7 +377,7 @@ fun ProviderSettingsHub(
                     Text(
                         stringResource(R.string.provider_cross_search),
                         fontSize = 13.sp,
-                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.48f),
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.68f),
                     )
                     Spacer(Modifier.height(7.dp))
                     ProviderSettingToggle(
@@ -376,40 +422,48 @@ fun ProviderSettingsHub(
                 style = MeloXGlassButtonStyle.BorderedProminent,
             ) { Text(stringResource(R.string.action_done)) }
         }
-    }
 
-    pendingAccountAction?.let { pending ->
+    val lastPendingAccountAction = rememberLastNonNull(pendingAccountAction)
+    MeloXGlassDialog(visible = pendingAccountAction != null, onDismiss = { pendingAccountAction = null }) {
+        lastPendingAccountAction?.let { pending ->
         val actionTitle = when (pending.action) {
             ProviderAccountAction.Logout -> stringResource(R.string.provider_logout_confirm, pending.source.displayName)
+            ProviderAccountAction.LogoutAll -> "全部退出${pending.source.displayName}？"
+            ProviderAccountAction.LogoutPlaybackOnly -> "仅退出播放账号？"
             ProviderAccountAction.SwitchAccount -> stringResource(R.string.provider_switch_confirm, pending.source.displayName)
         }
         val actionBody = when (pending.action) {
-            ProviderAccountAction.Logout -> stringResource(R.string.provider_logout_body)
+            ProviderAccountAction.Logout ->
+                com.lladlam.melox.ui.account.MeloXAccountSessionActions
+                    .logoutCopy(context, pending.source)
+            ProviderAccountAction.LogoutAll ->
+                "主账号与独立播放账号都会退出；本地收藏、歌单与最近播放保留。"
+            ProviderAccountAction.LogoutPlaybackOnly ->
+                "只清除独立播放账号，主账号保持登录。"
             ProviderAccountAction.SwitchAccount -> stringResource(R.string.provider_switch_body)
         }
-        MeloXGlassDialog(
-            visible = true,
-            onDismiss = { pendingAccountAction = null },
-        ) {
-            Text(actionTitle, style = MaterialTheme.typography.titleLarge)
-            Text(
-                actionBody,
-                modifier = Modifier.padding(top = 8.dp),
-                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.62f),
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(top = 18.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                MeloXGlassButton(
-                    onClick = { pendingAccountAction = null },
-                    modifier = Modifier.weight(1f),
-                    style = MeloXGlassButtonStyle.Plain,
-                ) { Text(stringResource(R.string.action_cancel)) }
-                MeloXGlassButton(
-                    onClick = {
+        MeloXGlassDialogScaffold(
+            title = actionTitle,
+            body = actionBody,
+            cancelText = stringResource(R.string.action_cancel),
+            onCancel = { pendingAccountAction = null },
+            confirmText = if (pending.action != ProviderAccountAction.SwitchAccount) stringResource(R.string.provider_logout) else stringResource(R.string.provider_continue),
+            confirmTier = if (pending.action != ProviderAccountAction.SwitchAccount) {
+                MeloXDialogButtonTier.Destructive
+            } else {
+                MeloXDialogButtonTier.BorderedProminent
+            },
+            onConfirm = {
                         when (pending.action) {
-                            ProviderAccountAction.Logout -> accountManager.logout(pending.source)
+                            ProviderAccountAction.Logout ->
+                                com.lladlam.melox.ui.account.MeloXAccountSessionActions
+                                    .logoutMain(context, pending.source, neteaseSession)
+                            ProviderAccountAction.LogoutAll ->
+                                com.lladlam.melox.ui.account.MeloXAccountSessionActions
+                                    .logoutAll(context, pending.source, neteaseSession)
+                            ProviderAccountAction.LogoutPlaybackOnly ->
+                                com.lladlam.melox.ui.account.MeloXAccountSessionActions
+                                    .logoutPlaybackOnly(context, pending.source)
                             ProviderAccountAction.SwitchAccount -> accountManager.prepareAccountSwitch(pending.source)
                         }
                         loginRevision += 1
@@ -426,44 +480,31 @@ fun ProviderSettingsHub(
                                 MusicSource.Bilibili -> showBilibiliLogin = true
                                 MusicSource.Spotify -> showSpotifyLogin = true
                                 MusicSource.YouTubeMusic -> showYouTubeLogin = true
-                                MusicSource.Jellyfin -> Unit
+                                MusicSource.Jellyfin -> onOpenServices()
                                 MusicSource.Local -> Unit
                             }
                         }
                     },
-                    modifier = Modifier.weight(1f),
-                    style = if (pending.action == ProviderAccountAction.Logout) {
-                        MeloXGlassButtonStyle.Destructive
-                    } else {
-                        MeloXGlassButtonStyle.BorderedProminent
-                    },
-                ) { Text(if (pending.action == ProviderAccountAction.Logout) stringResource(R.string.provider_logout) else stringResource(R.string.provider_continue)) }
-            }
+        )
         }
     }
 
-    if (showLiteVipClaim) {
-        MeloXGlassDialog(visible = true, onDismiss = { showLiteVipClaim = false }) {
-            Text(stringResource(R.string.provider_kugou_lite_daily_vip), style = MaterialTheme.typography.titleLarge)
-            Text(
-                stringResource(R.string.provider_kugou_lite_daily_vip_body),
-                modifier = Modifier.padding(top = 8.dp),
-                color = MaterialTheme.colorScheme.onSurface.copy(alpha = .62f),
-            )
-            liteVipClaimMessage?.let {
-                Text(it, modifier = Modifier.padding(top = 10.dp), color = MaterialTheme.colorScheme.primary)
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(top = 18.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                MeloXGlassButton(
-                    onClick = { showLiteVipClaim = false },
-                    modifier = Modifier.weight(1f),
-                    style = MeloXGlassButtonStyle.Plain,
-                ) { Text(stringResource(R.string.action_cancel)) }
-                MeloXGlassButton(
-                    onClick = {
+    MeloXGlassDialog(visible = showLiteVipClaim, onDismiss = { showLiteVipClaim = false }) {
+        MeloXGlassDialogScaffold(
+            title = stringResource(R.string.provider_kugou_lite_daily_vip),
+            body = stringResource(R.string.provider_kugou_lite_daily_vip_body),
+            cancelText = stringResource(R.string.action_cancel),
+            onCancel = { showLiteVipClaim = false },
+            confirmText = if (liteVipClaimBusy) {
+                "领取中…"
+            } else {
+                stringResource(R.string.provider_kugou_lite_daily_vip_claim)
+            },
+            busy = liteVipClaimBusy,
+            onConfirm = {
+                        if (liteVipClaimBusy) return@MeloXGlassDialogScaffold
+                        liteVipClaimBusy = true
+                        liteVipClaimMessage = null
                         scope.launch {
                             val provider = KugouLiteProvider(
                                 sessionProvider = { KugouSessionStore.readLite(context) },
@@ -482,15 +523,25 @@ fun ProviderSettingsHub(
                             )
                             liteVipClaimMessage = runCatching { provider.claimDailyVip() }
                                 .fold(
-                                    onSuccess = { context.getString(R.string.provider_kugou_lite_daily_vip_done) },
-                                    onFailure = { it.message ?: context.getString(R.string.provider_kugou_lite_daily_vip_failed) },
+                                    onSuccess = {
+                                        MeloXInlineMessage.success(
+                                            context.getString(R.string.provider_kugou_lite_daily_vip_done),
+                                        )
+                                    },
+                                    onFailure = {
+                                        MeloXInlineMessage.error(
+                                            it.message
+                                                ?: context.getString(R.string.provider_kugou_lite_daily_vip_failed),
+                                        )
+                                    },
                                 )
+                            liteVipClaimBusy = false
                             loginRevision += 1
                         }
                     },
-                    modifier = Modifier.weight(1f),
-                    style = MeloXGlassButtonStyle.BorderedProminent,
-                ) { Text(stringResource(R.string.provider_kugou_lite_daily_vip_claim)) }
+        ) {
+            liteVipClaimMessage?.let {
+                MeloXInlineMessageText(it, modifier = Modifier.padding(top = 10.dp))
             }
         }
     }
@@ -523,14 +574,16 @@ private fun ProviderSourceSelectionRow(
                     accountState.loggedIn -> stringResource(R.string.provider_logged_in)
                     else -> stringResource(R.string.provider_not_signed_in)
                 },
-                fontSize = 11.sp,
-                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.48f),
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.68f),
             )
         }
-        Text(
-            if (selected) "✓" else "",
-            color = com.lladlam.melox.ui.glass.MeloXSystemColors.Red,
-            fontSize = 19.sp,
-        )
+        if (selected) {
+            com.lladlam.melox.ui.glass.MeloXSymbolIcon(
+                com.lladlam.melox.ui.glass.MeloXSymbol.Check,
+                Modifier.size(21.dp),
+                com.lladlam.melox.ui.glass.MeloXBrandRed,
+            )
+        }
     }
 }

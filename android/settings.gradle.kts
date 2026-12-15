@@ -11,7 +11,12 @@ dependencyResolutionManagement {
         repositories {
             google()
             mavenCentral()
-            maven { url = uri("https://jitpack.io") }
+            maven {
+                url = uri("https://jitpack.io")
+                // JitPack builds arbitrary GitHub tags on demand; restrict it to
+                // com.github.* groups so it can never shadow androidx/google/etc.
+                content { includeGroupByRegex("com\\.github\\..*") }
+            }
         }
     }
 

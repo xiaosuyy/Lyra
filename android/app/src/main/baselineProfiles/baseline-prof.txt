@@ -1,3 +1,5 @@
+# Reviewed: 2026-12-15 against app 1.0.3. Hand-merged; regenerate on a
+# real device (connectedBaselineProfile) when startup/animation hot paths change.
 # Hand-authored Baseline Profile for MeloX bottom-chrome animation
 # Source: mergeProjectDexDebug + mergeExtDexDebug/mergeLibDexDebug
 # (every signature below is verified present in the compiled dex).

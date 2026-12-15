@@ -1,17 +1,15 @@
 package com.lladlam.melox.core.network
 
 import android.content.Context
-import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
+import com.lladlam.melox.core.download.OfflinePlayback
 
+/**
+ * Online/offline answer for playback paths. Delegates to [OfflinePlayback]
+ * so there is exactly one definition: a connected-but-unvalidated network
+ * (captive portal, VPN) is degraded-online, not offline — the old
+ * VALIDATED-only check misjudged those as offline and truncated queues /
+ * skipped to downloads unnecessarily.
+ */
 object MeloXNetworkAvailability {
-    fun isOnline(context: Context): Boolean {
-        val manager = context.applicationContext
-            .getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-            ?: return true
-        val network = manager.activeNetwork ?: return false
-        val capabilities = manager.getNetworkCapabilities(network) ?: return false
-        return capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-            capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-    }
+    fun isOnline(context: Context): Boolean = OfflinePlayback.isOnline(context)
 }

@@ -7,12 +7,14 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -22,6 +24,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.lladlam.melox.R
@@ -38,6 +41,8 @@ import com.lladlam.melox.core.provider.thirdparty.validResolverEndpoint
 import com.lladlam.melox.ui.glass.MeloXGlassButton
 import com.lladlam.melox.ui.glass.MeloXGlassButtonStyle
 import com.lladlam.melox.ui.glass.MeloXGlassDialog
+import com.lladlam.melox.ui.glass.MeloXGlassDialogScaffold
+import com.lladlam.melox.ui.glass.rememberLastNonNull
 import com.lladlam.melox.ui.glass.MeloXGlassTextField
 import com.lladlam.melox.ui.glass.MeloXGlassToggle
 import com.lladlam.melox.ui.glass.MeloXIosListRow
@@ -59,16 +64,22 @@ internal fun ResolverSettingsRows() {
             onClick = { editing = kind },
         )
     }
-    editing?.let { kind ->
-        ResolverSettingsDialog(kind = kind, onDismiss = { editing = null }, onSaved = {
-            revision++
-            editing = null
-        })
+    val lastEditing = rememberLastNonNull(editing)
+    lastEditing?.let { kind ->
+        ResolverSettingsDialog(
+            kind = kind,
+            visible = editing != null,
+            onDismiss = { editing = null },
+            onSaved = {
+                revision++
+                editing = null
+            },
+        )
     }
 }
 
 @Composable
-private fun ResolverSettingsDialog(kind: ResolverKind, onDismiss: () -> Unit, onSaved: () -> Unit) {
+private fun ResolverSettingsDialog(kind: ResolverKind, visible: Boolean, onDismiss: () -> Unit, onSaved: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val original = remember(kind) { ResolverSettingsStore.read(context, kind) }
@@ -81,10 +92,41 @@ private fun ResolverSettingsDialog(kind: ResolverKind, onDismiss: () -> Unit, on
     var responseDetails by remember(kind) { mutableStateOf<String?>(null) }
     var busy by remember(kind) { mutableStateOf(false) }
     fun draft() = original.copy(endpoint = endpoint.trim(), credential = credential.trim(), servers = servers.trim(), enabled = enabled)
+    // The dialog now stays composed for its exit animation, so re-read the
+    // stored settings on every open instead of keeping the last edit session.
+    LaunchedEffect(visible, kind) {
+        if (visible) {
+            val fresh = ResolverSettingsStore.read(context, kind)
+            endpoint = fresh.endpoint
+            credential = fresh.credential
+            servers = fresh.servers
+            enabled = fresh.enabled
+            songId = ResolverTestSongId.toString()
+            status = null
+            responseDetails = null
+            busy = false
+        }
+    }
+    fun save() {
+        val settings = draft()
+        if ((settings.endpoint.isNotBlank() && !validResolverEndpoint(settings.endpoint)) ||
+            (enabled && !settings.configured)) {
+            status = context.getString(R.string.provider_resolver_invalid)
+        } else {
+            ResolverSettingsStore.write(context, settings)
+            onSaved()
+        }
+    }
 
-    MeloXGlassDialog(visible = true, onDismiss = { if (!busy) onDismiss() }, maxHeightFraction = .92f) {
-        Column(Modifier.verticalScroll(rememberScrollState())) {
-            Text(kind.label, style = MaterialTheme.typography.titleLarge)
+    MeloXGlassDialog(visible = visible, onDismiss = onDismiss, busy = busy) {
+        MeloXGlassDialogScaffold(
+            title = kind.label,
+            cancelText = stringResource(R.string.provider_clear),
+            onCancel = { ResolverSettingsStore.clear(context, kind); onSaved() },
+            confirmText = stringResource(R.string.provider_save),
+            onConfirm = { save() },
+            busy = busy,
+        ) {
             Text(
                 stringResource(when (kind) {
                     ResolverKind.Meting -> R.string.provider_resolver_meting_help
@@ -96,17 +138,21 @@ private fun ResolverSettingsDialog(kind: ResolverKind, onDismiss: () -> Unit, on
             Text(stringResource(R.string.provider_resolver_order), Modifier.padding(top = 8.dp))
             Row(Modifier.fillMaxWidth().padding(top = 12.dp), horizontalArrangement = Arrangement.SpaceBetween) {
                 Text(stringResource(R.string.provider_resolver_enabled))
-                MeloXGlassToggle(checked = enabled, onCheckedChange = { if (!busy) enabled = it })
+                MeloXGlassToggle(checked = enabled, onCheckedChange = { if (!busy) enabled = it }, contentDescription = stringResource(R.string.provider_resolver_enabled))
             }
             Text(stringResource(R.string.provider_resolver_endpoint), Modifier.padding(top = 12.dp))
             MeloXGlassTextField(endpoint, { endpoint = it }, Modifier.fillMaxWidth(), enabled = !busy,
-                placeholder = { Text(if (kind == ResolverKind.Meting) "https://example.com/api.php" else "https://example.com") })
+                placeholder = { Text(if (kind == ResolverKind.Meting) "https://example.com/api.php" else "https://example.com") },
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { save() }))
             if (kind != ResolverKind.Unm) {
-                OutlinedTextField(
+                MeloXGlassTextField(
                     value = credential, onValueChange = { credential = it }, enabled = !busy,
                     modifier = Modifier.fillMaxWidth().padding(top = 12.dp), singleLine = true,
-                    label = { Text(if (kind == ResolverKind.Chksz) "API Key" else "Auth") },
+                    placeholder = { Text(if (kind == ResolverKind.Chksz) "API Key" else "Auth") },
                     visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { save() }),
                 )
             } else {
                 Text(stringResource(R.string.provider_resolver_servers), Modifier.padding(top = 12.dp))
@@ -114,7 +160,9 @@ private fun ResolverSettingsDialog(kind: ResolverKind, onDismiss: () -> Unit, on
             }
             Text(stringResource(R.string.provider_resolver_test_help, ResolverTestSongId.toString()), Modifier.padding(top = 14.dp))
             MeloXGlassTextField(songId, { songId = it.filter(Char::isDigit) }, Modifier.fillMaxWidth(), enabled = !busy,
-                placeholder = { Text(stringResource(R.string.provider_resolver_song_id)) })
+                placeholder = { Text(stringResource(R.string.provider_resolver_song_id)) },
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { save() }))
             MeloXGlassButton(
                 onClick = {
                     val id = songId.toLongOrNull()
@@ -158,20 +206,6 @@ private fun ResolverSettingsDialog(kind: ResolverKind, onDismiss: () -> Unit, on
                 SelectionContainer(Modifier.fillMaxWidth().heightIn(max = 180.dp).verticalScroll(rememberScrollState())) {
                     Text(details, style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace))
                 }
-            }
-            Row(Modifier.fillMaxWidth().padding(top = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                MeloXGlassButton(onClick = { ResolverSettingsStore.clear(context, kind); onSaved() }, enabled = !busy,
-                    modifier = Modifier.weight(1f), style = MeloXGlassButtonStyle.Plain) { Text(stringResource(R.string.provider_clear)) }
-                MeloXGlassButton(onClick = {
-                    val settings = draft()
-                    if ((settings.endpoint.isNotBlank() && !validResolverEndpoint(settings.endpoint)) ||
-                        (enabled && !settings.configured)) {
-                        status = context.getString(R.string.provider_resolver_invalid)
-                    } else {
-                        ResolverSettingsStore.write(context, settings)
-                        onSaved()
-                    }
-                }, enabled = !busy, modifier = Modifier.weight(1f)) { Text(stringResource(R.string.provider_save)) }
             }
         }
     }

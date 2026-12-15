@@ -9,6 +9,9 @@ import javax.crypto.spec.SecretKeySpec
 /** Hard cap on decompressed lyric text; generous for any real document. */
 private const val MAX_DECOMPRESSED_LYRIC_BYTES = 4 * 1024 * 1024
 
+/** Hard cap on encrypted QRC hex input (2 chars per byte). */
+private const val MAX_ENCRYPTED_HEX_CHARS = 8 * 1024 * 1024
+
 /**
  * QQ Music QRC decoder/parser.
  *
@@ -46,7 +49,7 @@ object QQMusicQrcLyricsParser {
 
     fun decryptHex(value: String): String {
         val normalized = value.trim()
-        if (normalized.isBlank() || normalized.length % 2 != 0 || !normalized.all { it.isHexDigit() }) return ""
+        if (normalized.isBlank() || normalized.length > MAX_ENCRYPTED_HEX_CHARS || normalized.length % 2 != 0 || !normalized.all { it.isHexDigit() }) return ""
         synchronized(decryptCache) { decryptCache[normalized] }?.let { return it }
         val encrypted = runCatching {
             ByteArray(normalized.length / 2) { index ->
@@ -188,7 +191,8 @@ object QQMusicQrcLyricsParser {
                     )
             }
         }
-        return lines.sortedBy(LyricLine::timeMs)
+        val offsetMs = NeteaseLyricParser.lrcOffsetMs(source)
+        return lines.sortedBy(LyricLine::timeMs).map { it.shiftedBy(-offsetMs) }
     }
 
     private fun parseQrcSyllables(content: String, lineStart: Long): List<LyricSyllable> = buildList {

@@ -95,7 +95,7 @@ class CrossProviderPlaybackFallbackResolverTest {
     }
 
     @Test
-    fun defaultOrderPrefersBilibiliFallback() {
+    fun defaultOrderPrefersOfficialSourceBeforeBilibiliUploads() {
         val qq = track(MusicSource.QQMusic)
         val bilibili = track(MusicSource.Bilibili)
         val resolver = CrossProviderPlaybackFallbackResolver(
@@ -112,7 +112,8 @@ class CrossProviderPlaybackFallbackResolverTest {
 
         val result = resolver.resolve(request())
 
-        assertEquals(MusicSource.Bilibili, result?.source)
+        // Official sources come before Bilibili uploads.
+        assertEquals(MusicSource.QQMusic, result?.source)
     }
 
     @Test
@@ -164,7 +165,7 @@ class CrossProviderPlaybackFallbackResolverTest {
         val result = resolver(standardOnly).resolve(request())
 
         assertEquals(MusicSource.QQMusic, result?.source)
-        assertEquals(AudioQualityTier.Standard, result?.actualQuality)
+        assertEquals(AudioQualityTier.Standard, result?.reportedActualQuality)
     }
 
     @Test
@@ -173,7 +174,7 @@ class CrossProviderPlaybackFallbackResolverTest {
             MusicSource.Bilibili,
             title = "尽情享受吧！因为『今天不是明天』✨【兰音原创曲】",
             artist = "兰音Reine",
-            durationMs = 196_000L,
+            durationMs = 250_000L,
         )
 
         val result = resolver(FakeProvider(MusicSource.Bilibili, listOf(official), playable = true))
@@ -190,7 +191,7 @@ class CrossProviderPlaybackFallbackResolverTest {
     }
 
     @Test
-    fun bilibiliMatchesContainedTitleAndDurationWhenUploaderDiffers() {
+    fun bilibiliCoverIsRejectedEvenWhenDurationMatches() {
         val cover = track(
             MusicSource.Bilibili,
             title = "【翻唱】今天不是明天",
@@ -207,8 +208,7 @@ class CrossProviderPlaybackFallbackResolverTest {
                 ),
             )
 
-        assertEquals(MusicSource.Bilibili, result?.source)
-        assertEquals(cover.id.value, result?.resourceId)
+        assertNull(result)
     }
 
     @Test

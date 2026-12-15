@@ -12,6 +12,9 @@
  */
 package com.lladlam.melox.ui.sonify.library
 
+import com.lladlam.melox.ui.meloXUserMessage
+import com.lladlam.melox.ui.glass.MeloXUndoSnackbar
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -29,7 +32,6 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -101,7 +103,7 @@ internal fun SonifyAlbumDetailPage(
                 data = it
                 error = null
             }
-            .onFailure { error = it.message ?: "专辑加载失败" }
+            .onFailure { error = it.meloXUserMessage("专辑加载失败") }
         loading = false
         refreshing = false
     }
@@ -150,8 +152,25 @@ internal fun SonifyAlbumDetailPage(
                         ?.onSuccess {
                             data = data?.copy(subscribed = !subscribed)
                             subscribeError = null
+                            if (subscribed) {
+                                // Reversible: undo re-subscribes.
+                                MeloXUndoSnackbar.show(
+                                    "已取消收藏专辑「${data?.title ?: target.title}」",
+                                ) {
+                                    scope.launch {
+                                        setSubscribed?.invoke(true)
+                                            ?.onSuccess {
+                                                data = data?.copy(subscribed = true)
+                                            }
+                                            ?.onFailure {
+                                                subscribeError =
+                                                    it.meloXUserMessage("恢复收藏失败")
+                                            }
+                                    }
+                                }
+                            }
                         }
-                        ?.onFailure { subscribeError = it.message ?: "操作失败" }
+                        ?.onFailure { subscribeError = it.meloXUserMessage("操作失败") }
                     subscribeBusy = false
                 }
             }

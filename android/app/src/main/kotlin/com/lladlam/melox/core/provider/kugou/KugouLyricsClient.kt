@@ -2,6 +2,7 @@ package com.lladlam.melox.core.provider.kugou
 
 import com.lladlam.melox.core.lyrics.KugouKrcLyricsParser
 import com.lladlam.melox.core.lyrics.LrcLyricsParser
+import com.lladlam.melox.core.lyrics.MAX_LYRIC_RESPONSE_BYTES
 import com.lladlam.melox.core.lyrics.LyricsDocument
 import com.lladlam.melox.core.music.model.MusicSource
 import com.lladlam.melox.core.music.model.MusicTrack
@@ -95,8 +96,9 @@ internal class KugouLyricsClient(
                 ),
                 includeDefaults = false,
                 sign = false,
+                maxResponseBytes = MAX_LYRIC_RESPONSE_BYTES,
             )
-        }.getOrNull()
+        }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrNull()
 
         parseCandidate(modern)?.let { return it }
 
@@ -116,8 +118,9 @@ internal class KugouLyricsClient(
                 ),
                 includeDefaults = false,
                 sign = false,
+                maxResponseBytes = MAX_LYRIC_RESPONSE_BYTES,
             )
-        }.getOrNull()
+        }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrNull()
         return parseCandidate(legacy)
     }
 
@@ -159,13 +162,16 @@ internal class KugouLyricsClient(
                 ),
                 includeDefaults = includeDefaults,
                 sign = sign,
+                maxResponseBytes = MAX_LYRIC_RESPONSE_BYTES,
             )
-        }.getOrNull() ?: return null
+        }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrNull() ?: return null
 
         val data = response.optJSONObject("data")
         val content = response.optString("content")
             .ifBlank { data?.optString("content").orEmpty() }
-        if (content.isBlank()) return null
+        // Response-size cap: the shared request client returns parsed JSON,
+        // so bound the lyric payload itself before any base64/KRC decoding.
+        if (content.isBlank() || content.length > MAX_LYRIC_CONTENT_CHARS) return null
         val contentType = response.optInt(
             "contenttype",
             data?.optInt("contenttype", if (format == "krc") 0 else 1)
@@ -189,5 +195,6 @@ internal class KugouLyricsClient(
 
     private companion object {
         const val LyricsBaseUrl = "https://lyrics.kugou.com"
+        const val MAX_LYRIC_CONTENT_CHARS = MAX_LYRIC_RESPONSE_BYTES
     }
 }

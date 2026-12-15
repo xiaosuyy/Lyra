@@ -30,6 +30,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -38,8 +39,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -61,7 +64,14 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.Velocity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.disabled
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.state.ToggleableState
+import androidx.compose.ui.semantics.toggleableState
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
@@ -72,6 +82,16 @@ import com.lladlam.melox.ui.animation.meloXPanelExit
 import com.lladlam.melox.ui.theme.isMeloXDarkTheme
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
+
+/** Nesting depth of glass overlays (dialog/sheet) at this point in the tree. */
+val LocalMeloXOverlayDepth = compositionLocalOf { 0 }
+
+/**
+ * Scrim alpha for an overlay at [depth]. The first overlay dims the page by
+ * 0.42; a nested one only adds 0.18 so two stacked scrims land near 0.52
+ * total instead of compounding to ~0.66 and burying the panel underneath.
+ */
+internal fun meloXOverlayScrimAlpha(depth: Int): Float = if (depth <= 0) 0.42f else 0.18f
 
 /**
  * Floating iOS 26-style Action Sheet / Context Menu surface.
@@ -84,13 +104,20 @@ fun MeloXGlassSheet(
     visible: Boolean,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
+    /** When false, scrim tap, back press and drag-to-dismiss are all ignored. */
+    dismissible: Boolean = true,
+    /** While busy (e.g. a save is in flight) dismissal is blocked like [dismissible]=false. */
+    busy: Boolean = false,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    val visibility = remember { MutableTransitionState(visible) }
+    val visibility = remember { MutableTransitionState(false) }
     LaunchedEffect(visible) {
         visibility.targetState = visible
     }
-    val requestDismiss = { onDismiss() }
+    val canDismiss = dismissible && !busy
+    val currentCanDismiss by rememberUpdatedState(canDismiss)
+    val requestDismiss = { if (currentCanDismiss) onDismiss() }
+    val overlayDepth = LocalMeloXOverlayDepth.current
     val dark = isMeloXDarkTheme()
     // ⚠ 必须用门控判定，不能用 `LocalMeloXBackdrop.current != null`：后者在「无硬件加速」
     //   时仍为 true ⇒ 会选半透明 tint 但一次玻璃都不画 ⇒ 模态下内容叠在
@@ -113,6 +140,9 @@ fun MeloXGlassSheet(
             properties = DialogProperties(
                 usePlatformDefaultWidth = false,
                 decorFitsSystemWindows = false,
+                dismissOnBackPress = canDismiss,
+                // The full-screen scrim below owns outside taps.
+                dismissOnClickOutside = false,
             ),
         ) {
             ConfigureEdgeToEdgeDialogWindow()
@@ -128,7 +158,8 @@ fun MeloXGlassSheet(
             // the panel or flicked downwards.
             val settle: (Float) -> Unit = { velocityY ->
                 if (!dragOffset.isRunning && dragOffset.value > 0f) {
-                    val dismiss = velocityY > flingVelocity || dragOffset.value > sheetHeight * 0.30f
+                    val dismiss = currentCanDismiss &&
+                        (velocityY > flingVelocity || dragOffset.value > sheetHeight * 0.30f)
                     scope.launch {
                         if (dismiss) {
                             dragOffset.animateTo(
@@ -177,8 +208,9 @@ fun MeloXGlassSheet(
                     modifier = Modifier
                         .fillMaxSize()
                         // 0.18 read as "the page is still there". 0.42 + the 86%
-                        // panel is the same coverage the centered dialog uses.
-                        .background(Color.Black.copy(alpha = 0.42f))
+                        // panel is the same coverage the centered dialog uses;
+                        // nested sheets dim less (see meloXOverlayScrimAlpha).
+                        .background(Color.Black.copy(alpha = meloXOverlayScrimAlpha(overlayDepth)))
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
@@ -193,6 +225,9 @@ fun MeloXGlassSheet(
                     // screen bottom behind the system bar.
                     Column(
                         modifier = modifier
+                            // Cap the width so tablets / landscape do not stretch
+                            // the sheet edge to edge; phones stay full width.
+                            .widthIn(max = 560.dp)
                             .fillMaxWidth()
                             .onSizeChanged { sheetHeight = it.height }
                             .offset { IntOffset(0, dragOffset.value.roundToInt()) }
@@ -208,6 +243,7 @@ fun MeloXGlassSheet(
                             .clip(MeloXShapes.sheet)
                             .border(0.5.dp, meloXGlassPopupRimColor(), MeloXShapes.sheet)
                             .navigationBarsPadding()
+                            .imePadding()
                             .nestedScroll(nestedScrollConnection)
                             .clickable(
                                 interactionSource = remember { MutableInteractionSource() },
@@ -215,6 +251,7 @@ fun MeloXGlassSheet(
                                 onClick = {},
                             ),
                     ) {
+                        CompositionLocalProvider(LocalMeloXOverlayDepth provides overlayDepth + 1) {
                         SheetGrabber(
                             onDrag = { delta ->
                                 val next = (dragOffset.value + delta).coerceAtLeast(0f)
@@ -223,6 +260,7 @@ fun MeloXGlassSheet(
                             onDragStopped = settle,
                         )
                         content()
+                        }
                     }
                 }
             }
@@ -237,18 +275,26 @@ fun MeloXGlassDialog(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
     /**
-     * When set, the glass panel is capped to this fraction of the safe drawing
-     * height. Content can then use `weight` + `verticalScroll` for tall bodies
-     * such as release notes, while the panel always stays on screen.
+     * The glass panel is capped to this fraction of the safe drawing height
+     * (0.92 by default) so tall bodies scroll inside instead of pushing the
+     * action row off screen. Pass null only for a panel that must size to
+     * its content without any cap.
      */
-    maxHeightFraction: Float? = null,
+    maxHeightFraction: Float? = 0.92f,
+    /** When false, scrim tap and back press do not dismiss (e.g. legal consent). */
+    dismissible: Boolean = true,
+    /** While busy (e.g. a save is in flight) dismissal is blocked like [dismissible]=false. */
+    busy: Boolean = false,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    val visibility = remember { MutableTransitionState(visible) }
+    val visibility = remember { MutableTransitionState(false) }
     LaunchedEffect(visible) {
         visibility.targetState = visible
     }
-    val requestDismiss = { onDismiss() }
+    val canDismiss = dismissible && !busy
+    val currentCanDismiss by rememberUpdatedState(canDismiss)
+    val requestDismiss = { if (currentCanDismiss) onDismiss() }
+    val overlayDepth = LocalMeloXOverlayDepth.current
     val dark = isMeloXDarkTheme()
     // ⚠ 必须用门控判定，不能用 `LocalMeloXBackdrop.current != null`：后者在「无硬件加速」
     //   时仍为 true ⇒ 会选半透明 tint 但一次玻璃都不画 ⇒ 模态下内容叠在
@@ -272,6 +318,9 @@ fun MeloXGlassDialog(
             properties = DialogProperties(
                 usePlatformDefaultWidth = false,
                 decorFitsSystemWindows = false,
+                dismissOnBackPress = canDismiss,
+                // The full-screen scrim below owns outside taps.
+                dismissOnClickOutside = false,
             ),
         ) {
             ConfigureEdgeToEdgeDialogWindow()
@@ -288,7 +337,7 @@ fun MeloXGlassDialog(
                         //   组合）时，剩下的 22% 在部分屏幕上仍读成「透过去看见后面」；
                         //   0.42f 相当于把亮度压到 58%，实测跨 CJK 字体 / 屏厂 / 亮度下都不再
                         //   出现「设置」按钮字面「飘在播放页上」的读法。
-                        .background(Color.Black.copy(alpha = 0.42f))
+                        .background(Color.Black.copy(alpha = meloXOverlayScrimAlpha(overlayDepth)))
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
@@ -301,6 +350,7 @@ fun MeloXGlassDialog(
                         modifier = Modifier
                             .fillMaxSize()
                             .safeDrawingPadding()
+                            .imePadding()
                             .padding(horizontal = 28.dp, vertical = 16.dp),
                         contentAlignment = Alignment.Center,
                     ) {
@@ -325,6 +375,8 @@ fun MeloXGlassDialog(
                                     surfaceColor = dialogSurface,
                                     spec = MeloXFrostedGlassSpec,
                                 )
+                                // Clip scrolling bodies to the panel corners.
+                                .clip(RoundedCornerShape(28.dp))
                                 .border(0.5.dp, meloXGlassPopupRimColor(), RoundedCornerShape(28.dp))
                                 .clickable(
                                     interactionSource = remember { MutableInteractionSource() },
@@ -335,7 +387,10 @@ fun MeloXGlassDialog(
                             content = {
                                 // ⚠ 只包住 content，不能包住 Column：面板的实色 surface 挂在
                                 //   Column 的 modifier 上，那份取样必须保留；这里只切断内容子树。
-                                CompositionLocalProvider(LocalMeloXBackdrop provides dialogBackdrop) {
+                                CompositionLocalProvider(
+                                    LocalMeloXBackdrop provides dialogBackdrop,
+                                    LocalMeloXOverlayDepth provides overlayDepth + 1,
+                                ) {
                                     content()
                                 }
                             },
@@ -359,6 +414,7 @@ private fun ConfigureEdgeToEdgeDialogWindow() {
     LaunchedEffect(view) {
         val window = (view.parent as? DialogWindowProvider)?.window ?: return@LaunchedEffect
         window.setDimAmount(0f)
+        window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         window.addFlags(WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -395,6 +451,75 @@ private fun SheetGrabber(onDrag: (Float) -> Unit, onDragStopped: (Float) -> Unit
                     color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.28f),
                     shape = RoundedCornerShape(999.dp),
                 ),
+        )
+    }
+}
+
+/**
+ * Checkbox-style glass control for one-time confirmations inside dialogs
+ * (consent / acknowledgement / "also clear X" options). A toggle switch
+ * implies a persistent setting that takes effect immediately; a one-shot
+ * choice that only arms the dialog's confirm button reads as a checkbox.
+ * The whole row is tappable.
+ */
+@Composable
+fun MeloXGlassCheckboxRow(
+    text: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+) {
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .semantics {
+                role = Role.Checkbox
+                toggleableState = ToggleableState(checked)
+                if (!enabled) disabled()
+            }
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                enabled = enabled,
+                role = Role.Checkbox,
+            ) { onCheckedChange(!checked) }
+            .padding(vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(24.dp)
+                .clip(RoundedCornerShape(7.dp))
+                .then(
+                    if (checked) {
+                        Modifier.background(MaterialTheme.colorScheme.primary)
+                    } else {
+                        Modifier.border(
+                            1.5.dp,
+                            MaterialTheme.colorScheme.onSurface.copy(alpha = 0.35f),
+                            RoundedCornerShape(7.dp),
+                        )
+                    },
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (checked) {
+                MeloXSymbolIcon(
+                    MeloXSymbol.Check,
+                    Modifier.size(15.dp),
+                    MaterialTheme.colorScheme.onPrimary,
+                )
+            }
+        }
+        Text(
+            text,
+            modifier = Modifier.weight(1f),
+            fontSize = 14.sp,
+            lineHeight = 20.sp,
+            color = MaterialTheme.colorScheme.onSurface.copy(alpha = if (enabled) 0.88f else 0.45f),
         )
     }
 }

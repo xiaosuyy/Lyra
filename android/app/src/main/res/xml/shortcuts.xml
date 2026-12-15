@@ -8,7 +8,6 @@
         android:shortcutLongLabel="@string/shortcut_recognition_long">
         <intent
             android:action="com.lladlam.melox.action.OPEN_RECOGNITION"
-            android:targetPackage="com.lladlam.melox.android"
             android:targetClass="com.lladlam.melox.MainActivity" />
     </shortcut>
 </shortcuts>

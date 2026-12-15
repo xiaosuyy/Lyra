@@ -1,5 +1,7 @@
 package com.lladlam.melox.ui.player
 
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
@@ -8,7 +10,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -57,7 +58,7 @@ fun MeloXNowPlayingActionsSheet(
     LaunchedEffect(neteaseId) {
         if (neteaseId != null) MeloXListenTogetherCoordinator.ensureStarted(context)
     }
-    val togetherState by MeloXListenTogetherCoordinator.state(context).collectAsState()
+    val togetherState by MeloXListenTogetherCoordinator.state(context).collectAsStateWithLifecycle()
     var openedFromTogetherBadge by remember { mutableStateOf(false) }
     val effectiveVisible = visible || (neteaseId != null && openedFromTogetherBadge)
     // 可见性变化上报宿主（背板捕获门控用）。LaunchedEffect 而非组合期回调：

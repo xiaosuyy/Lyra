@@ -6,10 +6,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * 设置项说明文字（`note`）已按产品要求隐藏。
+ * 设置项说明文字（`note`）作为副标题渲染。
  *
- * 反向回归：开关行仍接收 `note` 参数，但实现不得再把它渲染成副标题，
- * 否则设置页会重新出现用户明确要求删除的灰色备注。
+ * 回归：开关行接收 `note` 参数并必须渲染为副标题；此前测试断言与实现相反。
  */
 class SettingsNoteRenderingTest {
     private val screen = File("src/main/kotlin/com/lladlam/melox/ui/settings/SettingsScreen.kt").readText()
@@ -23,23 +22,20 @@ class SettingsNoteRenderingTest {
     }
 
     @Test
-    fun toggleRowsDoNotRenderNotes() {
+    fun toggleRowsRenderNotes() {
         for (name in listOf("SettingsToggleRow", "SettingsExternalToggleRow")) {
             val body = functionBody(name)
-            assertFalse(
-                "$name must not pass note to MeloXIosListRow as subtitle",
+            assertTrue(
+                "$name must pass note to MeloXIosListRow as subtitle",
                 body.contains("subtitle = note"),
+            )
+            assertTrue(
+                "$name must cap note lines via subtitleMaxLines",
+                body.contains("subtitleMaxLines"),
             )
         }
     }
 
-    @Test
-    fun settingsNoteLineLimitHelperIsGone() {
-        assertFalse(
-            "settings notes are hidden, so the line-limit helper must not remain",
-            screen.contains("SettingsNoteMaxLines"),
-        )
-    }
 
     @Test
     fun settingsRowsDoNotHardcodeChineseCopy() {

@@ -210,7 +210,7 @@ internal fun PlayPillButton(
             symbol = MeloXSymbol.Play,
             modifier = Modifier.size(20.dp),
             color = contentColor.copy(alpha = contentColor.alpha * dim),
-            variant = MeloXSymbolVariant.Fill
+            variant = MeloXSymbolVariant.Emphasized
         )
         Spacer(Modifier.width(8.dp))
         Text(

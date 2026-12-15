@@ -1,6 +1,10 @@
 package com.lladlam.melox.ui.player
 
+import com.lladlam.melox.ui.glass.MeloXAsyncImage
+
 import android.os.SystemClock
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -21,6 +25,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
@@ -32,6 +37,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -43,6 +49,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.Role
@@ -56,8 +63,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import coil3.compose.AsyncImage
 import com.lladlam.melox.R
+import com.lladlam.melox.ui.animation.meloXPanelEnter
+import com.lladlam.melox.ui.animation.meloXPanelExit
 import com.lladlam.melox.ui.glass.MeloXSymbol
 import com.lladlam.melox.ui.glass.MeloXSymbolIcon
 import com.lladlam.melox.ui.glass.meloXGlassSurface
@@ -75,7 +83,11 @@ internal fun MeloXAudioOutputPlaybackPanel(
     actions: @Composable ColumnScope.() -> Unit = {},
     devices: @Composable ColumnScope.() -> Unit = {},
 ) {
-    if (!visible) return
+    // 与玻璃基座同一套进出动画：visible 变 false 后先播退出再移除窗口，
+    // 不再硬切（调用方需在退出期间保持组合，见 MeloXAudioOutputDialog）。
+    val visibility = remember { MutableTransitionState(visible) }
+    LaunchedEffect(visible) { visibility.targetState = visible }
+    if (!visibility.currentState && !visibility.targetState) return
     // ★ 2026-11-07：输出面板的三颗音乐控制键与播放页 / 迷你栏**共用同一份动效状态机**
     //   （`MeloXTransportMotion.kt`）：prev/next 走「传送带」双三角推进、play/pause 走
     //   「收缩 → 谷底换字 → 弹簧回弹」形变。放在这里（面板可见期）而不是各按钮内部，
@@ -89,9 +101,15 @@ internal fun MeloXAudioOutputPlaybackPanel(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
     ) {
+        AnimatedVisibility(
+            visibleState = visibility,
+            enter = meloXPanelEnter(),
+            exit = meloXPanelExit(),
+        ) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             Box(
-                Modifier.fillMaxSize().background(Color.Black.copy(alpha = .20f)).clickable(
+                // 与 MeloXGlassDialog/Sheet 同一档 scrim（原 .20 与全 app 不一致）。
+                Modifier.fillMaxSize().background(Color.Black.copy(alpha = .42f)).clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
                     onClick = onDismiss,
@@ -99,11 +117,17 @@ internal fun MeloXAudioOutputPlaybackPanel(
             )
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Column(
-                    Modifier.safeDrawingPadding().padding(horizontal = 28.dp)
+                    Modifier.safeDrawingPadding().padding(horizontal = 28.dp, vertical = 16.dp)
                         .widthIn(max = 360.dp).fillMaxWidth()
-                        .clip(RoundedCornerShape(38.dp))
+                        .heightIn(
+                            max = with(LocalConfiguration.current) {
+                                screenHeightDp.dp * 0.88f
+                            },
+                        )
+                        // 与玻璃基座同一圆角（原 38dp 自成一套）。
+                        .clip(RoundedCornerShape(28.dp))
                         .meloXGlassSurface(
-                            shape = RoundedCornerShape(38.dp),
+                            shape = RoundedCornerShape(28.dp),
                             tint = Color.Black.copy(alpha = .10f),
                             surfaceColor = Color.Black.copy(alpha = .28f),
                         )
@@ -116,7 +140,7 @@ internal fun MeloXAudioOutputPlaybackPanel(
                         .padding(18.dp),
                 ) {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        AsyncImage(
+                        MeloXAsyncImage(
                             model = state.artworkUrl,
                             contentDescription = null,
                             contentScale = ContentScale.Crop,
@@ -227,12 +251,13 @@ internal fun MeloXAudioOutputPlaybackPanel(
                             .padding(horizontal = 18.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        MeloXSymbolIcon(MeloXSymbol.Devices, Modifier.size(24.dp), if (localSelected) Color(0xFF4786FF) else Color.White)
+                        MeloXSymbolIcon(MeloXSymbol.Devices, Modifier.size(24.dp), if (localSelected) com.lladlam.melox.ui.glass.MeloXBrandRed else Color.White)
                         Text(outputName, color = if (localSelected) Color.Black else Color.White, fontSize = 17.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(start = 16.dp))
                     }
                     devices()
                 }
             }
+        }
         }
     }
 }

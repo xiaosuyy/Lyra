@@ -46,6 +46,13 @@ internal object MeloXAutoMixTransportPolicy {
             Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM,
             Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM,
             Player.COMMAND_SEEK_TO_MEDIA_ITEM,
+            // Replacing the whole timeline (new playlist / quality change /
+            // together takeover via controller) must cancel a prepared or
+            // running mix first, or the stale incoming deck gets promoted
+            // over the new queue a few seconds later. Queue *edits*
+            // (COMMAND_CHANGE_MEDIA_ITEMS) are mirrored into the prepared
+            // deck by the service's timeline handler instead.
+            Player.COMMAND_SET_MEDIA_ITEM,
             -> MeloXAutoMixTransportAction.CancelThenAllow
 
             else -> MeloXAutoMixTransportAction.Allow

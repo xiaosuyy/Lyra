@@ -114,7 +114,13 @@ object BilibiliLyricAlignment {
             ordered += BilibiliTitleCandidate(it)
             ordered += BilibiliTitleCandidate(it, uploader?.takeIf(String::isNotBlank))
         }
-        return ordered.distinctBy { normalize(it.title) to normalize(it.artist.orEmpty()) }
+        val distinct = ordered.distinctBy { normalize(it.title) to normalize(it.artist.orEmpty()) }
+        // Artist prioritization: catalog matching requires artist evidence,
+        // so artist-bearing candidates must come first — the loader only
+        // tries the first few (take(6)), and plain-title candidates ahead
+        // of them burned the whole budget on unmatchable queries.
+        // Loader tries take(6) of these, artist-bearing first.
+        return distinct.sortedByDescending { if (it.artist.isNullOrBlank()) 0 else 1 }
     }
 
     fun effectiveDuration(document: LyricsDocument): EffectiveLyricDuration? {
@@ -141,6 +147,26 @@ object BilibiliLyricAlignment {
         return center.takeIf { values.all { abs(it - center) <= tolerance } }
     }
 
+    /**
+     * Low-confidence duration consensus: when fewer than three sources (or
+     * only line-timed lyrics) are available, a duration is still usable
+     * for replacement matching if at least two independent sources agree
+     * within tolerance. Single-source durations stay unusable.
+     * Loader consults this when [consensus] is null, combined with the
+     * exact-title+duration±2s+version gate in [selectReplacement] /
+     * [isSafeCatalogMatch].
+     */
+    fun lowConfidenceConsensus(results: List<BilibiliLyricSourceResult>): Long? {
+        val bySource = results.distinctBy { it.source }
+        if (bySource.size < 2) return null
+        val values = bySource.mapNotNull { effectiveDuration(it.document)?.durationMs }
+            .filter { it > 0L }
+        if (values.size < 2) return null
+        val center = values.sorted()[values.size / 2]
+        val tolerance = max(3_000L, center / 100L)
+        return center.takeIf { values.all { abs(it - center) <= tolerance } }
+    }
+
     fun audioClearlyMismatches(audioDurationMs: Long, lyricDurationMs: Long): Boolean {
         if (audioDurationMs <= 0 || lyricDurationMs <= 0) return false
         val delta = audioDurationMs - lyricDurationMs
@@ -159,6 +185,12 @@ object BilibiliLyricAlignment {
         val titleKey = normalize(title)
         val artistKey = normalize(artist.orEmpty())
         if (titleKey.isBlank()) return null
+        // Artistless (low-confidence) path is allowed only under the strict
+        // gate below: exact title + duration within ±2s + same version.
+        // Anything looser still requires artist evidence, because
+        // title+duration alone can pick a same-title recording by someone
+        // else and persist the association.
+        val lowConfidence = artistKey.isBlank()
         return candidates.asSequence()
             .filter { it.id.value != originalIdentity }
             .filterNot { UnsafeReplacement.containsMatchIn(it.title) }
@@ -170,9 +202,19 @@ object BilibiliLyricAlignment {
                 val candidateTitle = normalize(track.title)
                 if (!candidateTitle.contains(titleKey)) return@mapNotNull null
                 val exactTitle = candidateTitle == titleKey
-                val artistMatch = artistKey.isNotBlank() && (
-                    candidateTitle.contains(artistKey) || normalize(track.artistText).contains(artistKey)
-                )
+                if (lowConfidence) {
+                    val strict = exactTitle && delta <= 2_000L &&
+                        versionKey(track.title) == versionKey(title) &&
+                        significantPunctuation(track.title) == significantPunctuation(title)
+                    if (!strict) return@mapNotNull null
+                    return@mapNotNull BilibiliReplacementSelection(
+                        track,
+                        85 - (delta / 1_000L).toInt(),
+                    )
+                }
+                val artistMatch = candidateTitle.contains(artistKey) ||
+                    normalize(track.artistText).contains(artistKey)
+                if (!artistMatch) return@mapNotNull null
                 val score = 70 + (if (exactTitle) 20 else 0) + (if (artistMatch) 15 else 0) - (delta / 1_000L).toInt()
                 BilibiliReplacementSelection(track, score)
             }
@@ -188,15 +230,48 @@ object BilibiliLyricAlignment {
                 result.document.lines.size
         }?.document ?: LyricsDocument(emptyList())
 
-    fun isSafeCatalogMatch(candidate: MusicTrack, requested: BilibiliTitleCandidate): Boolean {
+    fun isSafeCatalogMatch(candidate: MusicTrack, requested: BilibiliTitleCandidate): Boolean =
+        isSafeCatalogMatch(candidate, requested, expectedDurationMs = null)
+
+    /**
+     * Catalog match with duration evidence. When [expectedDurationMs] is
+     * known, a candidate whose duration differs by more than ±2s (or is
+     * unknown) is rejected. Artistless requests pass only on the
+     * low-confidence strict gate: exact title + duration ±2s + same
+     * version/punctuation. Loader passes the catalog identity track's
+     * duration (or, artistless-only, the video duration) as
+     * [expectedDurationMs].
+     */
+    fun isSafeCatalogMatch(
+        candidate: MusicTrack,
+        requested: BilibiliTitleCandidate,
+        expectedDurationMs: Long?,
+    ): Boolean {
         val requestedTitle = normalize(requested.title)
         val candidateTitle = normalize(candidate.title)
         if (requestedTitle.isBlank() || !candidateTitle.contains(requestedTitle)) return false
         if (significantPunctuation(requested.title) != significantPunctuation(candidate.title)) return false
         val requestedVersion = versionKey(requested.title)
         if (requestedVersion != versionKey(candidate.title)) return false
+        if (expectedDurationMs != null && expectedDurationMs > 0L) {
+            val candidateDuration = candidate.durationMs ?: return false
+            if (abs(candidateDuration - expectedDurationMs) > 2_000L) return false
+        }
         val artist = normalize(requested.artist.orEmpty())
-        return artist.isBlank() || candidateTitle.contains(artist) || normalize(candidate.artistText).contains(artist)
+        if (artist.isBlank()) {
+            // Low-confidence path only; never auto-pass on title alone.
+            return candidateTitle == requestedTitle &&
+                expectedDurationMs != null && expectedDurationMs > 0L &&
+                candidate.durationMs != null
+        }
+        val candidateArtist = normalize(candidate.artistText)
+        val artistMatches = candidateArtist.isNotBlank() &&
+            (candidateArtist.contains(artist) || artist.contains(candidateArtist))
+        if (!artistMatches) return false
+        // A merely-containing title (extra suffix/prefix) additionally needs
+        // the artist to be an exact catalog artist, not a substring accident.
+        return candidateTitle == requestedTitle || candidateArtist == artist ||
+            candidateArtist.split(Regex("[^\\p{L}\\p{N}]+")).contains(artist)
     }
 
     private fun versionKey(value: String): String = Version.findAll(value).joinToString("|") { normalize(it.value) }

@@ -43,6 +43,30 @@ internal object WebDavSyncPayload {
     // —— Lyra SyncData 轻量模型（只建 MeloX 用到的结构） ——
 
     internal data class LyraSong(val json: JSONObject) {
+        init {
+            // Credential strip at the model boundary: cloud-playlist songs
+            // pass through as raw JSON, so a legacy Jellyfin coverUrl with
+            // api_key (and the nested matchedSongId artwork) must be
+            // sanitized on both encode and decode, not only for tracks
+            // this device encodes itself.
+            json.optJsonString("coverUrl")?.let {
+                json.put("coverUrl", MeloXTrackJson.sanitizeArtworkUrl(it))
+            }
+            json.optJsonString("matchedSongId")?.let { raw ->
+                runCatching { JSONObject(raw) }.getOrNull()?.let { nested ->
+                    nested.optJsonString("artwork")?.let {
+                        nested.put("artwork", MeloXTrackJson.sanitizeArtworkUrl(it))
+                    }
+                    nested.optJSONObject("album")?.let { album ->
+                        album.optJsonString("artworkUrl")?.let {
+                            album.put("artworkUrl", MeloXTrackJson.sanitizeArtworkUrl(it))
+                        }
+                    }
+                    json.put("matchedSongId", nested.toString())
+                }
+            }
+        }
+
         val stableKey: String = run {
             // 渠道必须与 Lyra normalizedChannelId 一致（youtubeMusic -> youtube_music），
             // 否则身份 key 与官方快照对不上，合并会造出重复歌曲。
@@ -78,6 +102,10 @@ internal object WebDavSyncPayload {
         val addedTime: Long,
         val modifiedAt: Long,
         val sortOrder: Long,
+        /** Lyra favorite-playlist track count (was zeroed on rewrite). */
+        val trackCount: Int = 0,
+        /** Lyra favorite-playlist songs (were dropped on rewrite). */
+        val songs: List<LyraSong> = emptyList(),
     )
 
     internal data class LyraRecentPlay(
@@ -94,8 +122,24 @@ internal object WebDavSyncPayload {
         val album: String,
         val deletedAt: Long,
         val deviceId: String,
+        /**
+         * Owning playlist for playlistSongDeletions (-1001 = favorites).
+         * 0 for recent-play deletions. Non-favorites tombstones must pass
+         * through untouched: applying them to favorites (the old behavior,
+         * which dropped playlistId) deletes liked songs when a Lyra user
+         * removes a track from a custom playlist.
+         */
+        val playlistId: Long = WebDavLyraCodec.FAVORITES_PLAYLIST_ID,
+        val mediaUri: String? = null,
+        /**
+         * Logical-song key of the deleted song ("" if unknown). Lets the
+         * tombstone kill channel variants this device has never seen.
+         */
+        val logicalKey: String = "",
     ) {
         val stableKey: String get() = "$songId|$album|"
+        /** Map key including playlist scope. */
+        val mapKey: String get() = "$playlistId|$songId|$album|"
     }
 
     internal data class LyraTrackStat(
@@ -107,6 +151,13 @@ internal object WebDavSyncPayload {
         val lastPlayedAt: Long,
         val coverUrl: String?,
         val durationMs: Long,
+        val totalListenMs: Long = 0L,
+        val firstPlayedAt: Long = 0L,
+        val mediaUri: String? = null,
+        val id: Long = 0L,
+        val albumId: Long = 0L,
+        val counterBaseListenMs: Long = 0L,
+        val counterBasePlayCount: Long = 0L,
     )
 
     internal data class LyraStatBucket(
@@ -118,6 +169,46 @@ internal object WebDavSyncPayload {
         val playCount: Int,
         val coverUrl: String?,
         val durationMs: Long,
+        val totalListenMs: Long = 0L,
+        val lastPlayedAt: Long = 0L,
+        val firstPlayedAt: Long = 0L,
+        val mediaUri: String? = null,
+        val id: Long = 0L,
+        val albumId: Long = 0L,
+        val counterBaseListenMs: Long = 0L,
+        val counterBasePlayCount: Long = 0L,
+    )
+
+    /**
+     * Raw unknown segments/fields from a Lyra snapshot, re-emitted verbatim
+     * on rewrite so a MeloX sync never zeroes Lyra-only data (syncLog,
+     * biliVideoSkipRules, playlistUsageStats, counterShards, song
+     * matchedSongId/subAudioId/lyric fields, favoritePlaylist browse fields,
+     * removedMembershipTokens, …). Proto records are whole wire-format
+     * field records; JSON values are JSON text. Nested keys:
+     * `song:<stableKey>`, `playlist:<id>`, `favpl:<id>|<source>`,
+     * `stat:<identityKey>`, `bucket:<day>|<identityKey>`,
+     * `tomb:<mapKey>`, `recent:<stableKey>|<playedAt>`.
+     */
+    internal class RawPassthrough(
+        val topProto: List<ByteArray> = emptyList(),
+        val topJson: Map<String, String> = emptyMap(),
+        val nestedProto: Map<String, List<ByteArray>> = emptyMap(),
+        val nestedJson: Map<String, Map<String, String>> = emptyMap(),
+    ) {
+        fun isEmpty(): Boolean =
+            topProto.isEmpty() && topJson.isEmpty() &&
+                nestedProto.isEmpty() && nestedJson.isEmpty()
+    }
+
+    /** Cross-channel deletion tombstone keyed by logical song. */
+    internal data class LogicalTombstone(
+        /** -1001 favorites, 0 recent plays, else cloud playlist id. */
+        val playlistId: Long,
+        val logicalKey: String,
+        val deletedAt: Long,
+        /** Stable key it was derived from, when known. */
+        val stableKey: String = "",
     )
 
     internal data class LyraSyncData(
@@ -136,6 +227,14 @@ internal object WebDavSyncPayload {
         val profileDisplayName: String,
         val profileAvatarBase64: String,
         val profileUpdatedAt: Long,
+        /** Internal only (never encoded): cloud ids seen in last remote. */
+        val knownRemoteCloudPlaylistIds: Set<Long> = emptySet(),
+        /** Internal only: remote modifiedAt per cloud id at last sighting. */
+        val knownRemoteCloudPlaylistModifiedAts: Map<Long, Long> = emptyMap(),
+        /** Unknown Lyra segments/fields to re-emit verbatim on rewrite. */
+        val passthrough: RawPassthrough? = null,
+        /** Cross-channel logical-song deletion tombstones. */
+        val logicalTombstones: List<LogicalTombstone> = emptyList(),
     )
 
     internal data class MergeResult(
@@ -143,6 +242,9 @@ internal object WebDavSyncPayload {
         val addedFavorites: Int,
         val addedHistory: Int,
         val addedArtists: Int,
+        /** Cloud playlist ids actually present in the remote snapshot. */
+        val remoteCloudPlaylistIds: Set<Long> = emptySet(),
+        val remoteCloudPlaylistModifiedAts: Map<Long, Long> = emptyMap(),
     )
 
     // —— 本地数据 -> LyraSyncData ——
@@ -152,15 +254,18 @@ internal object WebDavSyncPayload {
         webdavUsername: String?,
         deviceId: String,
         deviceName: String,
+        accountFingerprint: String? = null,
     ): LyraSyncData {
         val profile = webdavUsername?.takeIf(String::isNotBlank)
             ?.let { username ->
-                WebDavAccountProfileStore.profile(context, username)
+                WebDavAccountProfileStore.profileForAccount(context, username, accountFingerprint)
                     .takeIf { it.updatedAt > 0L || it.displayName.isNotBlank() }
                     ?.let { value ->
                         Triple(
                             value.displayName,
-                            WebDavAccountProfileStore.encodeAvatarBase64(context, username).orEmpty(),
+                            WebDavAccountProfileStore.encodeAvatarBase64ForAccount(
+                                context, username, accountFingerprint,
+                            ).orEmpty(),
                             value.updatedAt,
                         )
                     }
@@ -174,6 +279,11 @@ internal object WebDavSyncPayload {
                 ?: 0L
             WebDavLyraCodec.encodeSong(track, addedAt).let(::LyraSong)
         }
+            // One logical song, one snapshot entry, even if favorited from
+            // two channels; keep the most recently added variant.
+            .groupBy { logicalSongKey(it) }
+            .values
+            .map { variants -> variants.maxByOrNull { it.addedAt }!! }
         val favoritesModifiedAt = favoriteSongs.maxOfOrNull { it.addedAt } ?: 0L
         val favoritesPlaylist = LyraPlaylist(
             id = WebDavLyraCodec.FAVORITES_PLAYLIST_ID,
@@ -194,23 +304,58 @@ internal object WebDavSyncPayload {
             }
             LyraRecentPlay(song, entry.playedAtMs, deviceId, entry.resumePositionMs)
         }
-        val recentPlayDeletions = MeloXRecentPlayStore.tombstones(context).mapNotNull { (key, at) ->
-            parseTombstoneKey(key, at, deviceId)
-        }.associateBy { it.stableKey }
+        val storedLogicalTombstones = loadLogicalTombstones(context)
+        val logicalByStableKey = storedLogicalTombstones
+            .filter { it.stableKey.isNotBlank() }
+            .associate { "${it.playlistId}|${it.stableKey}" to it.logicalKey }
+        val recentPlayDeletions = MeloXRecentPlayStore.tombstoneRecords(context)
+            .mapNotNull { (key, record) ->
+                parseTombstoneKey(
+                    key,
+                    record.deletedAt,
+                    record.deviceId.ifBlank { deviceId },
+                    playlistId = 0L,
+                )?.copy(logicalKey = logicalByStableKey["0|$key"].orEmpty())
+            }.associateBy { it.mapKey }
 
-        val favoriteLyraTombstones = MeloXUnifiedFavorites.lyraTombstones(context).mapNotNull { (key, at) ->
-            parseTombstoneKey(key, at, deviceId)
-        }.associateBy { it.stableKey }
+        val favoriteLyraTombstones = MeloXUnifiedFavorites.lyraTombstoneRecords(context)
+            .mapNotNull { (key, record) ->
+                parseTombstoneKey(
+                    key,
+                    record.first,
+                    record.second.ifBlank { deviceId },
+                    playlistId = WebDavLyraCodec.FAVORITES_PLAYLIST_ID,
+                )
+            }.map { tomb ->
+                tomb.copy(
+                    logicalKey = logicalByStableKey[
+                        "${WebDavLyraCodec.FAVORITES_PLAYLIST_ID}|${tomb.stableKey}",
+                    ].orEmpty(),
+                )
+            }.associateBy { it.mapKey } +
+            // Non-favorites playlist-song tombstones pass through untouched.
+            WebDavCloudPlaylistsStore.songDeletions(context).map { deletion ->
+                LyraTombstone(
+                    songId = deletion.songId,
+                    album = WebDavLyraCodec.normalizeChannel(deletion.album) ?: "netease",
+                    deletedAt = deletion.deletedAt,
+                    deviceId = deletion.deviceId.ifBlank { deviceId },
+                    playlistId = deletion.playlistId,
+                    logicalKey = deletion.logicalKey,
+                )
+            }.associateBy { it.mapKey }
 
         val artists = MeloXFollowedArtistsStore.entries(context).map { artist ->
             LyraFavoritePlaylist(
                 // 平台艺人保留原始 id（与 Lyra 条目对齐，避免云端重复）；
                 // 手动艺人用稳定 hash。source 与 applyLocal 落库的 sourceValue 对称。
                 id = artist.resourceId.toLongOrNull()
-                    ?: WebDavLyraCodec.stableHash("artist|${artist.sourceValue}|${artist.name}"),
+                    ?: WebDavLyraCodec.stableHash(
+                        "artist|${artist.sourceValue}|${artist.name.trim().lowercase()}",
+                    ),
                 name = artist.name,
                 source = artist.sourceValue,
-                coverUrl = artist.artworkUrl?.takeIf(String::isNotBlank),
+                coverUrl = artist.artworkUrl?.takeIf(String::isNotBlank)?.let(com.lladlam.melox.core.music.model.MeloXTrackJson::sanitizeArtworkUrl),
                 isDeleted = false,
                 addedTime = artist.addedAtMs,
                 modifiedAt = artist.addedAtMs,
@@ -226,7 +371,9 @@ internal object WebDavSyncPayload {
             val source = key.substringBefore(':', missingDelimiterValue = "")
             LyraFavoritePlaylist(
                 id = idOrName.toLongOrNull()
-                    ?: WebDavLyraCodec.stableHash("artist|$source|$idOrName"),
+                    ?: WebDavLyraCodec.stableHash(
+                        "artist|$source|${idOrName.trim().lowercase()}",
+                    ),
                 name = idOrName,
                 source = source,
                 coverUrl = null,
@@ -247,7 +394,7 @@ internal object WebDavSyncPayload {
                 album = stat.album,
                 playCount = stat.playCount,
                 lastPlayedAt = stat.lastPlayedAt,
-                coverUrl = stat.coverUrl.takeIf(String::isNotBlank),
+                coverUrl = stat.coverUrl.takeIf(String::isNotBlank)?.let(MeloXTrackJson::sanitizeArtworkUrl),
                 durationMs = stat.durationMs,
             )
         }
@@ -261,7 +408,7 @@ internal object WebDavSyncPayload {
                 artist = bucket.artist,
                 album = bucket.album,
                 playCount = bucket.playCount,
-                coverUrl = bucket.coverUrl.takeIf(String::isNotBlank),
+                coverUrl = bucket.coverUrl.takeIf(String::isNotBlank)?.let(MeloXTrackJson::sanitizeArtworkUrl),
                 durationMs = bucket.durationMs,
             )
         }
@@ -301,18 +448,98 @@ internal object WebDavSyncPayload {
             profileDisplayName = profile?.first.orEmpty(),
             profileAvatarBase64 = profile?.second.orEmpty(),
             profileUpdatedAt = profile?.third ?: 0L,
+            knownRemoteCloudPlaylistIds = WebDavCloudPlaylistsStore.knownRemoteIds(context),
+            knownRemoteCloudPlaylistModifiedAts =
+                WebDavCloudPlaylistsStore.knownRemoteModifiedAts(context),
+            passthrough = loadPassthrough(context),
+            logicalTombstones = storedLogicalTombstones,
         )
     }
 
+    /**
+     * True when local synced data exists (favorites/history/artists/stats/
+     * cloud mirror/profile or their tombstones). Used to gate first bind.
+     */
+    fun hasLocalSyncedData(context: Context): Boolean = runCatching {
+        MeloXUnifiedFavorites.tracks(context).isNotEmpty() ||
+            MeloXUnifiedFavorites.lyraTombstoneRecords(context).isNotEmpty() ||
+            MeloXRecentPlayStore.entries(context).isNotEmpty() ||
+            MeloXRecentPlayStore.tombstoneRecords(context).isNotEmpty() ||
+            MeloXFollowedArtistsStore.entries(context).isNotEmpty() ||
+            MeloXFollowedArtistsStore.tombstones(context).isNotEmpty() ||
+            MeloXPlaybackStatsStore.trackStats(context).isNotEmpty() ||
+            MeloXPlaybackStatsStore.dayBuckets(context).isNotEmpty() ||
+            WebDavCloudPlaylistsStore.entries(context).any { !it.isDeleted } ||
+            WebDavAccountProfileStore.hasAnyProfile(context)
+    }.getOrDefault(false)
+
+    private val VersionMarkers = listOf(
+        "live", "remix", "acoustic", "instrumental", "karaoke", "demo",
+        "sped up", "slowed", "nightcore", "现场", "伴奏", "纯音乐",
+    )
+    private val PartMarker = Regex(
+        """(?i)(?:part|pt\.?|vol\.?|第)\s*([0-9]+|[一二三四五六七八九十]+)\s*(?:部|篇|章)?""",
+    )
+
+    /**
+     * Logical song identity across channels: title + artist + album +
+     * version markers (live/remix/part N/…) + duration bucket. Album and
+     * markers keep a live/remix/Part-2 recording from folding into (and
+     * silently disappearing behind) the studio version. Unknown duration
+     * never folds across channels: the channel-scoped stableKey is mixed
+     * in, so only the exact same channel entry dedupes.
+     */
+    internal fun logicalSongKey(song: LyraSong): String =
+        logicalKeyOfSongJson(song.json, song.stableKey)
+
+    /** Logical key for a raw SyncSong JSON (delete-tombstone creation). */
+    fun logicalKeyOfSongJson(json: JSONObject, stableKey: String? = null): String {
+        val title = json.optJsonString("name").orEmpty().trim().lowercase()
+        val artist = json.optJsonString("artist").orEmpty().trim().lowercase()
+        val album = json.optJsonString("album").orEmpty().trim().lowercase()
+        val haystack = "$title $album"
+        val markers = buildList {
+            VersionMarkers.forEach { marker ->
+                if (haystack.contains(marker)) add(marker)
+            }
+            PartMarker.findAll(haystack).forEach { add("part:${it.groupValues[1]}") }
+        }.sorted().joinToString(",")
+        val duration = json.optLong("durationMs", 0L)
+        val durationPart = if (duration > 0L) {
+            ((duration + 5_000L) / 10_000L).toString()
+        } else {
+            // Unknown duration: no cross-channel fold.
+            val channel = WebDavLyraCodec.normalizeChannel(
+                json.optJsonString("channelId"),
+                json.optJsonString("album"),
+            ) ?: "netease"
+            val audio = json.optJsonString("audioId")
+                ?: json.optLong("id").takeIf { it != 0L }?.toString()
+                ?: "0"
+            "unknown:" + (stableKey ?: WebDavLyraCodec.stableKeyOf(channel, audio))
+        }
+        return listOf(title, artist, album, markers, durationPart).joinToString("|")
+    }
+
+    private const val FutureSkewAllowanceMs = 5 * 60_000L
+    private const val TombstoneRetentionMs = 180L * 24 * 60 * 60 * 1000
+
+    /** Clamp future timestamps so a fast clock cannot suppress everyone. */
+    internal fun clampTimestamp(value: Long, now: Long = System.currentTimeMillis()): Long =
+        if (value > now + FutureSkewAllowanceMs) now else value
+
     /** MeloX 旧墓碑 key（lyra stableKey）→ LyraTombstone；不认识的 key 忽略。 */
-    private fun parseTombstoneKey(key: String, deletedAt: Long, deviceId: String): LyraTombstone? {
+    private fun parseTombstoneKey(
+        key: String,
+        deletedAt: Long,
+        deviceId: String,
+        playlistId: Long = WebDavLyraCodec.FAVORITES_PLAYLIST_ID,
+    ): LyraTombstone? {
         val parts = key.split('|')
         if (parts.size < 2) return null
         val songId = parts[0].toLongOrNull() ?: return null
-        // album 位是 Lyra identity 的渠道 hint（"netease"/"youtube_music"/…），
-        // 与歌曲 stableKey 的 channel 位共用同一套规范化，否则墓碑匹配不上歌。
         val album = WebDavLyraCodec.normalizeChannel(parts[1]) ?: "netease"
-        return LyraTombstone(songId, album, deletedAt, deviceId)
+        return LyraTombstone(songId, album, deletedAt, deviceId, playlistId)
     }
 
     // —— JSON 编解码 ——
@@ -328,14 +555,18 @@ internal object WebDavSyncPayload {
                 JSONArray().apply {
                     data.playlists.forEach { playlist ->
                         put(
-                            JSONObject()
-                                .put("id", playlist.id)
-                                .put("name", playlist.name)
-                                .put("songs", JSONArray().apply { playlist.songs.forEach { put(it.json) } })
-                                .put("createdAt", playlist.createdAt)
-                                .put("modifiedAt", playlist.modifiedAt)
-                                .put("isDeleted", playlist.isDeleted)
-                                .put("songOrderVersion", playlist.songOrderVersion),
+                            applyNestedJson(
+                                JSONObject()
+                                    .put("id", playlist.id)
+                                    .put("name", playlist.name)
+                                    .put("songs", JSONArray().apply { playlist.songs.forEach { put(it.json) } })
+                                    .put("createdAt", playlist.createdAt)
+                                    .put("modifiedAt", playlist.modifiedAt)
+                                    .put("isDeleted", playlist.isDeleted)
+                                    .put("songOrderVersion", playlist.songOrderVersion),
+                                "playlist:${playlist.id}",
+                                data.passthrough,
+                            ),
                         )
                     }
                 },
@@ -345,21 +576,24 @@ internal object WebDavSyncPayload {
                 JSONArray().apply {
                     data.favoritePlaylists.forEach { item ->
                         put(
-                            JSONObject()
-                                .put("id", item.id)
-                                .put("name", item.name)
-                                .put("coverUrl", item.coverUrl ?: JSONObject.NULL)
-                                .put("trackCount", 0)
-                                .put("source", item.source)
-                                .put("songs", JSONArray())
-                                .put("addedTime", item.addedTime)
-                                .put("modifiedAt", item.modifiedAt)
-                                .put("isDeleted", item.isDeleted)
-                                .put("sortOrder", item.sortOrder)
-                                .put("browseId", JSONObject.NULL)
-                                .put("playlistId", JSONObject.NULL)
-                                .put("subtitle", JSONObject.NULL)
-                                .put("albumCount", 0),
+                            applyNestedJson(
+                                JSONObject()
+                                    .put("id", item.id)
+                                    .put("name", item.name)
+                                    .put("coverUrl", item.coverUrl?.let(MeloXTrackJson::sanitizeArtworkUrl) ?: JSONObject.NULL)
+                                    .put("trackCount", item.trackCount)
+                                    .put("source", item.source)
+                                    .put(
+                                        "songs",
+                                        JSONArray().apply { item.songs.forEach { put(it.json) } },
+                                    )
+                                    .put("addedTime", item.addedTime)
+                                    .put("modifiedAt", item.modifiedAt)
+                                    .put("isDeleted", item.isDeleted)
+                                    .put("sortOrder", item.sortOrder),
+                                "favpl:${item.id}|${item.source}",
+                                data.passthrough,
+                            ),
                         )
                     }
                 },
@@ -369,49 +603,65 @@ internal object WebDavSyncPayload {
                 JSONArray().apply {
                     data.recentPlays.forEach { play ->
                         put(
-                            JSONObject()
-                                .put("songId", WebDavLyraCodec.songIdOf(songChannel(play.song.json), songAudio(play.song.json)))
-                                .put("song", play.song.json)
-                                .put("playedAt", play.playedAt)
-                                .put("deviceId", play.deviceId)
-                                .put("resumePositionMs", play.resumePositionMs),
+                            applyNestedJson(
+                                JSONObject()
+                                    .put("songId", WebDavLyraCodec.songIdOf(songChannel(play.song.json), songAudio(play.song.json)))
+                                    .put("song", play.song.json)
+                                    .put("playedAt", play.playedAt)
+                                    .put("deviceId", play.deviceId)
+                                    .put("resumePositionMs", play.resumePositionMs),
+                                "recent:${play.stableKey}|${play.playedAt}",
+                                data.passthrough,
+                            ),
                         )
                     }
                 },
             )
-            .put("syncLog", JSONArray())
             .put("recentPlayDeletions", JSONArray().apply {
                 data.recentPlayDeletions.values.forEach { tomb ->
                     put(
-                        JSONObject()
-                            .put("songId", tomb.songId)
-                            .put("album", tomb.album)
-                            .put("mediaUri", JSONObject.NULL)
-                            .put("deletedAt", tomb.deletedAt)
-                            .put("deviceId", tomb.deviceId),
+                        applyNestedJson(
+                            JSONObject()
+                                .put("songId", tomb.songId)
+                                .put("album", tomb.album)
+                                .put("mediaUri", tomb.mediaUri ?: JSONObject.NULL)
+                                .put("deletedAt", tomb.deletedAt)
+                                .put("deviceId", tomb.deviceId)
+                                .apply {
+                                    if (tomb.logicalKey.isNotBlank()) {
+                                        put("logicalKey", tomb.logicalKey)
+                                    }
+                                },
+                            "tomb:${tomb.mapKey}",
+                            data.passthrough,
+                        ),
                     )
                 }
             })
             .put("playbackStats", JSONArray().apply {
                 data.playbackStats.forEach { stat ->
                     put(
-                        JSONObject()
-                            .put("identityKey", stat.identityKey)
-                            .put("name", stat.name)
-                            .put("artist", stat.artist)
-                            .put("album", stat.album)
-                            .put("totalListenMs", 0)
-                            .put("playCount", stat.playCount)
-                            .put("lastPlayedAt", stat.lastPlayedAt)
-                            .put("firstPlayedAt", 0)
-                            .put("coverUrl", stat.coverUrl ?: JSONObject.NULL)
-                            .put("durationMs", stat.durationMs)
-                            .put("mediaUri", JSONObject.NULL)
-                            .put("id", 0)
-                            .put("albumId", 0)
-                            .put("counterBaseListenMs", 0)
-                            .put("counterBasePlayCount", 0)
-                            .put("counterShards", JSONArray()),
+                        applyNestedJson(
+                            JSONObject()
+                                .put("identityKey", stat.identityKey)
+                                .put("name", stat.name)
+                                .put("artist", stat.artist)
+                                .put("album", stat.album)
+                                .put("totalListenMs", stat.totalListenMs)
+                                .put("playCount", stat.playCount)
+                                .put("lastPlayedAt", stat.lastPlayedAt)
+                                .put("firstPlayedAt", stat.firstPlayedAt)
+                                .put("coverUrl", stat.coverUrl?.let(MeloXTrackJson::sanitizeArtworkUrl) ?: JSONObject.NULL)
+                                .put("durationMs", stat.durationMs)
+                                .put("mediaUri", stat.mediaUri ?: JSONObject.NULL)
+                                .put("id", stat.id)
+                                .put("albumId", stat.albumId)
+                                .put("counterBaseListenMs", stat.counterBaseListenMs)
+                                .put("counterBasePlayCount", stat.counterBasePlayCount)
+                                .put("counterShards", JSONArray()),
+                            "stat:${stat.identityKey}",
+                            data.passthrough,
+                        ),
                     )
                 }
             })
@@ -419,49 +669,120 @@ internal object WebDavSyncPayload {
             .put("playbackStatBuckets", JSONArray().apply {
                 data.playbackStatBuckets.forEach { bucket ->
                     put(
-                        JSONObject()
-                            .put("dayStartAt", bucket.dayStartAt)
-                            .put("identityKey", bucket.identityKey)
-                            .put("name", bucket.name)
-                            .put("artist", bucket.artist)
-                            .put("album", bucket.album)
-                            .put("totalListenMs", 0)
-                            .put("playCount", bucket.playCount)
-                            .put("lastPlayedAt", 0)
-                            .put("firstPlayedAt", 0)
-                            .put("coverUrl", bucket.coverUrl ?: JSONObject.NULL)
-                            .put("durationMs", bucket.durationMs)
-                            .put("mediaUri", JSONObject.NULL)
-                            .put("id", 0)
-                            .put("albumId", 0)
-                            .put("counterBaseListenMs", 0)
-                            .put("counterBasePlayCount", 0)
-                            .put("counterShards", JSONArray()),
+                        applyNestedJson(
+                            JSONObject()
+                                .put("dayStartAt", bucket.dayStartAt)
+                                .put("identityKey", bucket.identityKey)
+                                .put("name", bucket.name)
+                                .put("artist", bucket.artist)
+                                .put("album", bucket.album)
+                                .put("totalListenMs", bucket.totalListenMs)
+                                .put("playCount", bucket.playCount)
+                                .put("lastPlayedAt", bucket.lastPlayedAt)
+                                .put("firstPlayedAt", bucket.firstPlayedAt)
+                                .put("coverUrl", bucket.coverUrl?.let(MeloXTrackJson::sanitizeArtworkUrl) ?: JSONObject.NULL)
+                                .put("durationMs", bucket.durationMs)
+                                .put("mediaUri", bucket.mediaUri ?: JSONObject.NULL)
+                                .put("id", bucket.id)
+                                .put("albumId", bucket.albumId)
+                                .put("counterBaseListenMs", bucket.counterBaseListenMs)
+                                .put("counterBasePlayCount", bucket.counterBasePlayCount)
+                                .put("counterShards", JSONArray()),
+                            "bucket:${bucket.dayStartAt}|${bucket.identityKey}",
+                            data.passthrough,
+                        ),
                     )
                 }
             })
             .put("playlistSongDeletions", JSONArray().apply {
                 data.playlistSongDeletions.values.forEach { tomb ->
                     put(
-                        JSONObject()
-                            .put("playlistId", WebDavLyraCodec.FAVORITES_PLAYLIST_ID)
-                            .put("songId", tomb.songId)
-                            .put("album", tomb.album)
-                            .put("mediaUri", JSONObject.NULL)
-                            .put("deletedAt", tomb.deletedAt)
-                            .put("deviceId", tomb.deviceId)
-                            .put("removedMembershipTokens", JSONArray()),
+                        applyNestedJson(
+                            JSONObject()
+                                .put("playlistId", tomb.playlistId)
+                                .put("songId", tomb.songId)
+                                .put("album", tomb.album)
+                                .put("mediaUri", tomb.mediaUri ?: JSONObject.NULL)
+                                .put("deletedAt", tomb.deletedAt)
+                                .put("deviceId", tomb.deviceId)
+                                .apply {
+                                    if (tomb.logicalKey.isNotBlank()) {
+                                        put("logicalKey", tomb.logicalKey)
+                                    }
+                                },
+                            "tomb:${tomb.mapKey}",
+                            data.passthrough,
+                        ),
                     )
                 }
             })
-            .put("playlistUsageStats", JSONArray())
-            .put("localPlaylistPlaybackStats", JSONArray())
-            .put("localPlaylistPlaybackBuckets", JSONArray())
-            .put("biliVideoSkipRules", JSONArray())
             .put("profileDisplayName", data.profileDisplayName)
             .put("profileAvatarBase64", data.profileAvatarBase64)
             .put("profileUpdatedAt", data.profileUpdatedAt)
+        // Unknown Lyra segments verbatim (syncLog, biliVideoSkipRules,
+        // playlistUsageStats, …); empty defaults only when never seen, so a
+        // rewrite never zeroes a segment Lyra actually populated.
+        val topJson = data.passthrough?.topJson.orEmpty()
+        listOf(
+            "syncLog", "playlistUsageStats", "localPlaylistPlaybackStats",
+            "localPlaylistPlaybackBuckets", "biliVideoSkipRules",
+        ).forEach { segment ->
+            if (segment !in topJson) root.put(segment, JSONArray())
+        }
+        topJson.forEach { (name, text) ->
+            root.put(name, parseJsonValue(text))
+        }
+        if (data.logicalTombstones.isNotEmpty()) {
+            root.put(
+                "meloxLogicalTombstones",
+                JSONArray().apply {
+                    data.logicalTombstones.forEach { tomb ->
+                        put(
+                            JSONObject()
+                                .put("playlistId", tomb.playlistId)
+                                .put("logicalKey", tomb.logicalKey)
+                                .put("deletedAt", tomb.deletedAt)
+                                .put("stableKey", tomb.stableKey),
+                        )
+                    }
+                },
+            )
+        }
         return root.toString(2).toByteArray(Charsets.UTF_8)
+    }
+
+    /** Re-emit raw unknown JSON fields captured for one nested entity. */
+    private fun applyNestedJson(
+        target: JSONObject,
+        key: String,
+        passthrough: RawPassthrough?,
+    ): JSONObject {
+        passthrough?.nestedJson?.get(key)?.forEach { (name, text) ->
+            target.put(name, parseJsonValue(text))
+        }
+        return target
+    }
+
+    private fun parseJsonValue(text: String): Any =
+        runCatching { org.json.JSONTokener(text).nextValue() }.getOrNull() ?: JSONObject.NULL
+
+    private fun jsonValueText(value: Any?): String = when (value) {
+        null, JSONObject.NULL -> "null"
+        is JSONObject, is JSONArray -> value.toString()
+        is String -> JSONObject.quote(value)
+        else -> value.toString()
+    }
+
+    /** Unknown fields of [owner] (not in [known]) as JSON-text map, or null. */
+    private fun unknownJsonFields(
+        owner: JSONObject,
+        known: Set<String>,
+    ): Map<String, String>? {
+        val result = LinkedHashMap<String, String>()
+        owner.keys().forEach { name ->
+            if (name !in known) result[name] = jsonValueText(owner.opt(name))
+        }
+        return result.takeIf { it.isNotEmpty() }
     }
 
     private fun songChannel(songJson: JSONObject): String =
@@ -489,12 +810,16 @@ internal object WebDavSyncPayload {
     fun decode(content: ByteArray): LyraSyncData? {
         if (WebDavLyraCodec.looksLikeGzip(content)) {
             return runCatching {
-                val proto = WebDavLyraProto.decodeGzip(content)
+                val decodedProto = WebDavLyraProto.decodeGzipWithPassthrough(content)
+                val proto = decodedProto.data
                 android.util.Log.i(
                     "LyraSyncDebug",
                     "proto decoded: " + proto.playlists.joinToString { "${it.id}:${it.songs.size}首" },
                 )
-                val internal = WebDavLyraProto.toInternalSyncData(proto)
+                val internal = WebDavLyraProto.toInternalSyncData(proto).copy(
+                    passthrough = decodedProto.passthrough,
+                    logicalTombstones = decodedProto.logicalTombstones,
+                )
                 android.util.Log.i(
                     "LyraSyncDebug",
                     "internal: " + internal.playlists.joinToString { "${it.id}:${it.songs.size}首" } +
@@ -542,6 +867,10 @@ internal object WebDavSyncPayload {
         fun requireObject(array: JSONArray, index: Int, name: String): JSONObject =
             array.optJSONObject(index)
                 ?: throw IOException("远端备份的 $name 段含有格式不正确的条目，已中止同步以免覆盖远端")
+        val nestedJson = LinkedHashMap<String, Map<String, String>>()
+        fun captureNested(owner: JSONObject, key: String, known: Set<String>) {
+            unknownJsonFields(owner, known)?.let { nestedJson[key] = it }
+        }
         val playlists = mutableListOf<LyraPlaylist>()
         requireArray(root, "playlists")?.let { array ->
             for (index in 0 until array.length()) {
@@ -552,8 +881,13 @@ internal object WebDavSyncPayload {
                         songs += LyraSong(requireObject(songArray, i, "songs"))
                     }
                 }
+                val playlistId = value.optLong("id", 0L)
+                captureNested(
+                    value, "playlist:$playlistId",
+                    setOf("id", "name", "songs", "createdAt", "modifiedAt", "isDeleted", "songOrderVersion"),
+                )
                 playlists += LyraPlaylist(
-                    id = value.optLong("id", 0L),
+                    id = playlistId,
                     name = value.optJsonString("name").orEmpty(),
                     songs = songs,
                     createdAt = value.optLong("createdAt", 0L),
@@ -567,15 +901,32 @@ internal object WebDavSyncPayload {
         requireArray(root, "favoritePlaylists")?.let { array ->
             for (index in 0 until array.length()) {
                 val value = requireObject(array, index, "favoritePlaylists")
+                val favId = value.optLong("id", 0L)
+                val favSource = value.optJsonString("source").orEmpty()
+                captureNested(
+                    value, "favpl:$favId|$favSource",
+                    setOf(
+                        "id", "name", "coverUrl", "trackCount", "source", "songs",
+                        "addedTime", "modifiedAt", "isDeleted", "sortOrder",
+                    ),
+                )
+                val favSongs = mutableListOf<LyraSong>()
+                requireArray(value, "songs")?.let { songArray ->
+                    for (i in 0 until songArray.length()) {
+                        favSongs += LyraSong(requireObject(songArray, i, "favoritePlaylists.songs"))
+                    }
+                }
                 favoritePlaylists += LyraFavoritePlaylist(
-                    id = value.optLong("id", 0L),
+                    id = favId,
                     name = value.optJsonString("name").orEmpty(),
-                    source = value.optJsonString("source").orEmpty(),
-                    coverUrl = value.optJsonString("coverUrl"),
+                    source = favSource,
+                    coverUrl = value.optJsonString("coverUrl")?.let(MeloXTrackJson::sanitizeArtworkUrl),
                     isDeleted = value.optBoolean("isDeleted", false),
                     addedTime = value.optLong("addedTime", 0L),
                     modifiedAt = value.optLong("modifiedAt", 0L),
                     sortOrder = value.optLong("sortOrder", 0L),
+                    trackCount = value.optInt("trackCount", 0),
+                    songs = favSongs,
                 )
             }
         }
@@ -585,15 +936,23 @@ internal object WebDavSyncPayload {
                 val value = requireObject(array, index, "recentPlays")
                 val song = value.optJSONObject("song")
                     ?: throw IOException("远端备份的 recentPlays 段含有缺少 song 的条目，已中止同步以免覆盖远端")
-                recentPlays += LyraRecentPlay(
+                val play = LyraRecentPlay(
                     song = LyraSong(song),
                     playedAt = value.optLong("playedAt", 0L),
                     deviceId = value.optJsonString("deviceId").orEmpty(),
                     resumePositionMs = value.optLong("resumePositionMs", 0L),
                 )
+                captureNested(
+                    value, "recent:${play.stableKey}|${play.playedAt}",
+                    setOf("songId", "song", "playedAt", "deviceId", "resumePositionMs"),
+                )
+                recentPlays += play
             }
         }
-        fun decodeTombstones(name: String): Map<String, LyraTombstone> {
+        fun decodeTombstones(
+            name: String,
+            defaultPlaylistId: Long,
+        ): Map<String, LyraTombstone> {
             val array = requireArray(root, name) ?: return emptyMap()
             val result = LinkedHashMap<String, LyraTombstone>()
             for (index in 0 until array.length()) {
@@ -605,10 +964,24 @@ internal object WebDavSyncPayload {
                 if (songId == 0L) continue
                 val deletedAt = value.optLong("deletedAt", 0L)
                 val deviceId = value.optJsonString("deviceId").orEmpty()
-                // songId 已是身份哈希，key 直接用 "$songId|$album|"，
-                // 与 LyraTombstone.stableKey 一致，不能二次哈希。
-                result["$songId|$album|"] =
-                    LyraTombstone(songId, album, deletedAt, deviceId)
+                val playlistId = if (value.has("playlistId")) {
+                    value.optLong("playlistId", defaultPlaylistId)
+                } else {
+                    defaultPlaylistId
+                }
+                val tombstone = LyraTombstone(
+                    songId, album, deletedAt, deviceId, playlistId,
+                    mediaUri = value.optJsonString("mediaUri"),
+                    logicalKey = value.optJsonString("logicalKey").orEmpty(),
+                )
+                captureNested(
+                    value, "tomb:${tombstone.mapKey}",
+                    setOf(
+                        "playlistId", "songId", "album", "mediaUri", "deletedAt",
+                        "deviceId", "logicalKey",
+                    ),
+                )
+                result[tombstone.mapKey] = tombstone
             }
             return result
         }
@@ -617,6 +990,15 @@ internal object WebDavSyncPayload {
             for (index in 0 until array.length()) {
                 val value = requireObject(array, index, "playbackStats")
                 val key = value.optJsonString("identityKey") ?: continue
+                captureNested(
+                    value, "stat:$key",
+                    setOf(
+                        "identityKey", "name", "artist", "album", "totalListenMs",
+                        "playCount", "lastPlayedAt", "firstPlayedAt", "coverUrl",
+                        "durationMs", "mediaUri", "id", "albumId",
+                        "counterBaseListenMs", "counterBasePlayCount",
+                    ),
+                )
                 playbackStats += LyraTrackStat(
                     identityKey = key,
                     name = value.optJsonString("name").orEmpty(),
@@ -624,8 +1006,15 @@ internal object WebDavSyncPayload {
                     album = value.optJsonString("album").orEmpty(),
                     playCount = value.optInt("playCount", 0),
                     lastPlayedAt = value.optLong("lastPlayedAt", 0L),
-                    coverUrl = value.optJsonString("coverUrl"),
+                    coverUrl = value.optJsonString("coverUrl")?.let(MeloXTrackJson::sanitizeArtworkUrl),
                     durationMs = value.optLong("durationMs", 0L),
+                    totalListenMs = value.optLong("totalListenMs", 0L),
+                    firstPlayedAt = value.optLong("firstPlayedAt", 0L),
+                    mediaUri = value.optJsonString("mediaUri"),
+                    id = value.optLong("id", 0L),
+                    albumId = value.optLong("albumId", 0L),
+                    counterBaseListenMs = value.optLong("counterBaseListenMs", 0L),
+                    counterBasePlayCount = value.optLong("counterBasePlayCount", 0L),
                 )
             }
         }
@@ -634,15 +1023,33 @@ internal object WebDavSyncPayload {
             for (index in 0 until array.length()) {
                 val value = requireObject(array, index, "playbackStatBuckets")
                 val key = value.optJsonString("identityKey") ?: continue
+                val dayStartAt = value.optLong("dayStartAt", 0L)
+                captureNested(
+                    value, "bucket:$dayStartAt|$key",
+                    setOf(
+                        "dayStartAt", "identityKey", "name", "artist", "album",
+                        "totalListenMs", "playCount", "lastPlayedAt",
+                        "firstPlayedAt", "coverUrl", "durationMs", "mediaUri",
+                        "id", "albumId", "counterBaseListenMs", "counterBasePlayCount",
+                    ),
+                )
                 buckets += LyraStatBucket(
-                    dayStartAt = value.optLong("dayStartAt", 0L),
+                    dayStartAt = dayStartAt,
                     identityKey = key,
                     name = value.optJsonString("name").orEmpty(),
                     artist = value.optJsonString("artist").orEmpty(),
                     album = value.optJsonString("album").orEmpty(),
                     playCount = value.optInt("playCount", 0),
-                    coverUrl = value.optJsonString("coverUrl"),
+                    coverUrl = value.optJsonString("coverUrl")?.let(MeloXTrackJson::sanitizeArtworkUrl),
                     durationMs = value.optLong("durationMs", 0L),
+                    totalListenMs = value.optLong("totalListenMs", 0L),
+                    lastPlayedAt = value.optLong("lastPlayedAt", 0L),
+                    firstPlayedAt = value.optLong("firstPlayedAt", 0L),
+                    mediaUri = value.optJsonString("mediaUri"),
+                    id = value.optLong("id", 0L),
+                    albumId = value.optLong("albumId", 0L),
+                    counterBaseListenMs = value.optLong("counterBaseListenMs", 0L),
+                    counterBasePlayCount = value.optLong("counterBasePlayCount", 0L),
                 )
             }
         }
@@ -654,16 +1061,50 @@ internal object WebDavSyncPayload {
             playlists = playlists,
             favoritePlaylists = favoritePlaylists,
             recentPlays = recentPlays,
-            recentPlayDeletions = decodeTombstones("recentPlayDeletions"),
+            recentPlayDeletions = decodeTombstones("recentPlayDeletions", 0L),
             playbackStats = playbackStats,
             playbackStatsClearedAt = root.optLong("playbackStatsClearedAt", 0L),
             playbackStatBuckets = buckets,
-            playlistSongDeletions = decodeTombstones("playlistSongDeletions"),
+            playlistSongDeletions = decodeTombstones(
+                "playlistSongDeletions",
+                WebDavLyraCodec.FAVORITES_PLAYLIST_ID,
+            ),
             profileDisplayName = root.optJsonString("profileDisplayName").orEmpty(),
             profileAvatarBase64 = root.optJsonString("profileAvatarBase64")
                 ?.takeIf { it.length <= WebDavAccountProfileStore.MaxAvatarBase64Chars }
                 .orEmpty(),
             profileUpdatedAt = root.optLong("profileUpdatedAt", 0L),
+            passthrough = RawPassthrough(
+                topJson = unknownJsonFields(
+                    root,
+                    setOf(
+                        "version", "deviceId", "deviceName", "lastModified",
+                        "playlists", "favoritePlaylists", "recentPlays",
+                        "recentPlayDeletions", "playbackStats",
+                        "playbackStatsClearedAt", "playbackStatBuckets",
+                        "playlistSongDeletions", "profileDisplayName",
+                        "profileAvatarBase64", "profileUpdatedAt",
+                        "meloxLogicalTombstones",
+                    ),
+                ).orEmpty(),
+                nestedJson = nestedJson,
+            ).takeIf { !it.isEmpty() },
+            logicalTombstones = buildList {
+                requireArray(root, "meloxLogicalTombstones")?.let { array ->
+                    for (index in 0 until array.length()) {
+                        val value = array.optJSONObject(index) ?: continue
+                        val logicalKey = value.optJsonString("logicalKey") ?: continue
+                        add(
+                            LogicalTombstone(
+                                playlistId = value.optLong("playlistId", 0L),
+                                logicalKey = logicalKey,
+                                deletedAt = value.optLong("deletedAt", 0L),
+                                stableKey = value.optJsonString("stableKey").orEmpty(),
+                            ),
+                        )
+                    }
+                }
+            },
         )
     }
 
@@ -674,50 +1115,209 @@ internal object WebDavSyncPayload {
 
     // —— 合并（在 Lyra 结构上；语义对齐 Lyra 的 policy） ——
 
-    fun merge(local: LyraSyncData, remote: LyraSyncData): MergeResult {
+    /** Clamp every future timestamp in a snapshot to now (+5min skew). */
+    private fun normalizeTimestamps(data: LyraSyncData, now: Long): LyraSyncData {
+        fun clampSong(song: LyraSong): LyraSong {
+            val addedAt = song.addedAt
+            val clamped = clampTimestamp(addedAt, now)
+            if (clamped == addedAt) return song
+            return LyraSong(JSONObject(song.json.toString()).put("addedAt", clamped))
+        }
+        return data.copy(
+            lastModified = clampTimestamp(data.lastModified, now),
+            playlists = data.playlists.map { playlist ->
+                playlist.copy(
+                    songs = playlist.songs.map(::clampSong),
+                    createdAt = if (playlist.createdAt > 0L) {
+                        clampTimestamp(playlist.createdAt, now)
+                    } else {
+                        playlist.createdAt
+                    },
+                    modifiedAt = clampTimestamp(playlist.modifiedAt, now),
+                )
+            },
+            favoritePlaylists = data.favoritePlaylists.map { item ->
+                item.copy(
+                    addedTime = clampTimestamp(item.addedTime, now),
+                    modifiedAt = clampTimestamp(item.modifiedAt, now),
+                )
+            },
+            recentPlays = data.recentPlays.map { play ->
+                play.copy(song = clampSong(play.song), playedAt = clampTimestamp(play.playedAt, now))
+            },
+            recentPlayDeletions = data.recentPlayDeletions.mapValues { (_, tomb) ->
+                tomb.copy(deletedAt = clampTimestamp(tomb.deletedAt, now))
+            },
+            playbackStats = data.playbackStats.map { stat ->
+                stat.copy(lastPlayedAt = clampTimestamp(stat.lastPlayedAt, now))
+            },
+            playbackStatsClearedAt = clampTimestamp(data.playbackStatsClearedAt, now),
+            playbackStatBuckets = data.playbackStatBuckets.map { bucket ->
+                bucket.copy(dayStartAt = clampTimestamp(bucket.dayStartAt, now))
+            },
+            playlistSongDeletions = data.playlistSongDeletions.mapValues { (_, tomb) ->
+                tomb.copy(deletedAt = clampTimestamp(tomb.deletedAt, now))
+            },
+            profileUpdatedAt = clampTimestamp(data.profileUpdatedAt, now),
+            logicalTombstones = data.logicalTombstones.map { tomb ->
+                tomb.copy(deletedAt = clampTimestamp(tomb.deletedAt, now))
+            },
+        )
+    }
+
+    /** Merge raw passthrough: remote wins per segment/key, local fills gaps. */
+    private fun mergePassthrough(
+        local: RawPassthrough?,
+        remote: RawPassthrough?,
+    ): RawPassthrough? {
+        if (local == null) return remote
+        if (remote == null) return local
+        val nestedJson = LinkedHashMap<String, Map<String, String>>()
+        (local.nestedJson.keys + remote.nestedJson.keys).forEach { key ->
+            nestedJson[key] = local.nestedJson[key].orEmpty() + remote.nestedJson[key].orEmpty()
+        }
+        return RawPassthrough(
+            topProto = remote.topProto.ifEmpty { local.topProto },
+            topJson = local.topJson + remote.topJson,
+            nestedProto = local.nestedProto + remote.nestedProto,
+            nestedJson = nestedJson,
+        ).takeIf { !it.isEmpty() }
+    }
+
+    fun merge(localInput: LyraSyncData, remoteInput: LyraSyncData): MergeResult {
+        val now = System.currentTimeMillis()
+        val local = normalizeTimestamps(localInput, now)
+        val remote = normalizeTimestamps(remoteInput, now)
         val clearedAt = maxOf(local.playbackStatsClearedAt, remote.playbackStatsClearedAt)
 
-        // —— 我喜欢（歌单 -1001）：songs 按 stableKey 并集、addedAt 取大；墓碑复活/prune ——
-        val favTombstones = mergeTombstones(local.playlistSongDeletions, remote.playlistSongDeletions)
+        // —— 我喜欢（歌单 -1001）：logical-song union + scoped tombstones ——
+        // Only -1001 tombstones apply to favorites; other playlists'
+        // tombstones pass through untouched in the merged snapshot.
+        val allPlaylistTombstones = mergeTombstones(
+            local.playlistSongDeletions,
+            remote.playlistSongDeletions,
+        )
+        val favTombstones = allPlaylistTombstones.values
+            .filter { it.playlistId == WebDavLyraCodec.FAVORITES_PLAYLIST_ID }
+            .associateBy { it.stableKey }
+            .toMutableMap()
+        val passthroughTombstones = allPlaylistTombstones.values
+            .filter { it.playlistId != WebDavLyraCodec.FAVORITES_PLAYLIST_ID }
         val localFav = local.playlists.firstOrNull { it.id == WebDavLyraCodec.FAVORITES_PLAYLIST_ID }
         val remoteFav = remote.playlists.firstOrNull { it.id == WebDavLyraCodec.FAVORITES_PLAYLIST_ID }
-        val mergedFavSongs = LinkedHashMap<String, LyraSong>()
-        (localFav?.songs.orEmpty() + remoteFav?.songs.orEmpty()).forEach { song ->
-            val existing = mergedFavSongs[song.stableKey]
-            if (existing == null || song.addedAt > existing.addedAt) mergedFavSongs[song.stableKey] = song
+        // Cross-channel logical tombstones (favorites + recent + cloud),
+        // seeded from both snapshots and from stable tombstones that carry
+        // a logical key; derived ones are added as variants are matched.
+        val logicalTombstones = LinkedHashMap<Pair<Long, String>, LogicalTombstone>()
+        fun recordLogicalTombstone(tomb: LogicalTombstone) {
+            if (tomb.logicalKey.isBlank() || tomb.deletedAt <= 0L) return
+            val key = tomb.playlistId to tomb.logicalKey
+            val existing = logicalTombstones[key]
+            if (existing == null || tomb.deletedAt > existing.deletedAt) {
+                logicalTombstones[key] = tomb
+            }
         }
-        favTombstones.entries.removeAll { (_, tomb) ->
-            (mergedFavSongs[tomb.stableKey]?.addedAt ?: 0L) > tomb.deletedAt
+        (local.logicalTombstones + remote.logicalTombstones).forEach(::recordLogicalTombstone)
+        allPlaylistTombstones.values.forEach { tomb ->
+            if (tomb.logicalKey.isNotBlank()) {
+                recordLogicalTombstone(
+                    LogicalTombstone(tomb.playlistId, tomb.logicalKey, tomb.deletedAt, tomb.stableKey),
+                )
+            }
         }
-        val mergedFavList = mergedFavSongs.values
-            .filter { song -> favTombstones[song.stableKey] == null }
-            .sortedByDescending { it.addedAt }
-        val presentFavKeys = mergedFavList.mapTo(HashSet()) { it.stableKey }
-        favTombstones.keys.retainAll { it in favTombstones && it !in presentFavKeys }
+        // Group channel variants of one logical song; keep newest variant.
+        // Remote first so addedAt ties keep the remote variant verbatim —
+        // canonical compare then converges instead of re-uploading forever
+        // over matchedSongId formatting differences.
+        val favByLogical = LinkedHashMap<String, MutableList<LyraSong>>()
+        (remoteFav?.songs.orEmpty() + localFav?.songs.orEmpty()).forEach { song ->
+            favByLogical.getOrPut(logicalSongKey(song)) { mutableListOf() } += song
+        }
+        val mergedFavList = favByLogical.entries.mapNotNull { (logicalKey, variants) ->
+            val newest = variants.maxByOrNull { it.addedAt }!!
+            val variantKeys = variants.mapTo(HashSet()) { it.stableKey }
+            val killingTombstone = favTombstones.values
+                .filter { it.stableKey in variantKeys }
+                .maxByOrNull { it.deletedAt }
+            // Derive a logical tombstone from the matched stable tombstone
+            // so unseen channel variants of this song die too, even if they
+            // only appear in a later snapshot.
+            if (killingTombstone != null) {
+                recordLogicalTombstone(
+                    LogicalTombstone(
+                        WebDavLyraCodec.FAVORITES_PLAYLIST_ID,
+                        logicalKey,
+                        killingTombstone.deletedAt,
+                        killingTombstone.stableKey,
+                    ),
+                )
+            }
+            val logicalKilling = logicalTombstones[
+                WebDavLyraCodec.FAVORITES_PLAYLIST_ID to logicalKey
+            ]
+            val killingAt = maxOf(
+                killingTombstone?.deletedAt ?: 0L,
+                logicalKilling?.deletedAt ?: 0L,
+            )
+            // addedAt=0 is legacy/unknown: treated as epoch, so a tombstone
+            // wins — but tombstones are pruned after 180 days, so an ancient
+            // drifted tombstone cannot kill legacy songs forever.
+            if (killingAt > 0L && killingAt >= newest.addedAt) {
+                null
+            } else {
+                // Re-added after deletion: clear every variant tombstone.
+                variantKeys.forEach { favTombstones.remove(it) }
+                logicalTombstones.remove(
+                    WebDavLyraCodec.FAVORITES_PLAYLIST_ID to logicalKey,
+                )
+                newest
+            }
+        }.sortedByDescending { it.addedAt }
         val favoritesModifiedAt = mergedFavList.maxOfOrNull { it.addedAt } ?: 0L
-        val addedFavorites = mergedFavList.count { song ->
-            localFav?.songs.orEmpty().none { it.stableKey == song.stableKey }
-        }
+        val localFavLogical = localFav?.songs.orEmpty().mapTo(HashSet()) { logicalSongKey(it) }
+        val addedFavorites = mergedFavList.count { logicalSongKey(it) !in localFavLogical }
 
-        // —— 听歌历史：stableKey 并集取 playedAt 新者 + 墓碑复活/prune + 500 ——
+        // —— 听歌历史：logical union, tombstones, 500 cap ——
         val historyTombstones = mergeTombstones(local.recentPlayDeletions, remote.recentPlayDeletions)
-        val historyById = LinkedHashMap<String, LyraRecentPlay>()
-        (local.recentPlays + remote.recentPlays).forEach { play ->
-            val existing = historyById[play.stableKey]
-            if (existing == null || play.playedAt > existing.playedAt) historyById[play.stableKey] = play
+            .values.associateBy { it.stableKey }.toMutableMap()
+        val historyByLogical = LinkedHashMap<String, MutableList<LyraRecentPlay>>()
+        // Remote first so ties keep the remote entry (deviceId convergence).
+        (remote.recentPlays + local.recentPlays).forEach { play ->
+            historyByLogical.getOrPut(logicalSongKey(play.song)) { mutableListOf() } += play
         }
-        historyTombstones.entries.removeAll { (_, tomb) ->
-            (historyById[tomb.stableKey]?.playedAt ?: 0L) > tomb.deletedAt
-        }
-        val mergedHistory = historyById.values
-            .filter { play -> historyTombstones[play.stableKey] == null }
-            .sortedByDescending { it.playedAt }
-            .take(MaxRecentPlays)
-        val presentHistoryKeys = mergedHistory.mapTo(HashSet()) { it.stableKey }
-        historyTombstones.keys.retainAll { it !in presentHistoryKeys }
-        val addedHistory = mergedHistory.count { play ->
-            local.recentPlays.none { it.stableKey == play.stableKey }
-        }
+        (local.recentPlayDeletions.values + remote.recentPlayDeletions.values)
+            .forEach { tomb ->
+                if (tomb.logicalKey.isNotBlank()) {
+                    recordLogicalTombstone(
+                        LogicalTombstone(0L, tomb.logicalKey, tomb.deletedAt, tomb.stableKey),
+                    )
+                }
+            }
+        val mergedHistory = historyByLogical.entries.mapNotNull { (logicalKey, variants) ->
+            val newest = variants.maxByOrNull { it.playedAt }!!
+            val variantKeys = variants.mapTo(HashSet()) { it.stableKey }
+            val killing = historyTombstones.values
+                .filter { it.stableKey in variantKeys }
+                .maxByOrNull { it.deletedAt }
+            if (killing != null) {
+                recordLogicalTombstone(
+                    LogicalTombstone(0L, logicalKey, killing.deletedAt, killing.stableKey),
+                )
+            }
+            val killingAt = maxOf(
+                killing?.deletedAt ?: 0L,
+                logicalTombstones[0L to logicalKey]?.deletedAt ?: 0L,
+            )
+            if (killingAt > 0L && killingAt >= newest.playedAt) {
+                null
+            } else {
+                variantKeys.forEach { historyTombstones.remove(it) }
+                logicalTombstones.remove(0L to logicalKey)
+                newest
+            }
+        }.sortedByDescending { it.playedAt }.take(MaxRecentPlays)
+        val localHistoryLogical = local.recentPlays.mapTo(HashSet()) { logicalSongKey(it.song) }
+        val addedHistory = mergedHistory.count { logicalSongKey(it.song) !in localHistoryLogical }
 
         // —— 关注艺人（favoritePlaylists）：id+source 并集，modifiedAt 新者胜 ——
         // 全量透传：*Artist 是艺人、"manual" 是本机手动添加的艺人、平台名（netease/
@@ -729,7 +1329,42 @@ internal object WebDavSyncPayload {
             val existing = favoritePlaylists[key]
             favoritePlaylists[key] = if (existing == null || item.modifiedAt >= existing.modifiedAt) item else existing
         }
-        val mergedArtists = favoritePlaylists.values.filter { it.isArtistEntry() }
+        // Manual vs platform copies of the same artist collapse to one entry
+        // (newest wins; platform wins ties for its richer identity).
+        val artistWinners = favoritePlaylists.values
+            .filter { it.isArtistEntry() }
+            .groupBy { it.name.trim().lowercase() }
+            .values
+            .map { variants ->
+                variants.maxWithOrNull(
+                    compareBy<LyraFavoritePlaylist> { it.modifiedAt }
+                        .thenBy { if (it.source.equals("manual", ignoreCase = true)) 0 else 1 },
+                )!!
+            }
+        val artistWinnerKeys = artistWinners.mapTo(HashSet()) { it.id to it.source }
+        // A newer entry with no songs/trackCount (e.g. local artist edit)
+        // must not zero the other side's favorite-playlist songs.
+        val favPlaylistByKey = favoritePlaylists.mapValues { (key, winner) ->
+            if (winner.songs.isNotEmpty() && winner.trackCount > 0) {
+                winner
+            } else {
+                val loser = (local.favoritePlaylists + remote.favoritePlaylists)
+                    .filter { (it.id to it.source) == key && it !== winner }
+                    .maxByOrNull { it.modifiedAt }
+                if (loser == null) {
+                    winner
+                } else {
+                    winner.copy(
+                        songs = winner.songs.ifEmpty { loser.songs },
+                        trackCount = winner.trackCount.takeIf { it > 0 } ?: loser.trackCount,
+                    )
+                }
+            }
+        }
+        val dedupedFavoritePlaylists = favPlaylistByKey.values.filter { item ->
+            !item.isArtistEntry() || (item.id to item.source) in artistWinnerKeys
+        }
+        val mergedArtists = artistWinners
         val addedArtists = mergedArtists.count { item ->
             !item.isDeleted && local.favoritePlaylists.none {
                 it.id == item.id && it.source == item.source && !it.isDeleted
@@ -752,12 +1387,24 @@ internal object WebDavSyncPayload {
                     album = stat.album.ifBlank { existing.album },
                     coverUrl = stat.coverUrl ?: existing.coverUrl,
                     durationMs = stat.durationMs.takeIf { it > 0L } ?: existing.durationMs,
+                    totalListenMs = maxOf(stat.totalListenMs, existing.totalListenMs),
+                    firstPlayedAt = listOf(stat.firstPlayedAt, existing.firstPlayedAt)
+                        .filter { it > 0L }.minOrNull() ?: 0L,
+                    mediaUri = stat.mediaUri ?: existing.mediaUri,
+                    id = stat.id.takeIf { it != 0L } ?: existing.id,
+                    albumId = stat.albumId.takeIf { it != 0L } ?: existing.albumId,
+                    counterBaseListenMs = maxOf(
+                        stat.counterBaseListenMs, existing.counterBaseListenMs,
+                    ),
+                    counterBasePlayCount = maxOf(
+                        stat.counterBasePlayCount, existing.counterBasePlayCount,
+                    ),
                 )
             }
         }
         val bucketsByKey = LinkedHashMap<Pair<Long, String>, LyraStatBucket>()
         (local.playbackStatBuckets + remote.playbackStatBuckets).forEach { bucket ->
-            if (bucket.dayStartAt <= clearedAt && bucket.dayStartAt > 0L) return@forEach
+            if (bucket.dayStartAt > 0L && bucket.dayStartAt + 86_400_000L <= clearedAt) return@forEach
             val key = bucket.dayStartAt to bucket.identityKey
             val existing = bucketsByKey[key]
             bucketsByKey[key] = if (existing == null) {
@@ -770,6 +1417,19 @@ internal object WebDavSyncPayload {
                     album = bucket.album.ifBlank { existing.album },
                     coverUrl = bucket.coverUrl ?: existing.coverUrl,
                     durationMs = bucket.durationMs.takeIf { it > 0L } ?: existing.durationMs,
+                    totalListenMs = maxOf(bucket.totalListenMs, existing.totalListenMs),
+                    lastPlayedAt = maxOf(bucket.lastPlayedAt, existing.lastPlayedAt),
+                    firstPlayedAt = listOf(bucket.firstPlayedAt, existing.firstPlayedAt)
+                        .filter { it > 0L }.minOrNull() ?: 0L,
+                    mediaUri = bucket.mediaUri ?: existing.mediaUri,
+                    id = bucket.id.takeIf { it != 0L } ?: existing.id,
+                    albumId = bucket.albumId.takeIf { it != 0L } ?: existing.albumId,
+                    counterBaseListenMs = maxOf(
+                        bucket.counterBaseListenMs, existing.counterBaseListenMs,
+                    ),
+                    counterBasePlayCount = maxOf(
+                        bucket.counterBasePlayCount, existing.counterBasePlayCount,
+                    ),
                 )
             }
         }
@@ -798,12 +1458,90 @@ internal object WebDavSyncPayload {
             "merged cloud playlists: " + cloudPlaylists.values.joinToString { "${it.id}:${it.songs.size}首@${it.modifiedAt}" },
         )
 
+        // Hard-delete detection: a cloud playlist that was present in the
+        // last remote snapshot, is now absent from the remote, and has not
+        // been locally edited since that snapshot was deleted on the other
+        // device. Convert the mirror to a tombstone instead of resurrecting
+        // it. Locally-edited-after copies survive (edit wins over delete).
+        val remoteCloudIds = remote.playlists
+            .filter { it.id != WebDavLyraCodec.FAVORITES_PLAYLIST_ID }
+            .mapTo(HashSet()) { it.id }
+        val remoteCloudModifiedAts = remote.playlists
+            .filter { it.id != WebDavLyraCodec.FAVORITES_PLAYLIST_ID }
+            .associate { it.id to it.modifiedAt }
+        // Playlist-song deletion tombstones apply to the merged body itself:
+        // a remote rename winning LWW must not resurrect a song deleted
+        // locally (or on another device). A song re-added after the deletion
+        // (addedAt > deletedAt) survives and clears the logical tombstone.
+        val cloudSongTombstones = passthroughTombstones.groupBy { it.playlistId }
+        cloudPlaylists.keys.toList().forEach { playlistId ->
+            val playlist = cloudPlaylists[playlistId] ?: return@forEach
+            if (playlist.isDeleted) return@forEach
+            val tombs = cloudSongTombstones[playlistId].orEmpty()
+            val logicalTombs = logicalTombstones.values.filter { it.playlistId == playlistId }
+            if (tombs.isEmpty() && logicalTombs.isEmpty()) return@forEach
+            val kept = playlist.songs.filter { song ->
+                val logicalKey = logicalSongKey(song)
+                val killingAt = maxOf(
+                    tombs.filter { it.stableKey == song.stableKey }
+                        .maxOfOrNull { it.deletedAt } ?: 0L,
+                    tombs.filter { it.logicalKey.isNotBlank() && it.logicalKey == logicalKey }
+                        .maxOfOrNull { it.deletedAt } ?: 0L,
+                    logicalTombs.filter { it.logicalKey == logicalKey }
+                        .maxOfOrNull { it.deletedAt } ?: 0L,
+                )
+                if (killingAt > 0L && killingAt >= song.addedAt) {
+                    // Record/refresh the logical tombstone for unseen variants.
+                    recordLogicalTombstone(
+                        LogicalTombstone(playlistId, logicalKey, killingAt, song.stableKey),
+                    )
+                    false
+                } else {
+                    if (killingAt > 0L) {
+                        logicalTombstones.remove(playlistId to logicalKey)
+                    }
+                    true
+                }
+            }
+            if (kept.size != playlist.songs.size) {
+                cloudPlaylists[playlistId] = playlist.copy(songs = kept)
+            }
+        }
+        local.knownRemoteCloudPlaylistIds.forEach { knownId ->
+            if (knownId in remoteCloudIds) return@forEach
+            val mirrored = cloudPlaylists[knownId] ?: return@forEach
+            if (mirrored.isDeleted) return@forEach
+            // Edit-wins by edit time vs delete time: the delete happened
+            // after the playlist was last seen on the remote, so a local
+            // mirror edited since that sighting (modifiedAt newer than the
+            // last remote modifiedAt) survives. Comparing against the
+            // remote snapshot's write time instead misjudged edits made
+            // before an unrelated later snapshot write.
+            val lastRemoteModifiedAt = local.knownRemoteCloudPlaylistModifiedAts[knownId]
+            val locallyEditedSinceSeen = if (lastRemoteModifiedAt != null) {
+                mirrored.modifiedAt > lastRemoteModifiedAt
+            } else {
+                mirrored.modifiedAt > remote.lastModified
+            }
+            if (!locallyEditedSinceSeen) {
+                cloudPlaylists[knownId] = mirrored.copy(
+                    songs = emptyList(),
+                    isDeleted = true,
+                    modifiedAt = maxOf(remote.lastModified, mirrored.modifiedAt),
+                )
+            }
+        }
+
         // —— 资料与设备信息 ——
         val mergedProfileUpdatedAt = maxOf(local.profileUpdatedAt, remote.profileUpdatedAt)
+        val remoteProfileWins = remote.profileUpdatedAt > local.profileUpdatedAt ||
+            (remote.profileUpdatedAt == local.profileUpdatedAt &&
+                local.profileDisplayName.isBlank() && local.profileAvatarBase64.isBlank() &&
+                (remote.profileDisplayName.isNotBlank() || remote.profileAvatarBase64.isNotBlank()))
         val mergedProfileName =
-            if (remote.profileUpdatedAt > local.profileUpdatedAt) remote.profileDisplayName else local.profileDisplayName
+            if (remoteProfileWins) remote.profileDisplayName else local.profileDisplayName
         val mergedProfileAvatar =
-            if (remote.profileUpdatedAt > local.profileUpdatedAt) remote.profileAvatarBase64 else local.profileAvatarBase64
+            if (remoteProfileWins) remote.profileAvatarBase64 else local.profileAvatarBase64
 
         val merged = LyraSyncData(
             deviceId = local.deviceId,
@@ -819,22 +1557,32 @@ internal object WebDavSyncPayload {
                     isDeleted = false,
                 ),
             ) + cloudPlaylists.values,
-            favoritePlaylists = favoritePlaylists.values.toList(),
+            favoritePlaylists = dedupedFavoritePlaylists,
             recentPlays = mergedHistory,
-            recentPlayDeletions = historyTombstones,
+            recentPlayDeletions = historyTombstones.values.associateBy { it.mapKey },
             playbackStats = statsByKey.values.toList(),
             playbackStatsClearedAt = clearedAt,
             playbackStatBuckets = bucketsByKey.values.toList(),
-            playlistSongDeletions = favTombstones,
+            playlistSongDeletions = (favTombstones.values + passthroughTombstones)
+                .associateBy { it.mapKey },
             profileDisplayName = mergedProfileName,
             profileAvatarBase64 = mergedProfileAvatar,
             profileUpdatedAt = mergedProfileUpdatedAt,
+            knownRemoteCloudPlaylistIds = remoteCloudIds,
+            knownRemoteCloudPlaylistModifiedAts = remoteCloudModifiedAts,
+            passthrough = mergePassthrough(local.passthrough, remote.passthrough),
+            logicalTombstones = logicalTombstones.values
+                .filter { it.deletedAt >= now - TombstoneRetentionMs }
+                .sortedByDescending { it.deletedAt }
+                .take(MaxTombstones),
         )
         return MergeResult(
             merged = merged,
             addedFavorites = addedFavorites,
             addedHistory = addedHistory,
             addedArtists = addedArtists,
+            remoteCloudPlaylistIds = remoteCloudIds,
+            remoteCloudPlaylistModifiedAts = remoteCloudModifiedAts,
         )
     }
 
@@ -842,12 +1590,31 @@ internal object WebDavSyncPayload {
         first: Map<String, LyraTombstone>,
         second: Map<String, LyraTombstone>,
     ): MutableMap<String, LyraTombstone> {
+        val now = System.currentTimeMillis()
+        val cutoff = now - TombstoneRetentionMs
         val merged = LinkedHashMap<String, LyraTombstone>()
+        // Second (remote) wins ties so deviceId converges instead of
+        // flip-flopping and forcing a full upload on every sync.
         (first.values + second.values).forEach { tomb ->
-            val existing = merged[tomb.stableKey]
-            merged[tomb.stableKey] = if (existing == null || tomb.deletedAt > existing.deletedAt) tomb else existing
+            if (tomb.deletedAt in 1 until cutoff) return@forEach
+            val existing = merged[tomb.mapKey]
+            merged[tomb.mapKey] = when {
+                existing == null -> tomb
+                tomb.deletedAt >= existing.deletedAt -> tomb.copy(
+                    logicalKey = tomb.logicalKey.ifBlank { existing.logicalKey },
+                    mediaUri = tomb.mediaUri ?: existing.mediaUri,
+                )
+                else -> existing.copy(
+                    logicalKey = existing.logicalKey.ifBlank { tomb.logicalKey },
+                    mediaUri = existing.mediaUri ?: tomb.mediaUri,
+                )
+            }
         }
-        return merged
+        val capped = merged.values
+            .sortedByDescending { it.deletedAt }
+            .take(MaxTombstones)
+            .associateBy { it.mapKey }
+        return LinkedHashMap(capped)
     }
 
     // —— 合并结果落地 MeloX 本地 ——
@@ -856,7 +1623,17 @@ internal object WebDavSyncPayload {
         context: Context,
         merged: LyraSyncData,
         webdavUsername: String?,
+        accountFingerprint: String? = null,
+        /**
+         * Cloud ids/modifiedAts actually seen on the remote. Only these may
+         * become knownRemote: recording merged ids (which include
+         * local-only playlists, e.g. after restoreNow) makes the next sync
+         * judge local-only playlists hard-deleted. Null keeps existing state.
+         */
+        knownRemoteModifiedAts: Map<Long, Long>? = null,
     ) {
+        savePassthrough(context, merged.passthrough)
+        saveLogicalTombstones(context, merged.logicalTombstones)
         // 我喜欢：歌单 -1001 的 songs -> 收藏曲库（addedAt / Lyra 墓碑同步还原）。
         val favSongs = merged.playlists
             .firstOrNull { it.id == WebDavLyraCodec.FAVORITES_PLAYLIST_ID }
@@ -868,10 +1645,33 @@ internal object WebDavSyncPayload {
                 addedAt[TrackAggregation.keyOf(track).toString()] = song.addedAt
             }
         }
-        MeloXUnifiedFavorites.restoreLyraAddedAt(context, addedAt)
-        MeloXUnifiedFavorites.restoreLyraTombstones(
+        // Lyra addedAt map is keyed by stableKey, not the internal
+        // TrackAggregation key — writing the internal key there made the
+        // map never hit and grow without bound.
+        MeloXUnifiedFavorites.restoreLyraAddedAt(
             context,
-            merged.playlistSongDeletions.values.associate { it.stableKey to it.deletedAt },
+            favSongs.associate { it.stableKey to it.addedAt },
+        )
+        MeloXUnifiedFavorites.restoreLyraTombstoneRecords(
+            context,
+            merged.playlistSongDeletions.values
+                .filter { it.playlistId == WebDavLyraCodec.FAVORITES_PLAYLIST_ID }
+                .associate { it.stableKey to (it.deletedAt to it.deviceId) },
+        )
+        WebDavCloudPlaylistsStore.replaceSongDeletions(
+            context,
+            merged.playlistSongDeletions.values
+                .filter { it.playlistId != WebDavLyraCodec.FAVORITES_PLAYLIST_ID }
+                .map { tomb ->
+                    WebDavCloudPlaylistsStore.SongDeletion(
+                        playlistId = tomb.playlistId,
+                        songId = tomb.songId,
+                        album = tomb.album,
+                        deletedAt = tomb.deletedAt,
+                        deviceId = tomb.deviceId,
+                        logicalKey = tomb.logicalKey,
+                    )
+                },
         )
         MeloXUnifiedFavorites.replaceForSync(context, tracks, tombstonedKeys = emptySet(), addedAt = addedAt)
 
@@ -895,13 +1695,15 @@ internal object WebDavSyncPayload {
                 resumePositionMs = play.resumePositionMs,
             )
         }
-        if (recentEntries.isNotEmpty() || merged.recentPlayDeletions.isNotEmpty()) {
-            MeloXRecentPlayStore.restoreTombstones(
-                context,
-                merged.recentPlayDeletions.values.associate { it.stableKey to it.deletedAt },
-            )
-            MeloXRecentPlayStore.restore(context, recentEntries)
-        }
+        // Always apply, even when merged history is empty: that is how a
+        // cleared history propagates instead of leaving local zombies.
+        MeloXRecentPlayStore.restoreTombstoneRecords(
+            context,
+            merged.recentPlayDeletions.values.associate {
+                it.stableKey to MeloXRecentPlayStore.TombstoneRecord(it.deletedAt, it.deviceId)
+            },
+        )
+        MeloXRecentPlayStore.restore(context, recentEntries)
 
         // 关注艺人：*Artist / manual 条目 <-> 本地艺人存储。落库保留平台 id 与
         // 原始 source（与 localSnapshot 上传对称），否则同一艺人每次同步会生成
@@ -945,7 +1747,9 @@ internal object WebDavSyncPayload {
                         resourceId = item.id.toString().takeUnless { item.source.equals("manual", ignoreCase = true) }.orEmpty(),
                         name = item.name,
                         artworkUrl = item.coverUrl,
-                        addedAtMs = item.addedTime,
+                        // Re-follow may only advance modifiedAt; addedAtMs
+                        // must reflect it or a stale tombstone blocks it.
+                        addedAtMs = maxOf(item.addedTime, item.modifiedAt),
                     )
                 }
             // 本机手动来源的存量艺人不在远端清单里，全量替换时必须带上；
@@ -982,8 +1786,13 @@ internal object WebDavSyncPayload {
             },
         )
 
-        // 播放统计。
-        if (merged.playbackStats.isNotEmpty() || merged.playbackStatBuckets.isNotEmpty()) {
+        if (knownRemoteModifiedAts != null) {
+            WebDavCloudPlaylistsStore.saveKnownRemoteState(context, knownRemoteModifiedAts)
+        }
+
+        // 播放统计。Always merge so a remote clear (clearedAt) propagates
+        // even when the merged stats lists are empty.
+        run {
             MeloXPlaybackStatsStore.mergeForSync(
                 context,
                 merged.playbackStats.map { stat ->
@@ -1028,47 +1837,359 @@ internal object WebDavSyncPayload {
                 merged.profileDisplayName,
                 merged.profileAvatarBase64,
                 merged.profileUpdatedAt,
+                fingerprint = accountFingerprint,
             )
         }
     }
 
     /**
-     * 同步期间本地是否被用户改过：对比轻量指纹。变了就不能把合并结果盖回本地
-     * （会吞掉用户刚做的操作），本次放弃并提示重试。
+     * Canonical content string covering every synced field (cloud playlists,
+     * addedAt/order, resume positions, artist source/isDeleted, profile,
+     * tombstones, stats metadata). Device ids and lastModified are excluded
+     * so identical content from another device compares equal and sync
+     * converges instead of re-uploading forever.
      */
-    fun localFingerprint(snapshot: LyraSyncData): Int {
-        var hash = snapshot.playlists.sumOf { playlist ->
-            playlist.songs.sumOf { it.stableKey.hashCode() } + playlist.name.hashCode()
+    internal fun canonicalContent(data: LyraSyncData): String = buildString {
+        // Full song JSON (sorted keys, recursive): covers matchedSongId,
+        // subAudioId, userLyricOffsetMs, albumId, mediaUri, channel/audio
+        // and every other field, not a hand-picked subset.
+        fun canonicalJson(value: Any?): String = when (value) {
+            null, JSONObject.NULL -> "null"
+            is JSONObject -> value.keys().asSequence().sorted()
+                .joinToString(",", "{", "}") { key ->
+                    JSONObject.quote(key) + ":" + canonicalJson(value.opt(key))
+                }
+            is JSONArray -> (0 until value.length())
+                .joinToString(",", "[", "]") { canonicalJson(value.opt(it)) }
+            is String -> JSONObject.quote(value)
+            else -> value.toString()
         }
-        hash = hash * 31 + snapshot.recentPlays.map { it.stableKey to it.playedAt }.hashCode()
-        hash = hash * 31 + snapshot.favoritePlaylists.map { it.id to it.modifiedAt }.hashCode()
-        hash = hash * 31 + snapshot.playbackStats.sumOf { it.identityKey.hashCode() * 31 + it.playCount }
-        hash = hash * 31 + snapshot.profileUpdatedAt.hashCode()
-        return hash
+        fun song(song: LyraSong) {
+            append(song.stableKey).append('#')
+                .append(canonicalJson(song.json)).append(';')
+        }
+        data.playlists.sortedBy { it.id }.forEach { playlist ->
+            append("pl:").append(playlist.id).append('#').append(playlist.name).append('#')
+                .append(playlist.createdAt).append('#').append(playlist.modifiedAt).append('#')
+                .append(playlist.isDeleted).append('#').append(playlist.songOrderVersion).append('[')
+            playlist.songs.forEach(::song)
+            append("];")
+        }
+        data.favoritePlaylists
+            .sortedWith(compareBy({ it.id }, { it.source }))
+            .forEach { item ->
+                append("fp:").append(item.id).append('#').append(item.source).append('#')
+                    .append(item.name).append('#').append(item.coverUrl.orEmpty()).append('#')
+                    .append(item.isDeleted).append('#').append(item.addedTime).append('#')
+                    .append(item.modifiedAt).append('#').append(item.sortOrder).append('#')
+                    .append(item.trackCount).append('[')
+                item.songs.forEach(::song)
+                append("];")
+            }
+        data.recentPlays.forEach { play ->
+            append("rp:")
+            song(play.song)
+            append(play.playedAt).append('#').append(play.resumePositionMs).append(';')
+        }
+        fun tombstone(tag: String, tomb: LyraTombstone) {
+            append(tag).append(tomb.mapKey).append('#').append(tomb.deletedAt).append('#')
+                .append(tomb.mediaUri.orEmpty()).append('#')
+                .append(tomb.logicalKey).append(';')
+        }
+        data.recentPlayDeletions.values.sortedBy { it.mapKey }
+            .forEach { tombstone("rd:", it) }
+        data.playlistSongDeletions.values.sortedBy { it.mapKey }
+            .forEach { tombstone("pd:", it) }
+        data.logicalTombstones
+            .sortedWith(compareBy({ it.playlistId }, { it.logicalKey }))
+            .forEach { tomb ->
+                append("lt:").append(tomb.playlistId).append('#')
+                    .append(tomb.logicalKey).append('#').append(tomb.deletedAt).append(';')
+            }
+        data.playbackStats.sortedBy { it.identityKey }.forEach { stat ->
+            append("st:").append(stat.identityKey).append('#').append(stat.playCount).append('#')
+                .append(stat.lastPlayedAt).append('#').append(stat.name).append('#')
+                .append(stat.artist).append('#').append(stat.album).append('#')
+                .append(stat.coverUrl.orEmpty()).append('#').append(stat.durationMs).append('#')
+                .append(stat.totalListenMs).append('#').append(stat.firstPlayedAt).append('#')
+                .append(stat.mediaUri.orEmpty()).append('#').append(stat.id).append('#')
+                .append(stat.albumId).append('#').append(stat.counterBaseListenMs).append('#')
+                .append(stat.counterBasePlayCount).append(';')
+        }
+        append("cleared:").append(data.playbackStatsClearedAt).append(';')
+        data.playbackStatBuckets
+            .sortedWith(compareBy({ it.dayStartAt }, { it.identityKey }))
+            .forEach { bucket ->
+                append("bk:").append(bucket.dayStartAt).append('#').append(bucket.identityKey)
+                    .append('#').append(bucket.playCount).append('#').append(bucket.name)
+                    .append('#').append(bucket.artist).append('#').append(bucket.album)
+                    .append('#').append(bucket.coverUrl.orEmpty()).append('#')
+                    .append(bucket.durationMs).append('#').append(bucket.totalListenMs)
+                    .append('#').append(bucket.lastPlayedAt).append('#')
+                    .append(bucket.firstPlayedAt).append('#')
+                    .append(bucket.mediaUri.orEmpty()).append('#').append(bucket.id)
+                    .append('#').append(bucket.albumId).append('#')
+                    .append(bucket.counterBaseListenMs).append('#')
+                    .append(bucket.counterBasePlayCount).append(';')
+            }
+        // Avatar by content hash, never Int hashCode (collisions hid changes).
+        val avatarHash = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(data.profileAvatarBase64.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+        append("profile:").append(data.profileDisplayName).append('#')
+            .append(avatarHash).append('#')
+            .append(data.profileUpdatedAt).append(';')
+        // Raw passthrough segments participate so dropping/altering an
+        // unknown Lyra segment counts as a change.
+        data.passthrough?.let { raw ->
+            raw.topProto.forEach { record ->
+                append("tp:").append(sha256Hex(record)).append(';')
+            }
+            raw.topJson.entries.sortedBy { it.key }.forEach { (name, text) ->
+                append("tj:").append(name).append('=').append(text).append(';')
+            }
+            raw.nestedProto.entries.sortedBy { it.key }.forEach { (key, records) ->
+                records.forEach { record ->
+                    append("np:").append(key).append(':').append(sha256Hex(record)).append(';')
+                }
+            }
+            raw.nestedJson.entries.sortedBy { it.key }.forEach { (key, fields) ->
+                fields.entries.sortedBy { it.key }.forEach { (name, text) ->
+                    append("nj:").append(key).append(':').append(name)
+                        .append('=').append(text).append(';')
+                }
+            }
+        }
     }
 
-    /** 远端内容与合并结果是否一致（不一致则回写远端）。 */
-    fun sameRemoteContent(remote: LyraSyncData, merged: LyraSyncData): Boolean {
-        val remoteFav = remote.playlists.firstOrNull { it.id == WebDavLyraCodec.FAVORITES_PLAYLIST_ID }
-        val mergedFav = merged.playlists.firstOrNull { it.id == WebDavLyraCodec.FAVORITES_PLAYLIST_ID }
-        if ((remoteFav?.songs.orEmpty()).size != (mergedFav?.songs.orEmpty()).size) return false
-        val remoteFavKeys = (remoteFav?.songs.orEmpty()).mapTo(HashSet()) { it.stableKey }
-        if (!(mergedFav?.songs.orEmpty()).all { it.stableKey in remoteFavKeys }) return false
-        if (remote.playlistSongDeletions != merged.playlistSongDeletions) return false
-        if (remote.recentPlays.size != merged.recentPlays.size) return false
-        val remoteHistory = remote.recentPlays.associate { it.stableKey to it.playedAt }
-        if (!merged.recentPlays.all { remoteHistory[it.stableKey] == it.playedAt }) return false
-        if (remote.recentPlayDeletions != merged.recentPlayDeletions) return false
-        val remoteArtists = remote.favoritePlaylists.associate { it.id to it.modifiedAt }
-        if (remote.favoritePlaylists.size != merged.favoritePlaylists.size) return false
-        if (!merged.favoritePlaylists.all { remoteArtists[it.id] == it.modifiedAt }) return false
-        if (remote.playbackStatsClearedAt != merged.playbackStatsClearedAt) return false
-        if (remote.playbackStats.size != merged.playbackStats.size) return false
-        val remoteStats = remote.playbackStats.associate { it.identityKey to it.playCount }
-        if (!merged.playbackStats.all { remoteStats[it.identityKey] == it.playCount }) return false
-        if (remote.playbackStatBuckets.size != merged.playbackStatBuckets.size) return false
-        val remoteBuckets = remote.playbackStatBuckets.associate { (it.dayStartAt to it.identityKey) to it.playCount }
-        return merged.playbackStatBuckets.all { remoteBuckets[it.dayStartAt to it.identityKey] == it.playCount } &&
-            remote.profileUpdatedAt == merged.profileUpdatedAt
+    private fun sha256Hex(bytes: ByteArray): String =
+        java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
+            .joinToString("") { "%02x".format(it) }
+
+    /**
+     * Strong local fingerprint: SHA-256 over the full canonical content.
+     * Used to detect local edits during a sync; the old Int sum collided and
+     * missed tombstones/resume/order changes entirely.
+     */
+    fun localFingerprint(snapshot: LyraSyncData): String =
+        java.security.MessageDigest.getInstance("SHA-256")
+            .digest(canonicalContent(snapshot).toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+
+    /** 远端内容与合并结果是否一致（不一致则回写远端）。全字段比较。 */
+    fun sameRemoteContent(remote: LyraSyncData, merged: LyraSyncData): Boolean =
+        canonicalContent(remote) == canonicalContent(merged)
+
+    /** Empty snapshot used when the remote file exists but is 0 bytes. */
+    fun emptySnapshot(deviceId: String, deviceName: String): LyraSyncData = LyraSyncData(
+        deviceId = deviceId,
+        deviceName = deviceName,
+        lastModified = 0L,
+        playlists = listOf(
+            LyraPlaylist(
+                id = WebDavLyraCodec.FAVORITES_PLAYLIST_ID,
+                name = WebDavLyraCodec.FAVORITES_PLAYLIST_NAME,
+                songs = emptyList(),
+                createdAt = WebDavLyraCodec.FAVORITES_PLAYLIST_ID,
+                modifiedAt = 0L,
+                isDeleted = false,
+            ),
+        ),
+        favoritePlaylists = emptyList(),
+        recentPlays = emptyList(),
+        recentPlayDeletions = emptyMap(),
+        playbackStats = emptyList(),
+        playbackStatsClearedAt = 0L,
+        playbackStatBuckets = emptyList(),
+        playlistSongDeletions = emptyMap(),
+        profileDisplayName = "",
+        profileAvatarBase64 = "",
+        profileUpdatedAt = 0L,
+    )
+
+    /**
+     * Wipe every locally synced store. Used by the account-change
+     * replace/start-fresh choices so the previous account's data cannot
+     * leak into the new account.
+     */
+    fun clearLocalSyncedData(context: Context) {
+        MeloXUnifiedFavorites.clearForAccountChange(context)
+        MeloXRecentPlayStore.clearForAccountChange(context)
+        MeloXFollowedArtistsStore.clearForAccountChange(context)
+        MeloXPlaybackStatsStore.clearForAccountChange(context)
+        WebDavCloudPlaylistsStore.clearForAccountChange(context)
+        clearPassthrough(context)
     }
+
+    // —— Raw passthrough + logical tombstone persistence ——
+    // Persisted so backupNow / a later sync on this device re-emits Lyra-only
+    // segments even without re-reading the remote first. Cleared on account
+    // change so one account's segments never leak into another.
+
+    private const val PassthroughPrefs = "melox_sync_passthrough"
+    private const val PassthroughKey = "raw_passthrough"
+    private const val LogicalTombstonesKey = "logical_tombstones"
+    private const val MaxPassthroughChars = 4_000_000
+
+    @Volatile
+    private var passthroughCache: Pair<Int, RawPassthrough?>? = null
+
+    private fun passthroughPrefs(context: Context) =
+        context.applicationContext.getSharedPreferences(PassthroughPrefs, Context.MODE_PRIVATE)
+
+    fun loadPassthrough(context: Context): RawPassthrough? {
+        val raw = passthroughPrefs(context).getString(PassthroughKey, null)
+            ?.takeIf(String::isNotBlank) ?: return null
+        val cacheKey = raw.length * 31 + raw.hashCode()
+        passthroughCache?.let { (key, value) -> if (key == cacheKey) return value }
+        val parsed = runCatching {
+            val root = JSONObject(raw)
+            fun protoRecords(array: JSONArray?): List<ByteArray> = buildList {
+                if (array != null) {
+                    for (index in 0 until array.length()) {
+                        array.optString(index).takeIf(String::isNotBlank)?.let { text ->
+                            add(android.util.Base64.decode(text, android.util.Base64.NO_WRAP))
+                        }
+                    }
+                }
+            }
+            fun jsonMap(value: JSONObject?): Map<String, String> = buildMap {
+                value?.keys()?.forEach { name -> put(name, value.optString(name)) }
+            }
+            RawPassthrough(
+                topProto = protoRecords(root.optJSONArray("topProto")),
+                topJson = jsonMap(root.optJSONObject("topJson")),
+                nestedProto = buildMap {
+                    root.optJSONObject("nestedProto")?.let { nested ->
+                        nested.keys().forEach { key ->
+                            put(key, protoRecords(nested.optJSONArray(key)))
+                        }
+                    }
+                },
+                nestedJson = buildMap {
+                    root.optJSONObject("nestedJson")?.let { nested ->
+                        nested.keys().forEach { key ->
+                            put(key, jsonMap(nested.optJSONObject(key)))
+                        }
+                    }
+                },
+            ).takeIf { !it.isEmpty() }
+        }.getOrNull()
+        passthroughCache = cacheKey to parsed
+        return parsed
+    }
+
+    fun savePassthrough(context: Context, passthrough: RawPassthrough?) {
+        if (passthrough == null || passthrough.isEmpty()) return
+        val encoded = runCatching {
+            fun protoArray(records: List<ByteArray>) = JSONArray().apply {
+                records.forEach {
+                    put(android.util.Base64.encodeToString(it, android.util.Base64.NO_WRAP))
+                }
+            }
+            fun jsonObject(map: Map<String, String>) = JSONObject().apply {
+                map.forEach { (name, text) -> put(name, text) }
+            }
+            JSONObject()
+                .put("topProto", protoArray(passthrough.topProto))
+                .put("topJson", jsonObject(passthrough.topJson))
+                .put(
+                    "nestedProto",
+                    JSONObject().apply {
+                        passthrough.nestedProto.forEach { (key, records) ->
+                            put(key, protoArray(records))
+                        }
+                    },
+                )
+                .put(
+                    "nestedJson",
+                    JSONObject().apply {
+                        passthrough.nestedJson.forEach { (key, fields) ->
+                            put(key, jsonObject(fields))
+                        }
+                    },
+                )
+                .toString()
+        }.getOrNull() ?: return
+        // Oversized segments (huge syncLog) stay in-memory for this sync's
+        // rewrite; persisting them would bloat prefs and slow every read.
+        if (encoded.length > MaxPassthroughChars) return
+        passthroughPrefs(context).edit().putString(PassthroughKey, encoded).apply()
+        passthroughCache = (encoded.length * 31 + encoded.hashCode()) to passthrough
+    }
+
+    fun loadLogicalTombstones(context: Context): List<LogicalTombstone> {
+        val raw = passthroughPrefs(context).getString(LogicalTombstonesKey, null)
+            ?: return emptyList()
+        val array = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
+        return buildList {
+            for (index in 0 until array.length()) {
+                val value = array.optJSONObject(index) ?: continue
+                val logicalKey = value.optJsonString("logicalKey") ?: continue
+                add(
+                    LogicalTombstone(
+                        playlistId = value.optLong("playlistId", 0L),
+                        logicalKey = logicalKey,
+                        deletedAt = value.optLong("deletedAt", 0L),
+                        stableKey = value.optJsonString("stableKey").orEmpty(),
+                    ),
+                )
+            }
+        }
+    }
+
+    fun saveLogicalTombstones(context: Context, tombstones: List<LogicalTombstone>) {
+        val array = JSONArray()
+        tombstones.forEach { tomb ->
+            array.put(
+                JSONObject()
+                    .put("playlistId", tomb.playlistId)
+                    .put("logicalKey", tomb.logicalKey)
+                    .put("deletedAt", tomb.deletedAt)
+                    .put("stableKey", tomb.stableKey),
+            )
+        }
+        passthroughPrefs(context).edit()
+            .putString(LogicalTombstonesKey, array.toString()).apply()
+    }
+
+    fun clearPassthrough(context: Context) {
+        passthroughPrefs(context).edit()
+            .remove(PassthroughKey)
+            .remove(LogicalTombstonesKey)
+            .apply()
+        passthroughCache = null
+    }
+
+    /**
+     * Local snapshot carrying the remote's unknown segments + logical
+     * tombstones (backupNow overwrite must not zero Lyra-only data).
+     */
+    fun carryRemotePassthrough(local: LyraSyncData, remote: LyraSyncData): LyraSyncData {
+        val logical = LinkedHashMap<Pair<Long, String>, LogicalTombstone>()
+        (local.logicalTombstones + remote.logicalTombstones).forEach { tomb ->
+            val key = tomb.playlistId to tomb.logicalKey
+            val existing = logical[key]
+            if (existing == null || tomb.deletedAt > existing.deletedAt) {
+                logical[key] = tomb
+            }
+        }
+        return local.copy(
+            passthrough = mergePassthrough(local.passthrough, remote.passthrough),
+            logicalTombstones = logical.values.toList(),
+        )
+    }
+
+    /** Encode in the remote's existing format so raw segments survive. */
+    fun encodeForRemote(data: LyraSyncData, remoteIsJson: Boolean): ByteArray =
+        if (remoteIsJson) {
+            encode(data)
+        } else {
+            WebDavLyraProto.encodeGzip(
+                WebDavLyraProto.fromInternal(data),
+                data.passthrough,
+                data.logicalTombstones,
+            )
+        }
+
 }

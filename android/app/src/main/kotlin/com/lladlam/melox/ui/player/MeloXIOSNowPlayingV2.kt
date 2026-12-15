@@ -37,8 +37,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -655,43 +653,22 @@ private fun MeloXQualityChipV3(
             )
         }
 
-        DropdownMenu(
+        com.lladlam.melox.ui.glass.MeloXGlassMenu(
             expanded = expanded,
             onDismissRequest = { expanded = false },
-            modifier = Modifier.meloXGlassSurface(
-                shape = RoundedCornerShape(20.dp),
-                // One glass for every surface that opens over the page, even
-                // over artwork: 60% tint over the frost rather than a clear
-                // sheet the cover reads straight through.
-                material = MeloXGlassMaterial.Regular,
-                tint = Color.Transparent,
-                surfaceColor = meloXGlassMenuSurfaceColor(),
-                spec = MeloXFrostedGlassSpec,
-            )
-                .clip(RoundedCornerShape(20.dp))
-                .border(0.5.dp, meloXGlassPopupRimColor(), RoundedCornerShape(20.dp)),
-            containerColor = Color.Transparent,
-            tonalElevation = 0.dp,
-            shadowElevation = 0.dp,
-        ) {
-            MusicQuality.entries.forEach { quality ->
-                val supported = availability.supports(quality.apiLevel) != false
-                DropdownMenuItem(
-                    enabled = supported,
-                    text = {
-                        Text(
-                            if (quality == selected) "✓ ${quality.title}" else quality.title,
-                        )
-                    },
-                    onClick = {
-                        selected = quality
-                        actual = null
-                        expanded = false
-                        PlaybackCommands.changeQuality(context, quality)
-                    },
-                )
-            }
-        }
+            items = MusicQuality.entries.map { quality ->
+                com.lladlam.melox.ui.glass.MeloXGlassMenuItem(
+                    label = quality.title,
+                    enabled = availability.supports(quality.apiLevel) != false,
+                    checked = quality == selected,
+                ) {
+                    selected = quality
+                    actual = null
+                    expanded = false
+                    PlaybackCommands.changeQuality(context, quality)
+                }
+            },
+        )
     }
 }
 

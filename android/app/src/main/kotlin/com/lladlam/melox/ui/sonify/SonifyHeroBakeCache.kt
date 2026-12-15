@@ -56,7 +56,20 @@ internal object HeroBakeCache {
         synchronized(this) { mem.get(key)?.let { return it } }
         val f = fileFor(context, key)
         if (!f.isFile) return null
-        val decoded = runCatching { BitmapFactory.decodeFile(f.absolutePath)?.asImageBitmap() }.getOrNull()
+        // Cap decode size: a corrupt/oversized bake file must not decode at
+        // full size into memory. Bakes are phone-geometry (~1024x1536);
+        // anything larger is sampled down to fit 2048px on the long edge.
+        val decoded = runCatching {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(f.absolutePath, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
+            var sample = 1
+            while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= 2048) sample *= 2
+            BitmapFactory.decodeFile(
+                f.absolutePath,
+                BitmapFactory.Options().apply { inSampleSize = sample },
+            )?.asImageBitmap()
+        }.getOrNull()
         if (decoded == null) {
             // 半截/损坏的 PNG（写入期被杀）会永久占用一个键：每次都解码失败又不被淘汰
             runCatching { f.delete() }

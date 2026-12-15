@@ -5,7 +5,9 @@ import com.lladlam.melox.core.account.SecureSessionPreferences
 import java.security.MessageDigest
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
-internal const val ResolverUrlTtlMs = 120_000L
+/** Resolver URL cache TTL: at least 10 min so a resolved URL survives a
+ * track change / download-shop rebuild without re-hammering the API. */
+internal const val ResolverUrlTtlMs = 600_000L
 internal const val ResolverTestSongId = 22676167L
 
 internal enum class ResolverKind(val label: String, val preferencesName: String) {

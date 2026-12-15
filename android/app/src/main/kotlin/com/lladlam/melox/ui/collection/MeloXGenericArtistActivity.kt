@@ -12,6 +12,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.lladlam.melox.core.model.SearchSong
 import com.lladlam.melox.core.music.model.MusicSource
 import com.lladlam.melox.core.network.NeteaseCollectionDetailsClient
@@ -24,7 +28,6 @@ import com.lladlam.melox.ui.sonify.library.SonifyArtistPage
 import com.lladlam.melox.ui.sonify.library.SonifyArtistTarget
 import com.lladlam.melox.ui.sonify.library.loadSonifyArtist
 import com.lladlam.melox.ui.sonify.library.syncArtistSource
-import com.lladlam.melox.ui.state.rememberRetainedPageState
 import com.lladlam.melox.ui.theme.MeloXTheme
 
 /**
@@ -80,52 +83,132 @@ private fun MeloXGenericArtistPage(
     val detailsClient = remember(app) {
         NeteaseCollectionDetailsClient(cookieProvider = { NeteaseSessionStore.readCookie(app) })
     }
+    val universal = remember(app) {
+        com.lladlam.melox.core.network.NeteaseUniversalSearchClient(
+            cookieProvider = { NeteaseSessionStore.readCookie(app) },
+        )
+    }
     var selectedSong by remember { mutableStateOf<SearchSong?>(null) }
     var selectedQueue by remember { mutableStateOf<List<SearchSong>>(emptyList()) }
     val target = remember(name, sourceValue, artworkUrl) {
         SonifyArtistTarget(name = name, artworkUrl = artworkUrl, syncSource = sourceValue)
     }
-    val setFollowEnabled = syncArtistSource(sourceValue) != null
+    val platformSource = syncArtistSource(sourceValue)
+    // 只有网易云有艺人关注写接口；其它音源 provider 只有 followedArtists
+    // 读能力，关注只能落本地并在页面明示「本地关注」。
+    val canWriteThrough = platformSource == MusicSource.Netease
+    var resolvedNeteaseArtistId by remember(name, sourceValue) { mutableStateOf<Long?>(null) }
 
-    SonifyArtistPage(
-        target = target,
-        onBack = onExit,
-        onPlay = { queue, index ->
-            val song = queue.getOrNull(index) ?: return@SonifyArtistPage
-            PlaybackCommands.playQueue(context, queue, song.id)
-        },
-        onMoreSong = { song, queue ->
-            selectedSong = song
-            selectedQueue = queue
-        },
-        onOpenAlbum = { },
-        loadArtist = {
-            loadSonifyArtist(
-                context = app,
-                target = target,
-                detailsClient = detailsClient,
-                artistCapability = null,
-                followedInSyncStore = com.lladlam.melox.core.music.provider.MeloXFollowedArtistsStore
-                    .entries(app)
-                    .any { it.name.equals(name, ignoreCase = true) },
+    androidx.compose.foundation.layout.Column(
+        androidx.compose.ui.Modifier.fillMaxSize(),
+    ) {
+        if (!canWriteThrough) {
+            androidx.compose.material3.Text(
+                "本地关注 · 该音源不支持把关注同步到平台",
+                modifier = androidx.compose.ui.Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
+                fontSize = 12.sp,
+                color = androidx.compose.material3.MaterialTheme.colorScheme.onSurface.copy(alpha = .55f),
             )
-        },
-        setFollowed = if (setFollowEnabled) {
-            { followed ->
-                runCatching {
-                    if (followed) {
-                        com.lladlam.melox.core.music.provider.MeloXFollowedArtistsStore.add(app, name)
-                    } else {
-                        com.lladlam.melox.core.music.provider.MeloXFollowedArtistsStore.entries(app)
-                            .firstOrNull { it.name.equals(name, ignoreCase = true) }
-                            ?.let { com.lladlam.melox.core.music.provider.MeloXFollowedArtistsStore.remove(app, it.key) }
+        }
+        androidx.compose.foundation.layout.Box(
+            androidx.compose.ui.Modifier.weight(1f),
+        ) {
+            SonifyArtistPage(
+                target = target,
+                onBack = onExit,
+                onPlay = { queue, index ->
+                    val song = queue.getOrNull(index) ?: return@SonifyArtistPage
+                    val rotated = queue.drop(index) + queue.take(index)
+                    PlaybackCommands.playQueue(context, rotated, song.id)
+                },
+                onMoreSong = { song, queue ->
+                    selectedSong = song
+                    selectedQueue = queue
+                },
+                onOpenAlbum = { album ->
+                    // 专辑 id 来自下方网易云艺人详情补全，打开真实专辑详情。
+                    if (album.id > 0L) {
+                        MeloXCollectionDetailActivity.launchAlbum(context, album)
                     }
-                }.map { }
-            }
-        } else {
-            null
-        },
-    )
+                },
+                onOpenProviderAlbum = { album ->
+                    // provider 专辑走通用专辑详情（按来源能力加载）。
+                    MeloXCollectionDetailActivity.launchProviderAlbum(context, album)
+                },
+                loadArtist = {
+                    val followedLocally = com.lladlam.melox.core.music.provider.MeloXFollowedArtistsStore
+                        .entries(app)
+                        .any { it.name.equals(name, ignoreCase = true) }
+                    val base = loadSonifyArtist(
+                        context = app,
+                        target = target,
+                        detailsClient = detailsClient,
+                        artistCapability = null,
+                        followedInSyncStore = followedLocally,
+                    )
+                    // 通用路径的 loader 不带专辑（provider 详情 albums 恒空）：
+                    // 按艺人名精确匹配网易云艺人，补专辑列表（及空态时的歌曲/
+                    // 简介/关注态），专辑点击才有真实目的地。
+                    val neteaseDetail = try {
+                        val match = universal
+                            .searchMedia(name, com.lladlam.melox.core.network.MeloXSearchKind.Artists, limit = 10)
+                            .firstOrNull { it.title.equals(name, ignoreCase = true) }
+                        if (match == null) {
+                            null
+                        } else {
+                            resolvedNeteaseArtistId = match.id
+                            detailsClient.artistDetail(match.id)
+                        }
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (neteaseDetail == null) {
+                        base
+                    } else {
+                        base.map { data ->
+                            val artist = data.artist
+                            data.copy(
+                                artist = artist.copy(
+                                    albums = artist.albums.ifEmpty { neteaseDetail.albums },
+                                    albumSize = if (artist.albumSize > 0) artist.albumSize else neteaseDetail.albumSize,
+                                    description = artist.description?.takeIf(String::isNotBlank)
+                                        ?: neteaseDetail.description,
+                                    hotSongs = artist.hotSongs.ifEmpty { neteaseDetail.hotSongs },
+                                    followed = artist.followed == true ||
+                                        (canWriteThrough && neteaseDetail.followed == true),
+                                ),
+                                allSongs = data.allSongs.ifEmpty { neteaseDetail.hotSongs },
+                            )
+                        }
+                    }
+                },
+                setFollowed = { followed ->
+                    try {
+                        // 网易云来源：先写平台，成功后再落本地，避免两域分叉；
+                        // 其它音源无写能力，只落本地（页面已标注本地关注）。
+                        val artistId = resolvedNeteaseArtistId
+                        if (canWriteThrough && artistId != null && artistId > 0L) {
+                            detailsClient.setArtistFollowed(artistId, followed)
+                        }
+                        if (followed) {
+                            com.lladlam.melox.core.music.provider.MeloXFollowedArtistsStore.add(app, name)
+                        } else {
+                            com.lladlam.melox.core.music.provider.MeloXFollowedArtistsStore.entries(app)
+                                .firstOrNull { it.name.equals(name, ignoreCase = true) }
+                                ?.let { com.lladlam.melox.core.music.provider.MeloXFollowedArtistsStore.remove(app, it.key) }
+                        }
+                        Result.success(Unit)
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
+                    } catch (failure: Exception) {
+                        Result.failure(failure)
+                    }
+                },
+            )
+        }
+    }
     selectedSong?.let { song ->
         com.lladlam.melox.ui.player.MeloXSongActionsOverlay(
             song = song,

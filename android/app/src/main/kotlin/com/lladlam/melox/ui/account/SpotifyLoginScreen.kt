@@ -1,5 +1,13 @@
 package com.lladlam.melox.ui.account
 
+import com.lladlam.melox.ui.meloXUserMessage
+
+import androidx.compose.foundation.verticalScroll
+
+import androidx.compose.foundation.rememberScrollState
+
+import androidx.compose.foundation.layout.imePadding
+
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -51,46 +59,73 @@ fun SpotifyLoginScreen(onDismiss: () -> Unit, onLoggedIn: () -> Unit) {
 
     Column(
         Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)
-            .statusBarsPadding().padding(horizontal = 20.dp, vertical = 14.dp),
+            .statusBarsPadding().imePadding().verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            MeloXGlassButton(onClick = onDismiss, style = MeloXGlassButtonStyle.Plain) {
-                Text(stringResource(R.string.action_cancel), color = MeloXSystemColors.Red)
-            }
-            Text(stringResource(R.string.account_login_spotify), fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
-            Spacer(Modifier)
-        }
+        MeloXLoginHeader(
+            title = stringResource(R.string.account_login_spotify),
+            onBack = onDismiss,
+            onCancel = onDismiss,
+        )
         Text(
             stringResource(R.string.account_spotify_hint),
-            color = MaterialTheme.colorScheme.onBackground.copy(alpha = .62f),
+            color = MaterialTheme.colorScheme.onBackground.copy(alpha = .68f),
             fontSize = 13.sp,
             lineHeight = 19.sp,
         )
-        if (!configured) {
-            Text(
-                stringResource(R.string.account_spotify_client_hint, SpotifyOAuth.RedirectUri),
-                color = MaterialTheme.colorScheme.onBackground.copy(alpha = .62f),
-                fontSize = 13.sp,
-                lineHeight = 19.sp,
-            )
-            MeloXGlassTextField(
-                value = clientIdInput,
-                onValueChange = { clientIdInput = it },
+        // The Client ID stays visible and editable after saving: a typo
+        // must never become a dead end that only clearing app data fixes.
+        Text(
+            stringResource(R.string.account_spotify_client_hint, SpotifyOAuth.RedirectUri),
+            color = MaterialTheme.colorScheme.onBackground.copy(alpha = .68f),
+            fontSize = 13.sp,
+            lineHeight = 19.sp,
+        )
+        MeloXGlassTextField(
+            value = clientIdInput,
+            onValueChange = { clientIdInput = it; error = null },
+            modifier = Modifier.fillMaxWidth(),
+            placeholder = { Text(stringResource(R.string.account_spotify_client_placeholder), maxLines = 1) },
+            singleLine = true,
+        )
+        MeloXGlassButton(
+            onClick = {
+                val candidate = clientIdInput.trim()
+                if (!isValidSpotifyClientId(candidate)) {
+                    error = "Client ID 格式不正确：应为 16–64 位字母或数字（Spotify 后台通常为 32 位）"
+                } else {
+                    // Changing the Client ID invalidates tokens issued under
+                    // the old app: clear the session so it cannot be reused.
+                    if (candidate != SpotifyClientConfig.effective(context)) {
+                        SpotifySessionStore.clear(context)
+                        SessionExpiry.clear(
+                            context,
+                            com.lladlam.melox.core.music.model.MusicSource.Spotify,
+                        )
+                    }
+                    SpotifyClientConfig.write(context, candidate)
+                    clientIdInput = candidate
+                    configured = true
+                    error = null
+                }
+            },
+            modifier = Modifier.fillMaxWidth(),
+            enabled = clientIdInput.isNotBlank(),
+            style = MeloXGlassButtonStyle.Plain,
+        ) { Text(stringResource(R.string.account_save_client_id)) }
+        if (configured) {
+            MeloXGlassButton(
+                onClick = {
+                    SpotifyClientConfig.clear(context)
+                    SpotifySessionStore.clear(context)
+                    clientIdInput = ""
+                    configured = SpotifyClientConfig.isConfigured(context)
+                    error = null
+                },
                 modifier = Modifier.fillMaxWidth(),
-                placeholder = { Text(stringResource(R.string.account_spotify_client_placeholder), maxLines = 1) },
-                singleLine = true,
-            )
-            if (clientIdInput.isNotBlank()) {
-                MeloXGlassButton(
-                    onClick = {
-                        SpotifyClientConfig.write(context, clientIdInput)
-                        configured = true
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                    style = MeloXGlassButtonStyle.Plain,
-                ) { Text(stringResource(R.string.account_save_client_id)) }
-            }
+                style = MeloXGlassButtonStyle.Plain,
+            ) { Text("清除已保存的 Client ID", color = com.lladlam.melox.ui.glass.MeloXDestructiveRed) }
         }
         error?.let { Text(it, color = MaterialTheme.colorScheme.error, fontSize = 13.sp) }
         // 上游 0.6.2（22ebcb3）：改走 loopback 授权，本地起一个回环端口接回调，
@@ -109,7 +144,7 @@ fun SpotifyLoginScreen(onDismiss: () -> Unit, onLoggedIn: () -> Unit) {
                         onLoggedIn()
                     }.onFailure {
                         authorizing = false
-                        error = it.message ?: activityContext.getString(R.string.account_spotify_auth_failed)
+                        error = it.meloXUserMessage(activityContext.getString(R.string.account_spotify_auth_failed))
                     }
                 }
             },
@@ -121,3 +156,7 @@ fun SpotifyLoginScreen(onDismiss: () -> Unit, onLoggedIn: () -> Unit) {
         MeloXLegalLinks(tint = androidx.compose.ui.graphics.Color(0xFF1DB954))
     }
 }
+
+/** Spotify client ids are 32 hex characters; accept a small margin. */
+internal fun isValidSpotifyClientId(value: String): Boolean =
+    value.length in 16..64 && value.all { it.isLetterOrDigit() }

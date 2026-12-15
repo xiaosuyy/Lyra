@@ -1,6 +1,9 @@
 package com.lladlam.melox.ui.discovery
 
+import com.lladlam.melox.ui.meloXUserMessage
+
 import com.lladlam.melox.ui.state.rememberRetainedPageState
+import com.lladlam.melox.ui.glass.MeloXToast
 
 import com.lladlam.melox.ui.layout.LocalMeloXListDetail
 import com.lladlam.melox.ui.layout.rememberMeloXDetailSelection
@@ -46,7 +49,6 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
@@ -79,6 +81,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.node.DelegatableNode
 import androidx.compose.ui.Modifier
@@ -107,7 +111,6 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.lerp
 import androidx.compose.ui.unit.sp
-import coil3.compose.AsyncImage
 import com.lladlam.melox.core.account.NeteaseAccountProfile
 import com.lladlam.melox.R
 import com.lladlam.melox.core.account.NeteaseSessionStore
@@ -129,6 +132,11 @@ import com.lladlam.melox.core.music.model.MusicRankingSummary
 import com.lladlam.melox.core.music.model.MusicSource
 import com.lladlam.melox.core.music.model.MusicTrack
 import com.lladlam.melox.core.music.provider.HomeFeedCapability
+import com.lladlam.melox.core.music.provider.LocalAggregationCapability
+import com.lladlam.melox.core.music.provider.MusicProvider
+import com.lladlam.melox.core.music.provider.PlaylistWriteCapability
+import com.lladlam.melox.core.music.provider.RankingCatalogCapability
+import com.lladlam.melox.core.music.provider.SearchCapability
 import com.lladlam.melox.core.music.provider.MeloXMusicProviders
 import com.lladlam.melox.core.music.provider.MeloXLegacyUiBridge
 import com.lladlam.melox.core.music.provider.PlaylistCapability
@@ -144,7 +152,6 @@ import com.lladlam.melox.ui.MeloXInterruptiblePage
 import com.lladlam.melox.ui.animation.meloXSettledMillis
 import com.lladlam.melox.ui.account.MeloXAccountActivity
 import com.lladlam.melox.ui.collection.MeloXCollectionDetailActivity
-import com.lladlam.melox.ui.glass.MeloXActionIcon
 import com.lladlam.melox.ui.glass.MeloXGlassCard
 import com.lladlam.melox.ui.glass.MeloXGlassButton
 import com.lladlam.melox.ui.glass.MeloXGlassButtonStyle
@@ -157,6 +164,11 @@ import com.lladlam.melox.ui.glass.MeloXIosTopBar
 import com.lladlam.melox.ui.glass.MeloXSymbol
 import com.lladlam.melox.ui.glass.MeloXSymbolIcon
 import com.lladlam.melox.ui.glass.MeloXSymbolVariant
+import com.lladlam.melox.ui.glass.MeloXAsyncImage
+import com.lladlam.melox.ui.glass.MeloXBrandRed
+import com.lladlam.melox.ui.glass.MeloXEmptyState
+import com.lladlam.melox.ui.glass.MeloXLoadingIndicator
+import com.lladlam.melox.ui.glass.MeloXRowCover
 import com.lladlam.melox.ui.library.MeloXDetailPalette
 import com.lladlam.melox.ui.library.MeloXDetailPaletteProvider
 import com.lladlam.melox.ui.player.MeloXFlowingLightBackdrop
@@ -188,7 +200,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-private val Accent = Color(0xFFFF3147)
+private val Accent = MeloXBrandRed
 private val Categories = listOf("推荐歌单", "排行榜", "精品歌单", "播客", "全部", "华语", "欧美", "流行", "摇滚", "民谣", "电子", "轻音乐", "影视原声", "ACG")
 
 // 发现页可折叠头部：上滑时大标题缩小、整体压缩，标签行随头部高度收缩自然上移吸顶。
@@ -366,6 +378,79 @@ internal sealed interface HomeBlock {
     data class Podcasts(val values: List<com.lladlam.melox.core.library.NeteaseHomePodcast>) : HomeBlock
 }
 
+
+/** Transient failure notice: a failed play/like/archive must not replace the page. */
+private fun discoveryToast(context: android.content.Context, message: String) {
+    MeloXToast.show(context, message)
+}
+
+/**
+ * Account identity used to scope retained home/explore state. Reading the
+ * session stores is synchronous (encrypted prefs), so callers memoize this
+ * per source + resume tick instead of reading it on every recomposition.
+ */
+private fun providerAccountKey(context: android.content.Context, source: MusicSource): String =
+    com.lladlam.melox.ui.library.providerAccountKey(context, source)
+
+/**
+ * Real home/explore content for services without a [HomeFeedCapability]
+ * (Spotify, Jellyfin, Bilibili, Local): the account's own playlists /
+ * favorite folders, local-library tracks, and — where the catalog is the
+ * user's own server library (Jellyfin) or a first playlist is available —
+ * playable tracks from that library. Nothing is fabricated: sections the
+ * service cannot supply stay empty, and if every call failed the first
+ * failure is thrown so the page shows its error + retry state instead of a
+ * silent dead page.
+ */
+private suspend fun providerFallbackFeed(
+    provider: MusicProvider,
+    source: MusicSource,
+    playlistLimit: Int,
+    trackLimit: Int,
+    rankingLimit: Int,
+): MusicHomeFeed {
+    var firstError: Throwable? = null
+    fun note(error: Throwable) {
+        if (error is CancellationException) throw error
+        if (firstError == null) firstError = error
+    }
+    val playlists = when (provider) {
+        is UserLibraryCapability -> runCatching { provider.userPlaylists(1, playlistLimit).items }
+            .onFailure(::note).getOrDefault(emptyList())
+        is PlaylistWriteCapability -> runCatching { provider.writablePlaylists(1, playlistLimit).items }
+            .onFailure(::note).getOrDefault(emptyList())
+        else -> emptyList()
+    }
+    val rankings = (provider as? RankingCatalogCapability)?.let { catalog ->
+        runCatching { catalog.rankings(1, rankingLimit).items }
+            .onFailure(::note).getOrDefault(emptyList())
+    }.orEmpty()
+    var tracks = when {
+        provider is LocalAggregationCapability ->
+            runCatching { provider.aggregationTracks(1, trackLimit).items }
+                .onFailure(::note).getOrDefault(emptyList())
+        // Jellyfin's catalog is the user's own server: an empty search term
+        // lists the library itself (same call userPlaylists already makes).
+        source == MusicSource.Jellyfin && provider is SearchCapability ->
+            runCatching { provider.searchSongs("", 1, trackLimit).items }
+                .onFailure(::note).getOrDefault(emptyList())
+        else -> emptyList()
+    }
+    if (tracks.isEmpty() && trackLimit > 0 && playlists.isNotEmpty() && provider is PlaylistCapability) {
+        tracks = runCatching {
+            provider.playlistDetail(playlists.first(), page = 1, pageSize = trackLimit).tracks
+        }.onFailure(::note).getOrDefault(emptyList())
+    }
+    if (playlists.isEmpty() && tracks.isEmpty() && rankings.isEmpty()) {
+        firstError?.let { throw it }
+    }
+    return MusicHomeFeed(
+        recommendedPlaylists = playlists,
+        newSongs = tracks,
+        rankings = rankings,
+    )
+}
+
 @Composable
 fun MeloXHomeScreen(
     source: MusicSource = MusicSource.Netease,
@@ -393,13 +478,16 @@ private fun NeteaseHomeDataScreen(
     }
     val scope = rememberCoroutineScope()
     val session = rememberNeteaseSessionStore()
+    // 登录在独立 Activity 完成；回前台把最新 cookie 拉回本实例，账号切换后
+    // retained 内容随 cookie key 失效，不再展示上一账号的首页。
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { session.reloadFromStorage() }
     var content by rememberRetainedPageState(session.cookie, MeloXSettingsRuntime.musicArea, MeloXSettingsRuntime.podcastsEnabled) { mutableStateOf<NeteaseHomeContent?>(null) }
-    var refreshing by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
-    var selectedCollection by rememberSaveable(stateSaver = DiscoveryCollectionSaver) { mutableStateOf(restoreLastCollection(context)) }
+    var refreshing by remember(session.cookie) { mutableStateOf(false) }
+    var error by remember(session.cookie) { mutableStateOf<String?>(null) }
+    var selectedCollection by rememberSaveable(session.cookie, stateSaver = DiscoveryCollectionSaver) { mutableStateOf(restoreLastCollection(context)) }
     // 内容与可见性分开持有：返回时只把 selectedCollection 置空（让列表卡片重新进入过渡），
     // overlayCollection 保留，退出过渡期间详情仍被组合 → 封面才能一镜到底地 morph 回卡片。
-    var overlayCollection by remember { mutableStateOf<DiscoveryCollection?>(null) }
+    var overlayCollection by remember(session.cookie) { mutableStateOf<DiscoveryCollection?>(null) }
     // Activity/process recreation restores selectedCollection; the transient
     // overlay content must be repopulated or the detail would render nothing.
     LaunchedEffect(selectedCollection) {
@@ -408,19 +496,24 @@ private fun NeteaseHomeDataScreen(
         }
         rememberLastCollection(context, selectedCollection)
     }
-    var songList by rememberSaveable(stateSaver = HomeSongListSaver) { mutableStateOf<HomeSongList?>(null) }
+    var songList by rememberSaveable(session.cookie, stateSaver = HomeSongListSaver) { mutableStateOf<HomeSongList?>(null) }
     // 「每日推荐 / 热歌榜 / 私人雷达」歌单页的内容持有物。与 selectedCollection 同理：
     // 可见性看 songList（返回时置空，让底下首页复位），内容另存 overlaySongList、返回时不清。
     // 两边共用一个 state 的话，返回瞬间 content lambda 取到的是 null，AnimatedVisibility
     // 的退场过渡在演一个空壳 ⇒ 观感就是「没有返回动画」。
-    var overlaySongList by remember { mutableStateOf<HomeSongList?>(null) }
+    var overlaySongList by remember(session.cookie) { mutableStateOf<HomeSongList?>(null) }
     LaunchedEffect(songList) {
         if (songList != null && overlaySongList == null) overlaySongList = songList
     }
-    var activeAction by remember { mutableStateOf<String?>(null) }
+    var activeAction by remember(session.cookie) { mutableStateOf<String?>(null) }
     // Reopening a loaded quick action (daily/ranked/radar) must not depend on a
     // second upstream request: the first request may be rate-limited by NetEase.
     var quickActionCache by rememberRetainedPageState(session.cookie) { mutableStateOf<Map<String, List<SearchSong>>>(emptyMap()) }
+    // 每日推荐按日期缓存：跨零点后旧缓存自动失效，重新拉取当天推荐。
+    fun quickActionCacheKey(action: String): String =
+        if (action == "每日推荐") "$action@${MeloXDailyClock.todayKey()}" else action
+    // 歌单页加载代际：加载中返回（或改开另一页）后，迟到的结果不得把页面重新打开。
+    var songListGeneration by remember { mutableStateOf(0) }
     var localRecommendations by rememberRetainedPageState { mutableStateOf(emptyList<com.lladlam.melox.core.recommendation.LocalRecommendationItem>()) }
     var localCandidates by rememberRetainedPageState { mutableStateOf(emptyList<MusicTrack>()) }
     val homeCacheKey = "${session.cookie.hashCode()}_${MeloXSettingsRuntime.musicArea}_${MeloXSettingsRuntime.podcastsEnabled}"
@@ -434,7 +527,8 @@ private fun NeteaseHomeDataScreen(
         restoredSongListRetry = true
         val action = list.title
         if (action !in HomeSongListActions) return@LaunchedEffect
-        songList = list.copy(loading = true)
+        val pending = list.copy(loading = true)
+        songList = pending
         scope.launch {
             val songs = runCatching {
                 when (action) {
@@ -450,6 +544,7 @@ private fun NeteaseHomeDataScreen(
                 }
             }.getOrElse { emptyList() }
             val current = songList ?: return@launch
+            if (current != pending) return@launch
             val updated = if (songs.isEmpty()) {
                 current.copy(loading = false)
             } else {
@@ -457,7 +552,7 @@ private fun NeteaseHomeDataScreen(
             }
             songList = updated
             overlaySongList = updated
-            if (songs.isNotEmpty()) quickActionCache = quickActionCache + (action to songs)
+            if (songs.isNotEmpty()) quickActionCache = quickActionCache + (quickActionCacheKey(action) to songs)
         }
     }
 
@@ -479,7 +574,7 @@ private fun NeteaseHomeDataScreen(
                 content = it
                 cache.saveHomeContent(homeCacheKey, it)
                 error = null
-            }.onFailure { error = it.message ?: "首页加载失败" }
+            }.onFailure { error = it.meloXUserMessage("首页加载失败") }
             refreshing = false
         }
     }
@@ -548,31 +643,37 @@ private fun NeteaseHomeDataScreen(
         else -> emptyList()
     }
 
-    /** 心动模式 / 私人漫游等「点开即播」推荐：进程内缓存优先，失败写回首页错误位。 */
+    /**
+     * 心动模式 / 私人漫游 / 相似歌曲「点开即播」：每次都拉新队列（漫游/相似再
+     * 洗一次序），不再每次播同一份缓存队列；缓存只作请求失败时的兜底。
+     * 失败只弹 toast，不写首页错误位把整页顶掉。
+     */
     fun playRealtimeRecommendation(action: String) {
         if (activeAction != null) return
         activeAction = action
         scope.launch {
-            val cached = quickActionCache[action].orEmpty()
-            if (cached.isNotEmpty()) {
-                cached.firstOrNull()?.let {
-                    PlaybackCommands.playQueue(context, cached, it.id, heartMode = action == "心动模式")
+            fun play(songs: List<SearchSong>) {
+                val queue = if (action == "私人漫游" || action == "相似歌曲") songs.shuffled() else songs
+                queue.firstOrNull()?.let {
+                    PlaybackCommands.playQueue(context, queue, it.id, heartMode = action == "心动模式")
                 }
-                activeAction = null
-                return@launch
             }
             runCatching { loadRealtimeSongs(action) }
                 .onSuccess { songs ->
                     if (songs.isNotEmpty()) {
-                        quickActionCache = quickActionCache + (action to songs)
-                        songs.firstOrNull()?.let {
-                            PlaybackCommands.playQueue(context, songs, it.id, heartMode = action == "心动模式")
-                        }
+                        quickActionCache = quickActionCache + (quickActionCacheKey(action) to songs)
+                        play(songs)
                     } else {
-                        error = "没有可播放的推荐歌曲"
+                        val cached = quickActionCache[quickActionCacheKey(action)].orEmpty()
+                        if (cached.isNotEmpty()) play(cached)
+                        else discoveryToast(context, "没有可播放的推荐歌曲")
                     }
                 }
-                .onFailure { error = it.message ?: "$action 加载失败" }
+                .onFailure { err ->
+                    val cached = quickActionCache[quickActionCacheKey(action)].orEmpty()
+                    if (cached.isNotEmpty()) play(cached)
+                    else discoveryToast(context, err.meloXUserMessage("$action 加载失败"))
+                }
             activeAction = null
         }
     }
@@ -600,6 +701,188 @@ private fun NeteaseHomeDataScreen(
                 ?: stringResource(R.string.home_profile_subtitle),
             onClick = { MeloXAccountActivity.launch(hostContext, profile.userId) },
         )
+    }
+
+    // 快捷入口处理抽成本地函数：歌单页错误态的「重试」也要走同一条链路。
+    fun handleQuickAction(action: String) {
+        val generation = ++songListGeneration
+        fun stillCurrent(): Boolean = generation == songListGeneration
+        when (action) {
+            "听歌识曲" -> {
+                onOpenTool("Recognition")
+                return
+            }
+            "私信" -> {
+                onOpenTool("Messages")
+                return
+            }
+            "播客" -> {
+                onOpenTool("Podcasts")
+                return
+            }
+            "下载" -> {
+                onOpenTool("Downloads")
+                return
+            }
+            "云盘" -> {
+                onOpenTool("Cloud")
+                return
+            }
+        }
+        // 心动模式 / 私人漫游 / 相似歌曲：点开即播，不走列表页。
+        if (action !in HomeSongListActions) {
+            playRealtimeRecommendation(action)
+            return
+        }
+        activeAction = action
+        // ⚠ 2026-10-17「秒进」：列表类 action（每日推荐 / 热歌榜 / 私人雷达）
+        //   **先把页面骨架推上去**，网络请求在页面里跑。原先是等 `client.*`
+        //   返回才推页 ⇒ 点下去没反应、要等一次网络往返才进得去（用户报障：
+        //   「点击要刷新过一会儿才进去」）。与歌单卡片「点下去即响应」同口径。
+        if (action in HomeSongListActions) {
+            val pending = HomeSongList(
+                title = action,
+                subtitle = "网易云音乐",
+                artworkUrl = null,
+                songs = emptyList(),
+                loading = true,
+            )
+            onDetailSelected()
+            songList = pending
+            overlaySongList = pending
+        }
+        scope.launch {
+            quickActionCache[quickActionCacheKey(action)]?.takeIf(List<SearchSong>::isNotEmpty)?.let { songs ->
+                if (action in HomeSongListActions && !stillCurrent()) {
+                    // 加载中已返回：结果只进缓存，不把页面重新打开。
+                    activeAction = null
+                    return@launch
+                }
+                if (action in HomeSongListActions) {
+                    val list = HomeSongList(
+                        title = action,
+                        subtitle = "网易云音乐 · ${songs.size} 首歌曲",
+                        artworkUrl = songs.firstOrNull()?.artworkUrl,
+                        songs = songs,
+                    )
+                    onDetailSelected()
+                    songList = list
+                    overlaySongList = list
+                    // 查看即归档：命中进程内缓存同样记一次，跨零点按本次展示当天算。
+                    if (action == "每日推荐") {
+                        val profileUserId = session.profile?.userId
+                        scope.launch(Dispatchers.IO) {
+                            val archived = DailyHistoryStore.archive(
+                                context = context,
+                                accountKey = accountKeyOf(
+                                    NeteaseSessionStore.readCookie(context),
+                                    profileUserId,
+                                ),
+                                dateKey = MeloXDailyClock.todayKey(),
+                                songs = songs,
+                                userId = profileUserId,
+                            )
+                            if (!archived) withContext(Dispatchers.Main) {
+                                discoveryToast(context, "每日推荐归档失败，请检查存储空间")
+                            }
+                        }
+                    }
+                } else {
+                    songs.firstOrNull()?.let {
+                        PlaybackCommands.playQueue(context, songs, it.id, heartMode = action == "心动模式")
+                    }
+                }
+                activeAction = null
+                return@launch
+            }
+            runCatching {
+                when (action) {
+                    "每日推荐" -> client.dailyRecommendedSongs()
+                    "热歌榜" -> client.hotSongs()
+                    "私人漫游" -> client.personalFm(explore = true)
+                    "私人雷达" -> {
+                        val uid = session.profile?.userId ?: throw IllegalStateException("请先登录网易云音乐")
+                        val snapshot = client.snapshot(uid)
+                        val radar = snapshot.playlists.firstOrNull { it.name.contains("雷达") }
+                            ?: throw IllegalStateException("当前账号没有可用的私人雷达")
+                        client.playlistDetail(radar.id).songs
+                    }
+                    "相似歌曲" -> PlaybackCommands.currentSongId()?.let { client.similarSongsBlocking(it) }
+                        ?: throw IllegalStateException("请先播放一首歌曲")
+                    "心动模式" -> {
+                        val userId = session.profile?.userId ?: throw IllegalStateException("请先登录网易云音乐")
+                        val snapshot = client.snapshot(userId)
+                        val seed = snapshot.likedSongs.randomOrNull() ?: throw IllegalStateException("收藏歌曲为空")
+                        val playlistId = snapshot.likedPlaylistId ?: throw IllegalStateException("没有找到“我喜欢的音乐”歌单")
+                        client.intelligenceModeSongs(seed.id, playlistId)
+                    }
+                    else -> emptyList()
+                }
+            }.onSuccess { songs ->
+                if (songs.isNotEmpty()) quickActionCache = quickActionCache + (quickActionCacheKey(action) to songs)
+                if (action in HomeSongListActions && stillCurrent()) {
+                    // 已推入页面但结果是空的：把转圈换成提示，别停在那里。
+                    val list = if (songs.isNotEmpty()) {
+                        HomeSongList(
+                            title = action,
+                            subtitle = "网易云音乐 · ${songs.size} 首歌曲",
+                            artworkUrl = songs.firstOrNull()?.artworkUrl,
+                            songs = songs,
+                        )
+                    } else {
+                        HomeSongList(
+                            title = action,
+                            subtitle = "网易云音乐",
+                            artworkUrl = null,
+                            songs = emptyList(),
+                            error = "没有可播放的推荐歌曲",
+                        )
+                    }
+                    songList = list
+                    overlaySongList = list
+                    // 查看即归档：网络首拉成功同样记一次，与缓存路径共用同一日期口径。
+                    if (action == "每日推荐") {
+                        val profileUserId = session.profile?.userId
+                        scope.launch(Dispatchers.IO) {
+                            val archived = DailyHistoryStore.archive(
+                                context = context,
+                                accountKey = accountKeyOf(
+                                    NeteaseSessionStore.readCookie(context),
+                                    profileUserId,
+                                ),
+                                dateKey = MeloXDailyClock.todayKey(),
+                                songs = songs,
+                                userId = profileUserId,
+                            )
+                            if (!archived) withContext(Dispatchers.Main) {
+                                discoveryToast(context, "每日推荐归档失败，请检查存储空间")
+                            }
+                        }
+                    }
+                } else if (action !in HomeSongListActions) {
+                    songs.firstOrNull()?.let {
+                        PlaybackCommands.playQueue(context, songs, it.id, heartMode = action == "心动模式")
+                    } ?: discoveryToast(context, "没有可播放的推荐歌曲")
+                }
+            }.onFailure { err ->
+                val message = err.meloXUserMessage("$action 加载失败")
+                if (action in HomeSongListActions && stillCurrent()) {
+                    // 页面已经推上去了 ⇒ 错误显示在页内，不再退回首页弹提示。
+                    val failed = HomeSongList(
+                        title = action,
+                        subtitle = "网易云音乐",
+                        artworkUrl = null,
+                        songs = emptyList(),
+                        error = message,
+                    )
+                    songList = failed
+                    overlaySongList = failed
+                } else if (action !in HomeSongListActions) {
+                    discoveryToast(context, message)
+                }
+            }
+            activeAction = null
+        }
     }
 
     SharedTransitionLayout(Modifier.fillMaxSize()) {
@@ -647,179 +930,7 @@ private fun NeteaseHomeDataScreen(
             onRefresh = { refresh(true) },
             onOpenSettings = onOpenSettings,
             activeAction = activeAction,
-            onQuickAction = quickAction@ { action ->
-                when (action) {
-                    "听歌识曲" -> {
-                        onOpenTool("Recognition")
-                        return@quickAction
-                    }
-                    "私信" -> {
-                        onOpenTool("Messages")
-                        return@quickAction
-                    }
-                    "播客" -> {
-                        onOpenTool("Podcasts")
-                        return@quickAction
-                    }
-                    "下载" -> {
-                        onOpenTool("Downloads")
-                        return@quickAction
-                    }
-                    "云盘" -> {
-                        onOpenTool("Cloud")
-                        return@quickAction
-                    }
-                }
-                // 心动模式 / 私人漫游 / 相似歌曲：点开即播，不走列表页。
-                if (action !in HomeSongListActions) {
-                    playRealtimeRecommendation(action)
-                    return@quickAction
-                }
-                activeAction = action
-                // ⚠ 2026-10-17「秒进」：列表类 action（每日推荐 / 热歌榜 / 私人雷达）
-                //   **先把页面骨架推上去**，网络请求在页面里跑。原先是等 `client.*`
-                //   返回才推页 ⇒ 点下去没反应、要等一次网络往返才进得去（用户报障：
-                //   「点击要刷新过一会儿才进去」）。与歌单卡片「点下去即响应」同口径。
-                if (action in HomeSongListActions) {
-                    val pending = HomeSongList(
-                        title = action,
-                        subtitle = "网易云音乐",
-                        artworkUrl = null,
-                        songs = emptyList(),
-                        loading = true,
-                    )
-                    onDetailSelected()
-                    songList = pending
-                    overlaySongList = pending
-                }
-                scope.launch {
-                    quickActionCache[action]?.takeIf(List<SearchSong>::isNotEmpty)?.let { songs ->
-                        if (action in HomeSongListActions) {
-                            val list = HomeSongList(
-                                title = action,
-                                subtitle = "网易云音乐 · ${songs.size} 首歌曲",
-                                artworkUrl = songs.firstOrNull()?.artworkUrl,
-                                songs = songs,
-                            )
-                            onDetailSelected()
-                            songList = list
-                            overlaySongList = list
-                            // 查看即归档：命中进程内缓存同样记一次，跨零点按本次展示当天算。
-                            if (action == "每日推荐") {
-                                val profileUserId = session.profile?.userId
-                                scope.launch(Dispatchers.IO) {
-                                    val archived = DailyHistoryStore.archive(
-                                        context = context,
-                                        accountKey = accountKeyOf(
-                                            NeteaseSessionStore.readCookie(context),
-                                            profileUserId,
-                                        ),
-                                        dateKey = MeloXDailyClock.todayKey(),
-                                        songs = songs,
-                                        userId = profileUserId,
-                                    )
-                                    if (!archived) withContext(Dispatchers.Main) {
-                                        error = "每日推荐归档失败，请检查存储空间"
-                                    }
-                                }
-                            }
-                        } else {
-                            songs.firstOrNull()?.let {
-                                PlaybackCommands.playQueue(context, songs, it.id, heartMode = action == "心动模式")
-                            }
-                        }
-                        activeAction = null
-                        return@launch
-                    }
-                    runCatching {
-                        when (action) {
-                            "每日推荐" -> client.dailyRecommendedSongs()
-                            "热歌榜" -> client.hotSongs()
-                            "私人漫游" -> client.personalFm(explore = true)
-                            "私人雷达" -> {
-                                val uid = session.profile?.userId ?: throw IllegalStateException("请先登录网易云音乐")
-                                val snapshot = client.snapshot(uid)
-                                val radar = snapshot.playlists.firstOrNull { it.name.contains("雷达") }
-                                    ?: throw IllegalStateException("当前账号没有可用的私人雷达")
-                                client.playlistDetail(radar.id).songs
-                            }
-                            "相似歌曲" -> PlaybackCommands.currentSongId()?.let { client.similarSongsBlocking(it) }
-                                ?: throw IllegalStateException("请先播放一首歌曲")
-                            "心动模式" -> {
-                                val userId = session.profile?.userId ?: throw IllegalStateException("请先登录网易云音乐")
-                                val snapshot = client.snapshot(userId)
-                                val seed = snapshot.likedSongs.randomOrNull() ?: throw IllegalStateException("收藏歌曲为空")
-                                val playlistId = snapshot.likedPlaylistId ?: throw IllegalStateException("没有找到“我喜欢的音乐”歌单")
-                                client.intelligenceModeSongs(seed.id, playlistId)
-                            }
-                            else -> emptyList()
-                        }
-                    }.onSuccess { songs ->
-                        if (songs.isNotEmpty()) quickActionCache = quickActionCache + (action to songs)
-                        if (action in HomeSongListActions) {
-                            // 已推入页面但结果是空的：把转圈换成提示，别停在那里。
-                            val list = if (songs.isNotEmpty()) {
-                                HomeSongList(
-                                    title = action,
-                                    subtitle = "网易云音乐 · ${songs.size} 首歌曲",
-                                    artworkUrl = songs.firstOrNull()?.artworkUrl,
-                                    songs = songs,
-                                )
-                            } else {
-                                HomeSongList(
-                                    title = action,
-                                    subtitle = "网易云音乐",
-                                    artworkUrl = null,
-                                    songs = emptyList(),
-                                    error = "没有可播放的推荐歌曲",
-                                )
-                            }
-                            songList = list
-                            overlaySongList = list
-                            // 查看即归档：网络首拉成功同样记一次，与缓存路径共用同一日期口径。
-                            if (action == "每日推荐") {
-                                val profileUserId = session.profile?.userId
-                                scope.launch(Dispatchers.IO) {
-                                    val archived = DailyHistoryStore.archive(
-                                        context = context,
-                                        accountKey = accountKeyOf(
-                                            NeteaseSessionStore.readCookie(context),
-                                            profileUserId,
-                                        ),
-                                        dateKey = MeloXDailyClock.todayKey(),
-                                        songs = songs,
-                                        userId = profileUserId,
-                                    )
-                                    if (!archived) withContext(Dispatchers.Main) {
-                                        error = "每日推荐归档失败，请检查存储空间"
-                                    }
-                                }
-                            }
-                        } else {
-                            songs.firstOrNull()?.let {
-                                PlaybackCommands.playQueue(context, songs, it.id, heartMode = action == "心动模式")
-                            } ?: run { error = "没有可播放的推荐歌曲" }
-                        }
-                    }.onFailure { err ->
-                        val message = err.message ?: "$action 加载失败"
-                        if (action in HomeSongListActions) {
-                            // 页面已经推上去了 ⇒ 错误显示在页内，不再退回首页弹提示。
-                            val failed = HomeSongList(
-                                title = action,
-                                subtitle = "网易云音乐",
-                                artworkUrl = null,
-                                songs = emptyList(),
-                                error = message,
-                            )
-                            songList = failed
-                            overlaySongList = failed
-                        } else {
-                            error = message
-                        }
-                    }
-                    activeAction = null
-                }
-            },
+            onQuickAction = ::handleQuickAction,
             onCollection = {
                 onDetailSelected()
                 // 立即写入，不排队：退场途中再点卡时由 MeloXInterruptiblePage 的弹簧在途改向
@@ -853,11 +964,21 @@ private fun NeteaseHomeDataScreen(
         }
         HomeOverlayPage(
             shown = songList != null,
-            onBack = { songList = null },
+            onBack = {
+                songListGeneration++
+                songList = null
+            },
         ) {
             // 取 overlaySongList（返回时不清）：退场过渡期间详情仍被组合，那一滑才有东西可画。
             overlaySongList?.let { list ->
-                HomeSongListDetail(list = list, onBack = { songList = null })
+                HomeSongListDetail(
+                    list = list,
+                    onBack = {
+                        songListGeneration++
+                        songList = null
+                    },
+                    onRetry = { handleQuickAction(list.title) },
+                )
             }
         }
     }
@@ -982,6 +1103,7 @@ private val HomeSongListSaver: Saver<HomeSongList?, String> = Saver(
 private fun HomeSongListDetail(
     list: HomeSongList,
     onBack: () -> Unit,
+    onRetry: (() -> Unit)? = null,
 ) {
     // ⚠ 内容还在路上（或失败）时只画页面骨架：标题 + 返回栏 + 中间的转圈 / 错误。
     //   与 `MeloXAccountActivity` 的加载态同款写法 —— 背景、状态栏避让、返回键都现成，
@@ -998,13 +1120,23 @@ private fun HomeSongListDetail(
                     contentAlignment = Alignment.Center,
                 ) {
                     if (list.loading) {
-                        CircularProgressIndicator()
+                        MeloXLoadingIndicator()
                     } else {
-                        Text(
-                            list.error.orEmpty(),
-                            color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.48f),
-                            fontSize = 15.sp,
-                        )
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(
+                                list.error.orEmpty(),
+                                color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.68f),
+                                fontSize = 15.sp,
+                            )
+                            onRetry?.let { retry ->
+                                MeloXGlassButton(
+                                    onClick = retry,
+                                    modifier = Modifier.padding(top = 16.dp),
+                                    style = MeloXGlassButtonStyle.Bordered,
+                                    contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp),
+                                ) { Text(stringResource(R.string.account_retry)) }
+                            }
+                        }
                     }
                 }
             }
@@ -1067,23 +1199,32 @@ private fun ProviderHomeDataScreen(
     val provider = remember(source, registry) { registry.require(source) }
     val home = provider as? HomeFeedCapability
     val library = provider as? UserLibraryCapability
-    var feed by rememberRetainedPageState(source) { mutableStateOf<MusicHomeFeed?>(null) }
-    var account by rememberRetainedPageState(source) { mutableStateOf<MusicAccountSummary?>(null) }
-    var refreshing by remember(source) { mutableStateOf(false) }
-    var error by remember(source) { mutableStateOf<String?>(null) }
-    var selectedCollection by rememberRetainedPageState(source) { mutableStateOf<DiscoveryCollection?>(null) }
+    // retained 状态按账号隔离：换账号（登录 Activity 返回）后旧账号的
+    // feed/歌单不得继续展示。回前台重读账号 key 触发失效。
+    var resumeTick by remember { mutableStateOf(0) }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { resumeTick++ }
+    val accountKey = remember(source, resumeTick) { providerAccountKey(context, source) }
+    var feed by rememberRetainedPageState(source, accountKey) { mutableStateOf<MusicHomeFeed?>(null) }
+    var account by rememberRetainedPageState(source, accountKey) { mutableStateOf<MusicAccountSummary?>(null) }
+    var refreshing by remember(source, accountKey) { mutableStateOf(false) }
+    var error by remember(source, accountKey) { mutableStateOf<String?>(null) }
+    var selectedCollection by rememberRetainedPageState(source, accountKey) { mutableStateOf<DiscoveryCollection?>(null) }
     // 内容与可见性分开持有（与网易云首页同款）：返回时只把 selectedCollection 置空，
     // overlayCollection 保留到退场过渡跑完，否则退场期间 content lambda 已取到 null，
     // 那个过渡在演一个空壳 ⇒「没有返回动画」。
-    var overlayCollection by remember(source) { mutableStateOf(selectedCollection) }
+    var overlayCollection by remember(source, accountKey) { mutableStateOf(selectedCollection) }
 
     fun refresh() {
-        if (refreshing || home == null) return
+        if (refreshing) return
         scope.launch {
             refreshing = true
             runCatching {
                 withContext(Dispatchers.IO) {
-                    val feedResult = home.homeFeed(playlistLimit = 12, newSongLimit = 16, rankingLimit = 10)
+                    // 无 HomeFeedCapability 的服务（Spotify/Jellyfin/Bilibili/本地）
+                    // 用账号歌单/收藏夹/本地曲库拼真实内容，下拉刷新同样生效，
+                    // 不再是「暂未提供」的死页。
+                    val feedResult = home?.homeFeed(playlistLimit = 12, newSongLimit = 16, rankingLimit = 10)
+                        ?: providerFallbackFeed(provider, source, playlistLimit = 12, trackLimit = 16, rankingLimit = 10)
                     val accountResult = runCatching { library?.accountSummary() }.getOrNull()
                     feedResult to accountResult
                 }
@@ -1091,12 +1232,12 @@ private fun ProviderHomeDataScreen(
                 feed = feedResult
                 account = accountResult
                 error = null
-            }.onFailure { error = it.message ?: "首页加载失败" }
+            }.onFailure { error = it.meloXUserMessage("首页加载失败") }
             refreshing = false
         }
     }
 
-    LaunchedEffect(source) { if (feed == null) refresh() }
+    LaunchedEffect(source, accountKey) { if (feed == null) refresh() }
 
     // 退场过渡跑完再释放歌单页内容（理由见 overlayCollection）。
     LaunchedEffect(selectedCollection) {
@@ -1108,16 +1249,39 @@ private fun ProviderHomeDataScreen(
 
     val blocks = feed?.let { value ->
         buildList<HomeBlock> {
+            // 非网易云首页也要有快捷入口行（听歌识曲 / 下载等）。
+            if (MeloXSettingsRuntime.homeQuickActionsEnabled) add(HomeBlock.QuickActions)
             if (provider is PlaylistCapability && value.recommendedPlaylists.isNotEmpty()) {
-                add(HomeBlock.Collections("每日推荐", source.displayName, value.recommendedPlaylists.map { DiscoveryCollection.ProviderPlaylist(it) }))
+                // fallback 内容是账号自己的歌单/收藏夹，标题如实标注，不冒充每日推荐。
+                val title = when {
+                    home != null -> "每日推荐"
+                    source == MusicSource.Bilibili -> "我的收藏夹"
+                    source == MusicSource.Local -> "本地歌单"
+                    else -> "我的歌单"
+                }
+                add(HomeBlock.Collections(title, source.displayName, value.recommendedPlaylists.map { DiscoveryCollection.ProviderPlaylist(it) }))
             }
             if (value.newSongs.isNotEmpty()) {
-                add(HomeBlock.Tracks(stringResource(R.string.home_for_you), stringResource(R.string.home_new_songs), value.newSongs.map { DiscoveryTrack.Provider(it) }))
+                if (home != null) {
+                    add(HomeBlock.Tracks(stringResource(R.string.home_for_you), stringResource(R.string.home_new_songs), value.newSongs.map { DiscoveryTrack.Provider(it) }))
+                } else {
+                    val title = when (source) {
+                        MusicSource.Local -> "本地歌曲"
+                        MusicSource.Jellyfin -> "曲库歌曲"
+                        else -> "你的歌曲"
+                    }
+                    add(HomeBlock.Tracks(title, source.displayName, value.newSongs.map { DiscoveryTrack.Provider(it) }))
+                }
             }
             if (provider is RankingCapability && value.rankings.isNotEmpty()) {
                 add(HomeBlock.Collections("排行榜", source.displayName, value.rankings.map { DiscoveryCollection.ProviderRanking(it) }))
             }
         }
+    } ?: if (error != null) {
+        // 加载失败也保留快捷入口，错误与重试在下方呈现，不整页死掉。
+        if (MeloXSettingsRuntime.homeQuickActionsEnabled) listOf(HomeBlock.QuickActions) else emptyList()
+    } else {
+        null
     }
     val accountUi = account?.let {
         HomeAccountUi(
@@ -1128,8 +1292,14 @@ private fun ProviderHomeDataScreen(
             subtitle = it.subtitle
                 ?.takeUnless { value -> value.isBlank() || value.equals("null", ignoreCase = true) }
                 ?: source.displayName,
+            onClick = onOpenSettings,
         )
-    }
+    } ?: HomeAccountUi(
+        name = source.displayName,
+        avatarUrl = null,
+        subtitle = if (source == MusicSource.Local) "本机曲库" else "未登录 · 点按前往账号与服务",
+        onClick = onOpenSettings,
+    )
 
     // QQ 音乐「雷达推荐」：三种口味模式（探索 / 默认 / 熟悉），模式记在本地。
     // 匿名也能取到歌曲；登录后才会按账号口味个性化。
@@ -1152,10 +1322,10 @@ private fun ProviderHomeDataScreen(
                         if (tracks.isNotEmpty()) {
                             ProviderPlaybackCommands.playQueue(context, tracks, tracks.first().id)
                         } else {
-                            error = "雷达推荐暂时没有歌曲"
+                            discoveryToast(context, "雷达推荐暂时没有歌曲")
                         }
                     }
-                    .onFailure { err -> error = err.message ?: "雷达推荐加载失败" }
+                    .onFailure { err -> discoveryToast(context, err.meloXUserMessage("雷达推荐加载失败")) }
                 radarLoading = false
             }
         }
@@ -1196,6 +1366,31 @@ private fun ProviderHomeDataScreen(
     } else {
         emptyList()
     }
+    // Sonify 外观没有经典快捷入口行，用同款入口卡补齐听歌识曲 / 下载。
+    val sonifyEntrances = qqRadarEntrances + buildList {
+        add(
+            SonifyRecommendEntrance(
+                key = "provider-recognition",
+                title = "听歌识曲",
+                subtitle = "识别正在播放的歌曲",
+                colors = listOf(Color(0xFF7B61FF), Color(0xFF36C5F0)),
+                icon = MeloXSymbol.Microphone,
+                onClick = { onOpenTool("Recognition") },
+            ),
+        )
+        if (MeloXSettingsRuntime.downloadsEnabled && MeloXSettingsRuntime.downloadsHomePlacement) {
+            add(
+                SonifyRecommendEntrance(
+                    key = "provider-downloads",
+                    title = "下载",
+                    subtitle = "已下载的歌曲",
+                    colors = listOf(Color(0xFF0EA5E9), Color(0xFF14B8A6)),
+                    icon = MeloXSymbol.Download,
+                    onClick = { onOpenTool("Downloads") },
+                ),
+            )
+        }
+    }
 
     // ⚠ 2026-10-16：与 [NeteaseHomeDataScreen] 对齐。此前 provider（QQ / 酷狗…）首页**没有**
     //   顶层 [SharedTransitionLayout]，也没把作用域透传给卡片与详情 ⇒ 卡片不注册 sharedElement、
@@ -1220,11 +1415,11 @@ private fun ProviderHomeDataScreen(
                 account = accountUi,
                 blocks = blocks,
                 refreshing = refreshing,
-                error = if (home == null) "${source.displayName} 暂未提供首页数据" else error,
+                error = error,
                 onRefresh = ::refresh,
                 onOpenSettings = onOpenSettings,
                 activeAction = null,
-                sonifyEntrances = qqRadarEntrances,
+                sonifyEntrances = sonifyEntrances,
                 onQuickAction = { action ->
                     when (action) {
                         "听歌识曲" -> onOpenTool("Recognition")
@@ -1306,19 +1501,35 @@ private fun MeloXHomeLayout(
         val recommendationCandidates = remember(sourceHomeTracks, localLibraryTracks) {
             (sourceHomeTracks + localLibraryTracks).distinctBy { it.id }
         }
+        // 切服务先把推荐池作用域切过去（清掉上一服务的池），候选到达后再填充；
+        // 候选为空也要 ensure，否则无首页内容的服务会展示上一服务的旧池。
+        LaunchedEffect(source) {
+            SonifyHomeRecommendationStore.ensure(source.name, emptyList())
+        }
         LaunchedEffect(source, recommendationCandidates) {
-            if (blocks != null && recommendationCandidates.isNotEmpty()) {
+            if (blocks != null) {
                 SonifyHomeRecommendationStore.ensure(source.name, recommendationCandidates)
             }
         }
-        val recommendedTracks = SonifyHomeRecommendationStore.tracks
+        // 双保险：effect 落地前的一帧也不展示其他服务的曲目（本地曲库除外，
+        // 它是刻意混入的，副标题会如实标注）。
+        val recommendedTracks = SonifyHomeRecommendationStore.tracks.filter { track ->
+            val builtIn = track.id.sourceId.builtIn
+            builtIn == source || builtIn == MusicSource.Local
+        }
+        val recommendationSubtitle = recommendedTracks
+            .mapNotNull { it.id.sourceId.builtIn?.displayName }
+            .distinct()
+            .takeIf { it.isNotEmpty() }
+            ?.joinToString("、", prefix = "来自")
+            ?: "来自${source.displayName}"
         val sections = buildList {
             if (recommendedTracks.isNotEmpty() || sonifyEntrances.isNotEmpty()) {
                 val queue = recommendedTracks.map { DiscoveryTrack.Provider(it) }
                 add(
                     SonifyHomeSection.Recommend(
                         title = "为你推荐",
-                        subtitle = "来自${source.displayName}",
+                        subtitle = recommendationSubtitle,
                         tracks = recommendedTracks,
                         entrances = sonifyEntrances,
                         onPlay = { clicked, _ ->
@@ -1392,7 +1603,7 @@ private fun MeloXHomeLayout(
             sections = sections,
             refreshing = refreshing,
             onRefresh = onRefresh,
-            error = error,
+            error = error?.let { "$it（下拉刷新重试）" },
             accountContent = { account?.let { HomeAccountButton(it) } },
         )
         return
@@ -1405,7 +1616,7 @@ private fun MeloXHomeLayout(
     val statusBarTop = rememberMeloXStableStatusBarHeight()
     PullToRefreshBox(isRefreshing = refreshing, onRefresh = onRefresh, modifier = Modifier.fillMaxSize()) {
         if (blocks == null) {
-            EmptyOrLoading(refreshing, error)
+            EmptyOrLoading(refreshing, error, onRetry = onRefresh)
         } else {
             LazyColumn(
                 state = exploreListState,
@@ -1452,7 +1663,7 @@ private fun MeloXHomeLayout(
                             text = stringResource(R.string.home_greeting),
                             modifier = Modifier.padding(horizontal = 20.dp),
                             style = MeloXTypography.headline,
-                            color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.58f),
+                            color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.68f),
                         )
                     }
                 }
@@ -1488,7 +1699,7 @@ private fun MeloXHomeLayout(
                                                     ?: MeloXCollectionDetailActivity.launchPodcast(context, podcast.id)
                                             },
                                     ) {
-                                        AsyncImage(
+                                        MeloXAsyncImage(
                                             podcast.artworkUrl,
                                             null,
                                             contentScale = ContentScale.Crop,
@@ -1507,10 +1718,34 @@ private fun MeloXHomeLayout(
                         }
                     }
                 }
-                if (blocks.isEmpty() && error == null) {
-                    item { Text("${source.displayName} 当前没有返回可展示内容", Modifier.padding(horizontal = 20.dp), color = MaterialTheme.colorScheme.onBackground.copy(alpha = .5f)) }
+                if (blocks.none { it !is HomeBlock.QuickActions } && error == null) {
+                    item {
+                        MeloXEmptyState(
+                            title = "暂无内容",
+                            body = "${source.displayName} 当前没有返回可展示内容",
+                            action = {
+                                MeloXGlassButton(
+                                    onClick = onRefresh,
+                                    style = MeloXGlassButtonStyle.Bordered,
+                                    contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp),
+                                ) { Text(stringResource(R.string.account_retry)) }
+                            },
+                        )
+                    }
                 }
-                error?.let { message -> item { Text(message, Modifier.padding(horizontal = 20.dp), color = MaterialTheme.colorScheme.error, fontSize = 13.sp) } }
+                error?.let { message ->
+                    item {
+                        Column(Modifier.padding(horizontal = 20.dp)) {
+                            Text(message, color = MaterialTheme.colorScheme.error, fontSize = 13.sp)
+                            MeloXGlassButton(
+                                onClick = onRefresh,
+                                modifier = Modifier.padding(top = 12.dp),
+                                style = MeloXGlassButtonStyle.Bordered,
+                                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp),
+                            ) { Text(stringResource(R.string.account_retry)) }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1524,7 +1759,7 @@ private fun HomeAccountButton(account: HomeAccountUi) {
             .size(42.dp)
             .meloXGlassSurface(
                 shape = CircleShape,
-                tint = MeloXSystemColors.Red.copy(alpha = 0.12f),
+                tint = com.lladlam.melox.ui.glass.MeloXBrandRed.copy(alpha = 0.12f),
                 surfaceColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.18f),
             )
             .semantics {
@@ -1538,11 +1773,11 @@ private fun HomeAccountButton(account: HomeAccountUi) {
             MeloXSymbolIcon(
                 MeloXSymbol.Person,
                 Modifier.size(25.dp),
-                MeloXSystemColors.Red,
-                MeloXSymbolVariant.Fill,
+                com.lladlam.melox.ui.glass.MeloXBrandRed,
+                MeloXSymbolVariant.Emphasized,
             )
         } else {
-            AsyncImage(
+            MeloXAsyncImage(
                 account.avatarUrl,
                 null,
                 contentScale = ContentScale.Crop,
@@ -1623,9 +1858,9 @@ private fun HomeQuickActionCard(
     Column(
         modifier = modifier.clickable(enabled = active == null) { perform(action.key) },
     ) {
-        Text(action.eyebrow.uppercase(), color = MaterialTheme.colorScheme.onBackground.copy(alpha = .55f), fontSize = 10.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(action.eyebrow.uppercase(), color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.68f), fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
         Text(action.title, modifier = Modifier.padding(top = 2.dp), fontSize = 17.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        Text(action.subtitle, modifier = Modifier.padding(top = 1.dp), color = MaterialTheme.colorScheme.onBackground.copy(alpha = .52f), fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(action.subtitle, modifier = Modifier.padding(top = 1.dp), color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.68f), fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         Box(
             Modifier
                 .fillMaxWidth()
@@ -1638,12 +1873,12 @@ private fun HomeQuickActionCard(
             MeloXSymbolIcon(
                 symbol = action.symbol,
                 modifier = Modifier.fillMaxSize(),
-                color = Color.White.copy(alpha = .24f),
+                color = Color.White.copy(alpha = 0.62f),
                 iconSize = 48.sp,
             )
             Text(action.title, modifier = Modifier.align(Alignment.BottomStart).padding(14.dp), color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
             if (active == action.key) {
-                CircularProgressIndicator(Modifier.size(40.dp), color = Color.White, strokeWidth = 3.dp)
+                MeloXLoadingIndicator(color = Color.White) // on gradient card art: white exception
             }
         }
     }
@@ -1670,13 +1905,20 @@ private fun NeteaseExploreDataScreen() {
             (item != "播客" || MeloXSettingsRuntime.podcastsEnabled)
     }
     var category by rememberSaveable { mutableStateOf(visibleCategories.first()) }
-    var collections by rememberRetainedPageState(category) { mutableStateOf<List<DiscoveryCollection>>(emptyList()) }
-    var refreshing by remember { mutableStateOf(false) }
-    var refreshGeneration by remember { mutableStateOf(0) }
-    var error by remember { mutableStateOf<String?>(null) }
-    var selectedCollection by rememberSaveable(stateSaver = DiscoveryCollectionSaver) { mutableStateOf<DiscoveryCollection?>(null) }
+    // retained feed 按账号隔离：换账号后旧账号的推荐不得继续展示/点播。
+    var resumeTick by remember { mutableStateOf(0) }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { resumeTick++ }
+    val accountKey = remember(resumeTick) {
+        NeteaseSessionStore.readCookie(context).hashCode().toString()
+    }
+    var collections by rememberRetainedPageState(accountKey, category) { mutableStateOf<List<DiscoveryCollection>>(emptyList()) }
+    var refreshing by remember(accountKey) { mutableStateOf(false) }
+    var refreshGeneration by remember(accountKey) { mutableStateOf(0) }
+    var error by remember(accountKey) { mutableStateOf<String?>(null) }
+    var lastAccountKey by remember { mutableStateOf(accountKey) }
+    var selectedCollection by rememberSaveable(accountKey, stateSaver = DiscoveryCollectionSaver) { mutableStateOf<DiscoveryCollection?>(null) }
     // 见 NeteaseHomeDataScreen：内容保留到退出过渡结束，返回时封面才能 morph 回卡片。
-    var overlayCollection by remember { mutableStateOf(selectedCollection) }
+    var overlayCollection by remember(accountKey) { mutableStateOf(selectedCollection) }
 
     fun refresh() {
         if (category == "播客") return
@@ -1695,20 +1937,27 @@ private fun NeteaseExploreDataScreen() {
                     cache.saveExplore(requested, it)
                 }
                 .onFailure {
-                    if (generation == refreshGeneration) error = it.message ?: "发现页加载失败"
+                    if (generation == refreshGeneration) error = it.meloXUserMessage("发现页加载失败")
                 }
             if (generation == refreshGeneration) refreshing = false
         }
     }
 
-    LaunchedEffect(category) {
+    LaunchedEffect(category, accountKey) {
         if (category == "播客") {
             refreshing = false
             return@LaunchedEffect
         }
         error = null
-        collections = cache.loadExplore(category).orEmpty().map { DiscoveryCollection.Netease(it) }
-        if (collections.isEmpty() || NeteaseLibraryCache.beginExploreColdStartRefresh(category, cache.cacheDir)) refresh()
+        // 磁盘缓存不分账号：刚换账号时跳过缓存直接拉新，避免旧账号推荐闪现。
+        val accountChanged = lastAccountKey != accountKey
+        lastAccountKey = accountKey
+        if (!accountChanged) {
+            collections = cache.loadExplore(category).orEmpty().map { DiscoveryCollection.Netease(it) }
+        }
+        if (accountChanged || collections.isEmpty() ||
+            NeteaseLibraryCache.beginExploreColdStartRefresh(category, cache.cacheDir)
+        ) refresh()
     }
 
     SharedTransitionLayout(Modifier.fillMaxSize()) {
@@ -1733,6 +1982,7 @@ private fun NeteaseExploreDataScreen() {
         }
         if (MeloXSettingsRuntime.pageAppearance == MeloXPageAppearance.Sonify) {
             SonifyExploreFeed(
+                accountKey = accountKey,
                 categories = visibleCategories.filterNot { it == "播客" },
                 load = { client.explorePlaylists(it) },
                 onCollection = {
@@ -1788,32 +2038,44 @@ private fun ProviderExploreDataScreen(source: MusicSource) {
     val scope = rememberCoroutineScope()
     val provider = remember(source) { MeloXMusicProviders.create(context).require(source) }
     val home = provider as? HomeFeedCapability
-    var feed by rememberRetainedPageState(source) { mutableStateOf<MusicHomeFeed?>(null) }
-    var category by rememberSaveable(source) { mutableStateOf("推荐歌单") }
-    var refreshing by remember(source) { mutableStateOf(false) }
-    var error by remember(source) { mutableStateOf<String?>(null) }
-    var selectedCollection by rememberRetainedPageState(source) { mutableStateOf<DiscoveryCollection?>(null) }
+    var resumeTick by remember { mutableStateOf(0) }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { resumeTick++ }
+    val accountKey = remember(source, resumeTick) { providerAccountKey(context, source) }
+    // fallback 内容是账号自己的歌单/收藏夹，分类名如实标注。
+    val playlistCategory = when {
+        home != null -> "推荐歌单"
+        source == MusicSource.Bilibili -> "收藏夹"
+        source == MusicSource.Local -> "本地歌单"
+        else -> "我的歌单"
+    }
+    var feed by rememberRetainedPageState(source, accountKey) { mutableStateOf<MusicHomeFeed?>(null) }
+    var category by rememberSaveable(source, accountKey) { mutableStateOf(playlistCategory) }
+    var refreshing by remember(source, accountKey) { mutableStateOf(false) }
+    var error by remember(source, accountKey) { mutableStateOf<String?>(null) }
+    var selectedCollection by rememberRetainedPageState(source, accountKey) { mutableStateOf<DiscoveryCollection?>(null) }
     // 内容与可见性分开持有（与网易云首页同款）：返回时只把 selectedCollection 置空，
     // overlayCollection 保留到退场过渡跑完，否则退场期间 content lambda 已取到 null，
     // 那个过渡在演一个空壳 ⇒「没有返回动画」。
-    var overlayCollection by remember(source) { mutableStateOf(selectedCollection) }
+    var overlayCollection by remember(source, accountKey) { mutableStateOf(selectedCollection) }
 
     fun refresh() {
-        if (refreshing || home == null) return
+        if (refreshing) return
         scope.launch {
             refreshing = true
             runCatching {
-                withContext(Dispatchers.IO) { home.homeFeed(playlistLimit = 40, newSongLimit = 0, rankingLimit = 30) }
+                withContext(Dispatchers.IO) {
+                    home?.homeFeed(playlistLimit = 40, newSongLimit = 30, rankingLimit = 30)
+                        ?: providerFallbackFeed(provider, source, playlistLimit = 40, trackLimit = 30, rankingLimit = 30)
+                }
             }.onSuccess {
                 feed = it
                 error = null
-                if (category == "推荐歌单" && it.recommendedPlaylists.isEmpty() && it.rankings.isNotEmpty()) category = "排行榜"
-            }.onFailure { error = it.message ?: "发现页加载失败" }
+            }.onFailure { error = it.meloXUserMessage("发现页加载失败") }
             refreshing = false
         }
     }
 
-    LaunchedEffect(source) { if (feed == null) refresh() }
+    LaunchedEffect(source, accountKey) { if (feed == null) refresh() }
 
     // 退场过渡跑完再释放歌单页内容（理由见 overlayCollection）。
     LaunchedEffect(selectedCollection) {
@@ -1824,12 +2086,24 @@ private fun ProviderExploreDataScreen(source: MusicSource) {
     }
 
     val categories = buildList {
-        add("推荐歌单")
+        if (feed == null || feed?.recommendedPlaylists?.isNotEmpty() == true) add(playlistCategory)
         if (feed?.rankings?.isNotEmpty() == true) add("排行榜")
+        if (feed?.newSongs?.isNotEmpty() == true) add("歌曲")
+        if (isEmpty()) add(playlistCategory)
+    }
+    // 当前分类在新数据里不存在时落到第一个有内容的分类，不停在空页。
+    LaunchedEffect(categories) {
+        if (category !in categories) category = categories.first()
     }
     val collections = when (category) {
         "排行榜" -> feed?.rankings.orEmpty().map { DiscoveryCollection.ProviderRanking(it) }
+        "歌曲" -> emptyList()
         else -> feed?.recommendedPlaylists.orEmpty().map { DiscoveryCollection.ProviderPlaylist(it) }
+    }
+    val tracks = if (category == "歌曲") {
+        feed?.newSongs.orEmpty().map { DiscoveryTrack.Provider(it) }
+    } else {
+        emptyList()
     }
 
     SharedTransitionLayout(Modifier.fillMaxSize()) {
@@ -1851,8 +2125,10 @@ private fun ProviderExploreDataScreen(source: MusicSource) {
             category = category,
             onCategory = { category = it },
             collections = collections,
+            tracks = tracks,
+            onTrack = { track -> playDiscoveryQueue(context, tracks, track) },
             refreshing = refreshing,
-            error = if (home == null) "${source.displayName} 暂未提供发现数据" else error,
+            error = error,
             onRefresh = ::refresh,
             showPodcast = false,
             onCollection = {
@@ -1890,6 +2166,9 @@ private fun MeloXExploreLayout(
     category: String,
     onCategory: (String) -> Unit,
     collections: List<DiscoveryCollection>,
+    // 「歌曲」分类（本地/Jellyfin 等曲库型服务）：与歌单网格共用折叠头部与下拉刷新。
+    tracks: List<DiscoveryTrack> = emptyList(),
+    onTrack: (DiscoveryTrack) -> Unit = {},
     refreshing: Boolean,
     error: String?,
     onRefresh: () -> Unit,
@@ -1969,8 +2248,26 @@ private fun MeloXExploreLayout(
                         )
                     },
                 ) {
-                    if (collections.isEmpty()) {
-                        EmptyOrLoading(refreshing, error)
+                    if (tracks.isNotEmpty()) {
+                        LazyVerticalGrid(
+                            state = gridState,
+                            columns = GridCells.Fixed(1),
+                            contentPadding = PaddingValues(
+                                start = 10.dp,
+                                end = 10.dp,
+                                top = EXPLORE_HEADER_EXPANDED,
+                                bottom = 146.dp,
+                            ),
+                        ) {
+                            gridItemsIndexed(
+                                tracks,
+                                key = { index, track -> "explore-track-$index-${track.key}" },
+                            ) { _, track ->
+                                SongRow(track) { onTrack(track) }
+                            }
+                        }
+                    } else if (collections.isEmpty()) {
+                        EmptyOrLoading(refreshing, error, onRetry = onRefresh)
                     } else {
                         CollectionGrid(
                             values = collections,
@@ -2106,7 +2403,7 @@ private fun SectionTitle(
     } else {
         Text(title, style = MeloXTypography.title2)
     }
-    Text(trailing, color = MaterialTheme.colorScheme.onBackground.copy(alpha = .42f), fontSize = 13.sp)
+    Text(trailing, color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.68f), fontSize = 13.sp)
 }
 
 /**
@@ -2315,7 +2612,7 @@ private fun HeroCollectionCard(
             .clip(MeloXShapes.largeCard)
             .clickable(onClick = onClick),
     ) {
-        AsyncImage(
+        MeloXAsyncImage(
             value.artworkUrl,
             null,
             contentScale = ContentScale.Crop,
@@ -2369,7 +2666,7 @@ private fun CollectionCard(
                 .fillMaxWidth()
                 .height(if (large) 228.dp else 174.dp),
         ) {
-            AsyncImage(
+            MeloXAsyncImage(
                 value.artworkUrl,
                 null,
                 contentScale = ContentScale.Crop,
@@ -2401,8 +2698,8 @@ private fun CollectionCard(
             if (MeloXSettingsRuntime.showPlaylistPlayCount && value.playCount > 0L) {
                 Text(
                     "${compactCount(value.playCount)} 次播放",
-                    color = MaterialTheme.colorScheme.onBackground.copy(alpha = .42f),
-                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.68f),
+                    fontSize = 12.sp,
                     lineHeight = 14.sp,
                     modifier = Modifier.padding(top = 3.dp),
                 )
@@ -2458,9 +2755,10 @@ private fun SongRow(
     contentColor: Color? = null,
     onClick: () -> Unit,
 ) {
-    val artworkShape = RoundedCornerShape(9.dp)
+    // Song-row cover: shared 52dp/8dp (hero 156dp / grid cards are not rows).
+    val artworkShape = RoundedCornerShape(MeloXRowCover.radius)
     val titleColor = contentColor ?: Color.Unspecified
-    val subtitleColor = (contentColor ?: MaterialTheme.colorScheme.onBackground).copy(alpha = .48f)
+    val subtitleColor = (contentColor ?: MaterialTheme.colorScheme.onBackground).copy(alpha = 0.62f)
     Row(
         Modifier
             .fillMaxWidth()
@@ -2471,10 +2769,10 @@ private fun SongRow(
     ) {
         Box(
             modifier = Modifier
-                .size(48.dp)
+                .size(MeloXRowCover.size)
                 .clip(artworkShape),
         ) {
-            AsyncImage(song.artworkUrl, null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+            MeloXAsyncImage(song.artworkUrl, null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
         }
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
@@ -2518,9 +2816,16 @@ private fun DiscoveryCollectionDetail(
         is DiscoveryCollection.ProviderRanking -> Unit
     }
     val context = LocalContext.current.applicationContext
-    var refreshVersion by rememberSaveable(collection.key) { mutableStateOf(0) }
-    var tracks by rememberRetainedPageState(collection.key, refreshVersion) { mutableStateOf<List<DiscoveryTrack>?>(null) }
-    var error by remember(collection.key) { mutableStateOf<String?>(null) }
+    var detailResumeTick by remember { mutableStateOf(0) }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { detailResumeTick++ }
+    val detailAccountKey = remember(collection.key, detailResumeTick) {
+        val rankingSource = (collection as? DiscoveryCollection.ProviderRanking)
+            ?.ranking?.id?.sourceId?.builtIn
+        rankingSource?.let { providerAccountKey(context, it) } ?: collection.key
+    }
+    var refreshVersion by rememberSaveable(collection.key, detailAccountKey) { mutableStateOf(0) }
+    var tracks by rememberRetainedPageState(collection.key, detailAccountKey, refreshVersion) { mutableStateOf<List<DiscoveryTrack>?>(null) }
+    var error by remember(collection.key, detailAccountKey) { mutableStateOf<String?>(null) }
     BackHandler(onBack = onBack)
 
     // ⚠ 2026-10-16：排行榜详情此前是「裸 LazyColumn」—— **整页没有任何背景**。
@@ -2535,7 +2840,7 @@ private fun DiscoveryCollectionDetail(
     }
     val foreground = if (palette.prefersDarkAppearance) Color.White else Color.Black
 
-    LaunchedEffect(collection.key, refreshVersion) {
+    LaunchedEffect(collection.key, detailAccountKey, refreshVersion) {
         if (tracks != null) return@LaunchedEffect
         tracks = null
         error = null
@@ -2551,7 +2856,7 @@ private fun DiscoveryCollectionDetail(
                 }.map { DiscoveryTrack.Provider(it) }
             }
         }.onSuccess { tracks = it }
-            .onFailure { error = it.message ?: "内容加载失败" }
+            .onFailure { error = it.meloXUserMessage("内容加载失败") }
     }
 
     tracks?.let { values ->
@@ -2610,14 +2915,14 @@ private fun DiscoveryCollectionDetail(
             item {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Box(Modifier.size(40.dp).clickable(onClick = onBack), contentAlignment = Alignment.Center) {
-                        MeloXActionIcon("‹", Modifier.size(22.dp), foreground)
+                        MeloXSymbolIcon(com.lladlam.melox.ui.glass.MeloXSymbol.ChevronLeft, Modifier.size(22.dp), foreground)
                     }
                     Text(collection.title, color = foreground, fontSize = 30.sp, lineHeight = 36.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
             item {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                    AsyncImage(
+                    MeloXAsyncImage(
                         collection.artworkUrl,
                         null,
                         contentScale = ContentScale.Crop,
@@ -2642,7 +2947,7 @@ private fun DiscoveryCollectionDetail(
                             Text(
                                 collection.creatorName,
                                 modifier = Modifier.padding(top = 7.dp),
-                                color = foreground.copy(alpha = .52f),
+                                color = foreground.copy(alpha = 0.68f),
                                 fontSize = 13.sp,
                             )
                         }
@@ -2651,7 +2956,7 @@ private fun DiscoveryCollectionDetail(
                 }
             }
             collection.description?.takeIf(String::isNotBlank)?.let { description ->
-                item { Text(description, color = foreground.copy(alpha = .55f), fontSize = 13.sp, lineHeight = 19.sp) }
+                item { Text(description, color = foreground.copy(alpha = 0.68f), fontSize = 13.sp, lineHeight = 19.sp) }
             }
             when {
                 error != null -> item {
@@ -2661,7 +2966,7 @@ private fun DiscoveryCollectionDetail(
 
                 else -> item {
                     Box(Modifier.fillMaxWidth().height(180.dp), contentAlignment = Alignment.Center) {
-                        CircularProgressIndicator(color = Accent)
+                        MeloXLoadingIndicator()
                     }
                 }
             }
@@ -2687,7 +2992,7 @@ private fun playDiscoveryQueue(
 }
 
 @Composable
-private fun EmptyOrLoading(loading: Boolean, error: String?) {
+private fun EmptyOrLoading(loading: Boolean, error: String?, onRetry: (() -> Unit)? = null) {
     // ⚠必须用「可滚动的」LazyColumn，不能是纯 Box：PullToRefreshBox 只能从子滚动容器的
     // overscroll 里拿到下拉手势，纯 Box 完全不可滚动 ⇒ 空态/失败态下拉彻底失效，用户
     // 连「拉一下重试」都做不到（看起来就是「下拉没反应」）。内容不足一屏时 LazyColumn
@@ -2698,8 +3003,22 @@ private fun EmptyOrLoading(loading: Boolean, error: String?) {
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         item {
-            if (loading) CircularProgressIndicator(color = Accent)
-            else Text(error ?: stringResource(R.string.melox_state_empty), color = MaterialTheme.colorScheme.onBackground.copy(alpha = .5f))
+            if (loading) {
+                MeloXLoadingIndicator()
+            } else {
+                MeloXEmptyState(
+                    title = error ?: stringResource(R.string.melox_state_empty),
+                    action = onRetry?.let { retry ->
+                        {
+                            MeloXGlassButton(
+                                onClick = retry,
+                                style = MeloXGlassButtonStyle.Bordered,
+                                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp),
+                            ) { Text(stringResource(R.string.account_retry)) }
+                        }
+                    },
+                )
+            }
         }
     }
 }

@@ -8,6 +8,9 @@ import java.util.zip.InflaterInputStream
 /** Hard cap on decompressed lyric text; generous for any real document. */
 private const val MAX_DECOMPRESSED_LYRIC_BYTES = 4 * 1024 * 1024
 
+/** Hard cap on base64 KRC input before decoding. */
+private const val MAX_ENCODED_LYRIC_CHARS = 8 * 1024 * 1024
+
 /** Decodes Kugou KRC and maps its relative word timing into MeloX lyric models. */
 object KugouKrcLyricsParser {
     private val xorKey = byteArrayOf(
@@ -18,7 +21,7 @@ object KugouKrcLyricsParser {
     private val wordTiming = Regex("<(\\d+),(\\d+),(?:\\d+)>")
 
     fun decodeBase64(value: String): String {
-        if (value.isBlank()) return ""
+        if (value.isBlank() || value.length > MAX_ENCODED_LYRIC_CHARS) return ""
         return runCatching {
             val encrypted = Base64.getDecoder().decode(value)
             if (encrypted.size <= 4) return@runCatching ""
@@ -82,6 +85,7 @@ object KugouKrcLyricsParser {
                 }
             }
         }.sortedBy(LyricLine::timeMs)
+            .map { it.shiftedBy(-NeteaseLyricParser.lrcOffsetMs(source)) }
 
         if (lines.isNotEmpty()) return LyricsDocument(
             lines, source = LyricSource.Kugou,

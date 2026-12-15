@@ -1,5 +1,7 @@
 package com.lladlam.melox.ui.song
 
+import com.lladlam.melox.ui.meloXUserMessage
+
 import androidx.compose.runtime.saveable.rememberSaveable
 import com.lladlam.melox.ui.state.rememberRetainedPageState
 
@@ -37,7 +39,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil3.compose.AsyncImage
 import com.lladlam.melox.core.account.NeteaseSessionStore
 import com.lladlam.melox.core.model.SearchSong
 import com.lladlam.melox.core.network.MeloXWikiSection
@@ -52,6 +53,7 @@ import com.lladlam.melox.ui.glass.MeloXGlassButtonStyle
 import com.lladlam.melox.ui.glass.MeloXGlassCard
 import com.lladlam.melox.ui.glass.MeloXPinnedListPage
 import com.lladlam.melox.ui.glass.MeloXShapes
+import com.lladlam.melox.ui.glass.MeloXAsyncImage
 import com.lladlam.melox.ui.theme.MeloXTheme
 
 class MeloXSongWikiActivity : ComponentActivity() {
@@ -139,7 +141,7 @@ private fun MeloXSongWikiScreen(song: SearchSong, onBack: () -> Unit) {
         error = null
         runCatching { client.songWiki(song.id) }
             .onSuccess { sections = it; loaded = true }
-            .onFailure { error = it.message ?: "歌曲百科加载失败" }
+            .onFailure { error = it.meloXUserMessage("歌曲百科加载失败") }
         loading = false
     }
 
@@ -151,7 +153,7 @@ private fun MeloXSongWikiScreen(song: SearchSong, onBack: () -> Unit) {
         item(key = "song") {
             MeloXGlassCard(Modifier.fillMaxWidth()) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    AsyncImage(
+                    MeloXAsyncImage(
                         model = song.artworkUrl,
                         contentDescription = null,
                         contentScale = ContentScale.Crop,

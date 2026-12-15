@@ -27,6 +27,9 @@ private const val MAX_DLNA_REQUEST_LINE_BYTES = 8 * 1024
 /** Maximum accepted size of a single DLNA header line (and their sum). */
 private const val MAX_DLNA_HEADER_BYTES = 16 * 1024
 
+/** Album-art proxy cap; covers are small, anything bigger is refused. */
+private const val MAX_ARTWORK_BYTES = 4L * 1024 * 1024
+
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 internal class DlnaHttpServer(
@@ -38,7 +41,13 @@ internal class DlnaHttpServer(
     private val path = "/cast/${UUID.randomUUID()}.${when (source.mimeType) {
         "audio/flac" -> "flac"; "audio/mp4" -> "m4a"; "audio/wav" -> "wav"; else -> "mp3"
     }}"
+    private val artworkPath = "/art/${UUID.randomUUID()}.jpg"
+    @Volatile private var baseUrl: String? = null
     private var job: Job? = null
+
+    /** Proxied album-art URL for DIDL metadata; never the raw artwork URL. */
+    fun artworkUrl(): String? =
+        if (source.artwork.isNullOrBlank()) null else baseUrl?.plus(artworkPath)
     @Volatile var requests = 0
         private set
     @Volatile var failure: String? = null
@@ -64,7 +73,8 @@ internal class DlnaHttpServer(
                 }
             }
         }
-        return "http://$local:${server.localPort}$path"
+        baseUrl = "http://$local:${server.localPort}"
+        return "$baseUrl$path"
     }
 
     private fun serve(socket: Socket) {
@@ -77,7 +87,10 @@ internal class DlnaHttpServer(
         }
         val first = requestLine.split(' ')
         val method = first.firstOrNull()
-        if (method !in listOf("GET", "HEAD") || first.getOrNull(1) != path) { error(socket, 404); return }
+        val requestPath = first.getOrNull(1)
+        if (method !in listOf("GET", "HEAD") ||
+            (requestPath != path && requestPath != artworkPath)
+        ) { error(socket, 404); return }
         val headers = mutableMapOf<String, String>()
         var length = 0
         while (true) {
@@ -92,6 +105,11 @@ internal class DlnaHttpServer(
             headers[line.substringBefore(':').lowercase()] = line.substringAfter(':').trim()
         }
         requests++
+        if (requestPath == artworkPath) {
+            serveArtwork(socket, method)
+            socket.getOutputStream().flush()
+            return
+        }
         if (source.uri.startsWith("http://") || source.uri.startsWith("https://")) {
             val request = Request.Builder().url(source.uri)
                 .apply {
@@ -139,6 +157,68 @@ internal class DlnaHttpServer(
             }
         }
         socket.getOutputStream().flush()
+    }
+
+    /**
+     * Serves album art through this UUID+IP-bound proxy so the renderer
+     * never receives the raw (possibly signed) artwork URL. Bounded:
+     * at most [MAX_ARTWORK_BYTES] are fetched and forwarded.
+     */
+    private fun serveArtwork(socket: Socket, method: String?) {
+        val artwork = source.artwork?.takeIf(String::isNotBlank)
+            ?: run { error(socket, 404); return }
+        try {
+            if (artwork.startsWith("http://") || artwork.startsWith("https://")) {
+                val request = Request.Builder().url(artwork)
+                    .header("Accept-Encoding", "identity")
+                    .build()
+                MeloXHttpClient.thirdPartyAndMedia.newCall(request).execute().use { upstream ->
+                    if (!upstream.isSuccessful) {
+                        error(socket, 502)
+                        return
+                    }
+                    val declared = upstream.header("Content-Length")?.toLongOrNull()
+                    if (declared != null && declared > MAX_ARTWORK_BYTES) {
+                        error(socket, 502)
+                        return
+                    }
+                    val bytes = readBounded(upstream.body.byteStream())
+                        ?: run { error(socket, 502); return }
+                    response(
+                        socket, 200,
+                        upstream.header("Content-Type") ?: "image/jpeg",
+                        mapOf("Content-Length" to bytes.size.toString()),
+                    )
+                    if (method != "HEAD") socket.getOutputStream().write(bytes)
+                }
+            } else {
+                val uri = Uri.parse(artwork)
+                val bytes = context.contentResolver.openInputStream(uri)
+                    ?.use { readBounded(it) }
+                    ?: run { error(socket, 502); return }
+                response(
+                    socket, 200, "image/jpeg",
+                    mapOf("Content-Length" to bytes.size.toString()),
+                )
+                if (method != "HEAD") socket.getOutputStream().write(bytes)
+            }
+        } catch (_: Exception) {
+            runCatching { error(socket, 502) }
+        }
+    }
+
+    private fun readBounded(input: java.io.InputStream): ByteArray? {
+        val output = java.io.ByteArrayOutputStream()
+        val buffer = ByteArray(32 * 1024)
+        var total = 0L
+        while (true) {
+            val read = input.read(buffer)
+            if (read < 0) break
+            total += read
+            if (total > MAX_ARTWORK_BYTES) return null
+            output.write(buffer, 0, read)
+        }
+        return output.toByteArray().takeIf { it.isNotEmpty() }
     }
 
     private fun error(socket: Socket, code: Int) = response(socket, code, "text/plain", mapOf("Content-Length" to "0"))

@@ -34,7 +34,6 @@ fun KuwoLoginScreen(
                 onLoggedIn()
             }
         },
-        onWebLogin = { /* 酷我音乐仅支持手机号登录 */ },
-        webFallbackEmphasis = false,
+        // 酷我音乐仅支持手机号登录：不传 onWebLogin，网页登录入口不渲染。
     )
 }

@@ -1,5 +1,7 @@
 package com.lladlam.melox.ui.player
 
+import com.lladlam.melox.ui.meloXUserMessage
+
 import android.os.SystemClock
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -31,6 +33,8 @@ internal data class AlternativeLyricsState(
     val loading: Boolean,
     val error: String?,
     val isUnsynchronized: Boolean = false,
+    /** Loaded successfully but the track has no sung lyrics. */
+    val instrumental: Boolean = false,
 )
 
 /**
@@ -56,19 +60,23 @@ internal fun rememberAlternativeLyrics(
         if (!active || mediaId.isNullOrBlank() || loadedRequestKey == requestKey) return@LaunchedEffect
         loading = true
         error = null
-        runCatching {
-            MeloXProviderLyricsLoader.load(context, state) { upgraded ->
+        try {
+            val loaded = MeloXProviderLyricsLoader.load(context, state) { upgraded ->
                 // AutoSync/AMLL may finish after the fast line-timed path; only
                 // accept it while this panel still shows the same track.
                 if (state.mediaId == mediaId && currentRequestKey.value == requestKey) document = upgraded
             }
+            document = loaded
+            loadedRequestKey = requestKey
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            // Never swallow cancellation: a stale load must not overwrite the
+            // new track's loading/error state.
+            throw cancelled
+        } catch (failure: Throwable) {
+            error = failure.meloXUserMessage("歌词加载失败")
+        } finally {
+            if (isActive) loading = false
         }
-            .onSuccess {
-                document = it
-                loadedRequestKey = requestKey
-            }
-            .onFailure { error = it.message ?: "歌词加载失败" }
-        loading = false
     }
     val rendered = remember(document, MeloXSettingsRuntime.lyricPseudoTimingEnabled) {
         if (MeloXSettingsRuntime.lyricPseudoTimingEnabled) document?.withPseudoTiming() else document
@@ -106,7 +114,12 @@ internal fun rememberAlternativeLyrics(
             kotlinx.coroutines.delay(waitMs)
         }
     }
-    return AlternativeLyricsState(lines, index, loading, error, rendered?.isUnsynchronized == true)
+    val instrumental = document != null && !loading && error == null &&
+        (lines.isEmpty() || lines.all { it.text.isBlank() } ||
+            lines.any { it.text.contains("纯音乐") || it.text.contains("Instrumental", ignoreCase = true) })
+    return AlternativeLyricsState(
+        lines, index, loading, error, rendered?.isUnsynchronized == true, instrumental,
+    )
 }
 
 internal fun lyricUiRequestKey(state: MeloXPlaybackUiState, automaticSelection: Boolean): String = buildString {
@@ -126,7 +139,10 @@ internal fun AlternativeLoading(state: AlternativeLyricsState) {
             CircularProgressIndicator(color = Color.White)
         }
         state.error != null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Text(state.error, color = MaterialTheme.colorScheme.error)
+            Text("歌词加载失败：${state.error}", color = MaterialTheme.colorScheme.error)
+        }
+        state.instrumental -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Text("纯音乐，请欣赏", color = Color.White.copy(alpha = .56f))
         }
         !state.loading && state.lines.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             Text("暂无歌词", color = Color.White.copy(alpha = .56f))

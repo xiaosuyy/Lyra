@@ -1,12 +1,14 @@
 package com.lladlam.melox.ui.account
 
+import com.lladlam.melox.ui.meloXUserMessage
+
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.Base64
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.*
-import androidx.compose.material3.CircularProgressIndicator
+import com.lladlam.melox.ui.glass.MeloXLoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
@@ -52,16 +54,30 @@ fun QishuiLoginScreen(onDismiss: () -> Unit, onLoggedIn: () -> Unit) {
         onDispose { lifecycle.removeObserver(observer) }
     }
     BackHandler(onBack = onDismiss)
-    LaunchedEffect(refresh, resumed) {
-        if (!resumed) return@LaunchedEffect
-        qr = null; error = null; status = loadingText
+    // Keyed on refresh only: returning from background must not rebuild an
+    // unexpired QR code the user may already have scanned.
+    LaunchedEffect(refresh) {
+        if (refresh > 0 || qr == null) {
+            qr = null; error = null; status = loadingText
+        }
         try {
-            val created = api.createQr()
-            qr = created
+            val created = qr ?: api.createQr().also { qr = it }
             status = context.getString(R.string.qishui_qr_scan_instruction)
+            var consecutiveFailures = 0
             repeat(100) {
                 delay(2_000)
-                val state = api.pollQr(created.token)
+                // A single poll failure (network blip) retries instead of
+                // killing the whole login; only sustained failure errors.
+                val state = try {
+                    api.pollQr(created.token).also { consecutiveFailures = 0 }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    consecutiveFailures++
+                    if (consecutiveFailures >= 5) throw failure
+                    status = "网络不稳定，正在重试…"
+                    return@repeat
+                }
                 if (state.sessionId.isNotBlank()) {
                     val temporary = QishuiSessionStore.read(context).copy(
                         sessionId = state.sessionId,
@@ -76,6 +92,7 @@ fun QishuiLoginScreen(onDismiss: () -> Unit, onLoggedIn: () -> Unit) {
                 when (state.status.lowercase()) {
                     "expired", "cancelled", "canceled", "refused" -> {
                         status = context.getString(R.string.qishui_qr_expired)
+                        qr = null
                         return@LaunchedEffect
                     }
                     "scanned", "scaned" -> status = context.getString(R.string.qishui_qr_scanned)
@@ -83,10 +100,12 @@ fun QishuiLoginScreen(onDismiss: () -> Unit, onLoggedIn: () -> Unit) {
                 }
             }
             status = context.getString(R.string.qishui_qr_timeout)
+            qr = null
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
-            error = failure.message ?: context.getString(R.string.qishui_login_failed)
+            error = failure.meloXUserMessage(context.getString(R.string.qishui_login_failed))
+            qr = null
         }
     }
     val bitmap = remember(qr) { qr?.let { value ->
@@ -110,10 +129,10 @@ fun QishuiLoginScreen(onDismiss: () -> Unit, onLoggedIn: () -> Unit) {
                 verticalArrangement = Arrangement.spacedBy(18.dp)) {
                 Text(stringResource(R.string.qishui_account_title), style = MaterialTheme.typography.titleLarge)
                 if (bitmap != null) Image(bitmap.asImageBitmap(), stringResource(R.string.qishui_qr_content_description), Modifier.size(240.dp))
-                else if (error == null && qr == null) CircularProgressIndicator()
+                else if (error == null && qr == null) MeloXLoadingIndicator()
                 Text(error ?: status, color = MaterialTheme.colorScheme.onSurface.copy(alpha = .72f))
                 Text(stringResource(R.string.qishui_qr_hint),
-                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurface.copy(alpha = .52f))
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.68f))
                 MeloXGlassButton(onClick = { refresh++ }, style = MeloXGlassButtonStyle.BorderedProminent) { Text(stringResource(R.string.qishui_refresh_qr)) }
                 MeloXLegalLinks()
             }

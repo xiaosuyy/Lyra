@@ -109,7 +109,7 @@ internal object AutoSyncCoordinator {
                 return@forEachIndexed
             }
             when (val language = AutoSyncText.detectLineLanguage(line.text)) {
-                AutoSyncLineLanguage.Unknown -> Log.i(TAG, "line $index skipped: no usable language in \"${line.text.take(24)}\"")
+                AutoSyncLineLanguage.Unknown -> Log.d(TAG, "line $index skipped: no usable language")
                 else -> plan += index to language
             }
         }
@@ -139,7 +139,7 @@ internal object AutoSyncCoordinator {
             }
             .getOrNull()
         if (audioFile == null || !audioFile.isFile || audioFile.length() == 0L) {
-            Log.i(TAG, "no cached audio available for alignment (${audioFile?.absolutePath ?: "null"})")
+            Log.d(TAG, "no cached audio available for alignment")
             return null
         }
         Log.i(

@@ -1,5 +1,7 @@
 package com.lladlam.melox.ui.provider
 
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.height
@@ -8,6 +10,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
@@ -23,8 +27,8 @@ import kotlinx.coroutines.launch
 @Composable
 internal fun YouTubeAccountControls(onRelogin: () -> Unit) {
     val context = LocalContext.current
-    val revision by YouTubeSessionStore.revision.collectAsState()
-    val expired by YouTubeSessionStore.expired.collectAsState()
+    val revision by YouTubeSessionStore.revision.collectAsStateWithLifecycle()
+    val expired by YouTubeSessionStore.expired.collectAsStateWithLifecycle()
     val session = remember(revision) { YouTubeSessionStore.read(context) }
     val scope = rememberCoroutineScope()
     var showChannels by remember { mutableStateOf(false) }
@@ -61,21 +65,28 @@ internal fun YouTubeAccountControls(onRelogin: () -> Unit) {
             onClick = onRelogin,
         )
     }
-    if (showChannels) {
-        MeloXGlassDialog(visible = true, onDismiss = { if (!busy) showChannels = false }) {
-            Text(stringResource(R.string.youtube_channel), style = MaterialTheme.typography.titleLarge)
-            Spacer(Modifier.height(12.dp))
-            Column(Modifier.height(320.dp).verticalScroll(rememberScrollState())) {
-                if (busy) Text(stringResource(R.string.youtube_channels_loading))
+    MeloXGlassDialog(
+        visible = showChannels,
+        onDismiss = { showChannels = false },
+        busy = busy,
+    ) {
+        MeloXGlassDialogScaffold(
+            title = stringResource(R.string.youtube_channel),
+            confirmText = stringResource(R.string.action_done),
+            busy = busy,
+            onConfirm = { showChannels = false },
+        ) {
+            Column {
+                if (busy) MeloXLoadingIndicator(Modifier.padding(vertical = 24.dp).align(androidx.compose.ui.Alignment.CenterHorizontally))
                 error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-                if (!busy && error == null && channels.isEmpty()) Text(stringResource(R.string.youtube_channels_empty))
+                if (!busy && error == null && channels.isEmpty()) MeloXEmptyState(title = stringResource(R.string.youtube_channels_empty))
                 channels.forEach { channel ->
                     val selected = if (session.pageId.isNotBlank()) channel.pageId == session.pageId
                         else channel.selected
                     MeloXIosListRow(
                         title = channel.name,
                         subtitle = channel.handle,
-                        detail = if (selected) "✓" else null,
+                        trailing = if (selected) { { MeloXSymbolIcon(MeloXSymbol.Check, Modifier.size(21.dp), MeloXBrandRed) } } else null,
                         onClick = if (busy) null else ({
                             busy = true
                             error = null
@@ -91,9 +102,6 @@ internal fun YouTubeAccountControls(onRelogin: () -> Unit) {
                         }),
                     )
                 }
-            }
-            MeloXGlassButton(onClick = { if (!busy) showChannels = false }) {
-                Text(stringResource(R.string.action_done))
             }
         }
     }

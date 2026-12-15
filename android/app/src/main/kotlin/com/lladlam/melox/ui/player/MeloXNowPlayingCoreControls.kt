@@ -35,6 +35,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -97,6 +98,7 @@ import com.lladlam.melox.core.music.model.AudioQualityTier
 import com.lladlam.melox.core.music.model.MusicSource
 import com.lladlam.melox.playback.PlaybackTrackIdentity
 import com.lladlam.melox.playback.CrossProviderPlaybackRuntime
+import com.lladlam.melox.playback.PlaybackResolutionNotice
 import com.lladlam.melox.playback.ProviderPlaybackQualityRuntime
 import com.lladlam.melox.ui.glass.meloXLiquidButton
 import com.lladlam.melox.ui.glass.MeloXPlaybackModeGlyph
@@ -495,11 +497,11 @@ private fun SceneQualityChip(
     LaunchedEffect(state.mediaId) {
         while (true) {
             selected = MusicQualityRuntime.selected
+            providerActual = ProviderPlaybackQualityRuntime.actualFor(identity)
             if (identity?.sourceId?.builtIn == MusicSource.Netease) {
                 neteaseActual = MusicQualityRuntime.actualFor(neteaseSongId)
                 fallbackSource = CrossProviderPlaybackRuntime.sourceFor(neteaseSongId)
             } else {
-                providerActual = ProviderPlaybackQualityRuntime.actualFor(identity)
                 fallbackSource = null
             }
             // Quality changes are user-driven and infrequent; polling at frame-
@@ -508,11 +510,23 @@ private fun SceneQualityChip(
         }
     }
 
+    // Resolver notice for this exact track wins over runtime bridges;
+    // unknown actual shows 未知, never the selected/requested tier.
+    val notice by PlaybackResolutionNotice.state.collectAsStateWithLifecycle()
+    val trackNotice = notice?.takeIf { info ->
+        identity != null && info.trackKey ==
+            "${identity.sourceId.builtIn?.storageValue ?: identity.sourceId.value}:${identity.value}"
+    }
     val qualityTitle = when {
         downloadedQuality != null -> downloadedQuality.title
-        identity?.sourceId?.builtIn == MusicSource.Netease -> (neteaseActual ?: selected).title
+        trackNotice?.isPreview == true -> "试听"
+        trackNotice != null -> trackNotice.actualQuality?.sceneTitle()
+            ?: neteaseActual?.title?.takeIf { trackNotice.sourceLabel == "netease" }
+            ?: "未知"
+        identity?.sourceId?.builtIn == MusicSource.Netease ->
+            neteaseActual?.title ?: providerActual?.sceneTitle() ?: "未知"
         providerActual != null -> providerActual!!.sceneTitle()
-        else -> selected.title
+        else -> "未知"
     }
     val displayTitle = fallbackSource?.let { "${it.displayName} · $qualityTitle" } ?: qualityTitle
     val interaction = remember { MutableInteractionSource() }
@@ -2551,7 +2565,7 @@ private fun SceneCupertinoGlyph(
             modifier = modifier,
             color = color,
             variant = if (kind == SceneGlyphKind.Play || kind == SceneGlyphKind.Pause) {
-                com.lladlam.melox.ui.glass.MeloXSymbolVariant.Fill
+                com.lladlam.melox.ui.glass.MeloXSymbolVariant.Emphasized
             } else {
                 com.lladlam.melox.ui.glass.MeloXSymbolVariant.Regular
             },

@@ -1,7 +1,6 @@
 package com.lladlam.melox.ui.glass
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -17,15 +16,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
+import androidx.compose.ui.res.stringResource
+import com.lladlam.melox.R
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -48,7 +46,7 @@ fun MeloXGlassSlider(
     Column(modifier.fillMaxWidth()) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text(title, style = MeloXTypography.subheadline.inheritAmbientFamily())
-            Text(valueLabel(value), style = MeloXTypography.subheadline.inheritAmbientFamily(), color = MaterialTheme.colorScheme.onSurface.copy(alpha = .55f))
+            Text(valueLabel(value), style = MeloXTypography.subheadline.inheritAmbientFamily(), color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.68f))
         }
         MeloXLiquidSlider(
             value = value,
@@ -74,18 +72,18 @@ fun MeloXGlassStepper(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(title, modifier = Modifier.weight(1f), style = MeloXTypography.body.inheritAmbientFamily())
-        Text(value.toString(), modifier = Modifier.width(38.dp), color = MaterialTheme.colorScheme.onSurface.copy(alpha = .58f))
+        Text(value.toString(), modifier = Modifier.width(38.dp), color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.68f))
         MeloXGlassIconButton(
             symbol = MeloXSymbol.Xmark,
             enabled = value > range.first,
-            contentDescription = "减少$title",
+            contentDescription = stringResource(R.string.a11y_decrease_value, title),
             onClick = { onValueChange((value - 1).coerceIn(range)) },
         )
         Spacer(Modifier.width(6.dp))
         MeloXGlassIconButton(
             symbol = MeloXSymbol.Plus,
             enabled = value < range.last,
-            contentDescription = "增加$title",
+            contentDescription = stringResource(R.string.a11y_increase_value, title),
             onClick = { onValueChange((value + 1).coerceIn(range)) },
         )
     }
@@ -97,7 +95,7 @@ fun MeloXBottomSearchToolbar(
     onValueChange: (String) -> Unit,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
-    placeholder: String = "搜索",
+    placeholder: String? = null,
 ) {
     Row(
         modifier = modifier
@@ -113,76 +111,9 @@ fun MeloXBottomSearchToolbar(
             value = value,
             onValueChange = onValueChange,
             modifier = Modifier.weight(1f),
-            placeholder = { Text(placeholder, color = MaterialTheme.colorScheme.onSurface.copy(alpha = .42f)) },
+            placeholder = { Text(placeholder ?: stringResource(R.string.search_content_description), color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.68f)) },
         )
-        MeloXGlassIconButton(MeloXSymbol.Xmark, onClose, contentDescription = "关闭搜索")
-    }
-}
-
-data class MeloXContextAction(
-    val title: String,
-    val symbol: MeloXSymbol,
-    val destructive: Boolean = false,
-    val onClick: () -> Unit,
-)
-
-@Composable
-fun MeloXGlassContextMenu(
-    expanded: Boolean,
-    onDismiss: () -> Unit,
-    actions: List<MeloXContextAction>,
-    anchor: @Composable () -> Unit,
-) {
-    Box {
-        anchor()
-        DropdownMenu(
-            expanded = expanded,
-            onDismissRequest = onDismiss,
-            modifier = Modifier.meloXGlassSurface(
-                shape = MeloXShapes.compact,
-                material = MeloXGlassMaterial.Regular,
-                tint = Color.Transparent,
-                surfaceColor = meloXGlassMenuSurfaceColor(),
-                spec = MeloXFrostedGlassSpec,
-            )
-                .clip(MeloXShapes.compact)
-                .border(0.5.dp, meloXGlassPopupRimColor(), MeloXShapes.compact),
-            containerColor = Color.Transparent,
-            tonalElevation = 0.dp,
-            shadowElevation = 0.dp,
-        ) {
-            actions.forEach { action ->
-                DropdownMenuItem(
-                    text = { Text(action.title, color = if (action.destructive) MeloXSystemColors.Red else MaterialTheme.colorScheme.onSurface) },
-                    leadingIcon = { MeloXSymbolIcon(action.symbol, Modifier.size(21.dp), if (action.destructive) MeloXSystemColors.Red else MaterialTheme.colorScheme.onSurface) },
-                    onClick = { onDismiss(); action.onClick() },
-                )
-            }
-        }
-    }
-}
-
-@Composable
-fun MeloXGlassActionSheet(
-    visible: Boolean,
-    title: String,
-    actions: List<MeloXContextAction>,
-    onDismiss: () -> Unit,
-) {
-    MeloXGlassSheet(visible = visible, onDismiss = onDismiss) {
-        Text(title, modifier = Modifier.padding(horizontal = 18.dp, vertical = 12.dp), style = MeloXTypography.title2.inheritAmbientFamily())
-        actions.forEach { action ->
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .clickable(role = Role.Button) { onDismiss(); action.onClick() }
-                    .padding(horizontal = 18.dp, vertical = 14.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                MeloXSymbolIcon(action.symbol, Modifier.size(23.dp), if (action.destructive) MeloXSystemColors.Red else MaterialTheme.colorScheme.onSurface)
-                Text(action.title, modifier = Modifier.padding(start = 12.dp), color = if (action.destructive) MeloXSystemColors.Red else MaterialTheme.colorScheme.onSurface)
-            }
-        }
+        MeloXGlassIconButton(MeloXSymbol.Xmark, onClose, contentDescription = stringResource(R.string.a11y_close_search))
     }
 }
 
@@ -199,12 +130,12 @@ fun MeloXGlassAlert(
 ) {
     MeloXGlassDialog(visible = visible, onDismiss = onDismiss) {
         Text(title, style = MeloXTypography.title2.inheritAmbientFamily(), fontWeight = FontWeight.Bold)
-        Text(message, modifier = Modifier.padding(top = 6.dp), color = MaterialTheme.colorScheme.onSurface.copy(alpha = .58f))
+        Text(message, modifier = Modifier.padding(top = 6.dp), color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.68f))
         if (fieldValue != null && onFieldValueChange != null) {
             MeloXGlassTextField(fieldValue, onFieldValueChange, Modifier.fillMaxWidth().padding(top = 14.dp))
         }
         Row(Modifier.fillMaxWidth().padding(top = 16.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            MeloXGlassButton(onDismiss, Modifier.weight(1f), contentPadding = PaddingValues(vertical = 11.dp)) { Text("取消") }
+            MeloXGlassButton(onDismiss, Modifier.weight(1f), contentPadding = PaddingValues(vertical = 11.dp)) { Text(stringResource(R.string.action_cancel)) }
             MeloXGlassButton(onConfirm, Modifier.weight(1f), style = MeloXGlassButtonStyle.BorderedProminent, contentPadding = PaddingValues(vertical = 11.dp)) { Text(confirmTitle) }
         }
     }
@@ -231,16 +162,21 @@ fun MeloXGlassColorPicker(
     Row(modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         colors.forEachIndexed { index, color ->
             val selected = color == selectedColor
+            val colorLabel = androidx.compose.ui.res.stringResource(
+                com.lladlam.melox.R.string.glass_color_option,
+                index + 1,
+            )
             Box(
                 Modifier
-                    .size(if (selected) 38.dp else 34.dp)
-                    .background(color, CircleShape)
+                    .size(44.dp)
                     .semantics {
                         role = Role.RadioButton
                         this.selected = selected
-                        contentDescription = "颜色 ${index + 1}"
+                        contentDescription = colorLabel
                     }
-                    .clickable { onColorSelected(color) },
+                    .clickable(role = Role.RadioButton) { onColorSelected(color) }
+                    .padding(if (selected) 3.dp else 5.dp)
+                    .background(color, CircleShape),
             )
         }
     }

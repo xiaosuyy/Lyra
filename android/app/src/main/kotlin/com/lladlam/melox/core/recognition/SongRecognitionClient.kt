@@ -2,6 +2,9 @@ package com.lladlam.melox.core.recognition
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.Intent
+import android.net.Uri as AndroidUri
+import android.provider.Settings
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
@@ -17,11 +20,16 @@ import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -40,15 +48,50 @@ class SongRecognitionClient(
 ) : AutoCloseable {
     private val fingerprintRuntime = FingerprintRuntime(context.applicationContext)
 
-    companion object {
-        const val SampleRate = 8_000
-    }
-
     suspend fun recognize(durationSeconds: Int): List<SongRecognitionResult> {
         require(durationSeconds in 3..15)
         val samples = capture(durationSeconds)
         val fingerprint = fingerprintRuntime.generate(samples)
         return match(fingerprint, durationSeconds)
+    }
+
+    /**
+     * Continuous recognition: repeats [recognize] until the calling coroutine
+     * is cancelled, invoking [onResults] after each round. This replaces the
+     * old dead `duration == 0` UI branch; the panel only needs to launch it in
+     * a job and cancel that job to stop (cancellation stops recording promptly).
+     */
+    suspend fun recognizeContinuous(
+        durationSeconds: Int = 6,
+        pauseBetweenRoundsMs: Long = 1_000L,
+        onResults: (List<SongRecognitionResult>) -> Unit,
+        onError: (Throwable) -> Unit = {},
+    ) {
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            try {
+                onResults(recognize(durationSeconds))
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                onError(error)
+            }
+            delay(pauseBetweenRoundsMs)
+        }
+    }
+
+    companion object {
+        /** Intent for the system app-settings page (mic permission recovery). */
+        fun appSettingsIntent(context: Context): Intent =
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                .setData(AndroidUri.fromParts("package", context.packageName, null))
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+
+        const val SampleRate = 8_000
+
+        /** Plain-text share payload for a recognition result. */
+        fun shareText(result: SongRecognitionResult): String =
+            "${result.song.name} - ${result.song.artists}\nhttps://music.163.com/song?id=${result.song.id}"
     }
 
     suspend fun recognizeLocal(uri: Uri, durationMs: Long, segmentStartMs: Long? = null): List<SongRecognitionResult> =
@@ -124,9 +167,15 @@ class SongRecognitionClient(
         try {
             recorder.startRecording()
             while (offset < target) {
-                val count = recorder.read(pcm, offset, minOf(2_048, target - offset), AudioRecord.READ_BLOCKING)
+                // Non-blocking reads + cancellation checks so "stop" stops the
+                // microphone immediately instead of after the full duration.
+                currentCoroutineContext().ensureActive()
+                val count = recorder.read(pcm, offset, minOf(2_048, target - offset), AudioRecord.READ_NON_BLOCKING)
                 if (count < 0) throw IOException("录音读取失败：$count")
-                if (count == 0) continue
+                if (count == 0) {
+                    delay(20)
+                    continue
+                }
                 offset += count
             }
         } finally {
@@ -140,37 +189,80 @@ class SongRecognitionClient(
     private suspend fun match(fingerprint: String, durationSeconds: Int): List<SongRecognitionResult> =
         withContext(Dispatchers.IO) {
             if (fingerprint.isBlank()) throw IOException("音频指纹为空")
-            val url = "https://interface.music.163.com/api/music/audio/match".toHttpUrl()
-                .newBuilder()
-                .addQueryParameter("sessionId", "0123456789abcdef")
-                .addQueryParameter("algorithmCode", "shazam_v2")
-                .addQueryParameter("duration", durationSeconds.toString())
-                .addQueryParameter("rawdata", fingerprint)
-                .addQueryParameter("times", "1")
-                .addQueryParameter("decrypt", "1")
-                .build()
-            val request = Request.Builder()
-                .url(url)
+            // The fingerprint is derived from microphone/ambient audio, so it
+            // must not travel in a GET query string (URLs land in server and
+            // proxy logs). Send it as a POST form body; only if the endpoint
+            // rejects the method outright (404/405 = POST not supported) fall
+            // back to the legacy GET form so recognition keeps working.
+            // NOTE: POST acceptance is unverified on-device; the fallback
+            // is the safety net. It also fires when POST returns HTTP 200
+            // with an error code in the body (the endpoint rejecting the
+            // form), not only on 404/405.
+            val params = listOf(
+                "sessionId" to java.util.UUID.randomUUID().toString().replace("-", ""),
+                "algorithmCode" to "shazam_v2",
+                "duration" to durationSeconds.toString(),
+                "rawdata" to fingerprint,
+                "times" to "1",
+                "decrypt" to "1",
+            )
+            val endpoint = "https://interface.music.163.com/api/music/audio/match"
+            val postRequest = Request.Builder()
+                .url(endpoint)
                 .header("User-Agent", "Mozilla/5.0 (Linux; Android) MeloX/1.0")
-                .get()
+                .post(
+                    okhttp3.FormBody.Builder()
+                        .apply { params.forEach { (name, value) -> add(name, value) } }
+                        .build(),
+                )
                 .build()
-            httpClient.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) throw IOException("听歌识曲请求失败：HTTP ${response.code}")
-                val root = JSONObject(response.body.string())
-                if (root.optInt("code", 200) != 200) {
-                    throw IOException(root.optString("message").ifBlank { "网易云听歌识曲服务返回错误" })
-                }
-                val candidates = root.optJSONObject("data")?.optJSONArray("result") ?: JSONArray()
-                buildList {
-                    val seen = mutableSetOf<Long>()
-                    for (index in 0 until candidates.length()) {
-                        val candidate = candidates.optJSONObject(index) ?: continue
-                        val song = parseSong(candidate.optJSONObject("song")) ?: continue
-                        if (!seen.add(song.id)) continue
-                        add(SongRecognitionResult(song, candidate.optLong("startTime", 0L).coerceAtLeast(0L)))
-                    }
+            var (httpCode, bodyText) = executeMatch(postRequest)
+            val postRejected = httpCode == 404 || httpCode == 405 ||
+                (httpCode in 200..299 && matchErrorCode(bodyText) != null)
+            if (postRejected) {
+                val getUrl = endpoint.toHttpUrl().newBuilder()
+                    .apply { params.forEach { (name, value) -> addQueryParameter(name, value) } }
+                    .build()
+                val getRequest = Request.Builder()
+                    .url(getUrl)
+                    .header("User-Agent", "Mozilla/5.0 (Linux; Android) MeloX/1.0")
+                    .get()
+                    .build()
+                val fallback = executeMatch(getRequest)
+                httpCode = fallback.first
+                bodyText = fallback.second
+            }
+            if (httpCode !in 200..299) throw IOException("听歌识曲请求失败：HTTP $httpCode")
+            val root = JSONObject(bodyText)
+            if (root.optInt("code", 200) != 200) {
+                throw IOException(root.optString("message").ifBlank { "网易云听歌识曲服务返回错误" })
+            }
+            val candidates = root.optJSONObject("data")?.optJSONArray("result") ?: JSONArray()
+            buildList {
+                val seen = mutableSetOf<Long>()
+                for (index in 0 until candidates.length()) {
+                    val candidate = candidates.optJSONObject(index) ?: continue
+                    val song = parseSong(candidate.optJSONObject("song")) ?: continue
+                    if (!seen.add(song.id)) continue
+                    add(SongRecognitionResult(song, candidate.optLong("startTime", 0L).coerceAtLeast(0L)))
                 }
             }
+        }
+
+    /**
+     * Non-200 `code` in a match response body, or null when the body is a
+     * success payload. Unparseable bodies count as rejection (the POST
+     * form was not understood), so the GET fallback still gets a chance.
+     */
+    private fun matchErrorCode(bodyText: String): Int? {
+        val root = runCatching { JSONObject(bodyText) }.getOrNull() ?: return -1
+        val code = root.optInt("code", 200)
+        return if (code == 200) null else code
+    }
+
+    private fun executeMatch(request: Request): Pair<Int, String> =
+        httpClient.newCall(request).execute().use { response ->
+            response.code to response.body.string()
         }
 
     private fun parseSong(value: JSONObject?): SearchSong? {
@@ -209,6 +301,30 @@ private class FingerprintRuntime(private val context: Context) {
 
     @SuppressLint("SetJavaScriptEnabled", "AddJavascriptInterface")
     suspend fun generate(samples: FloatArray): String = generationMutex.withLock {
+        // Hard timeout: a JS runtime that never calls back must not hold the
+        // mutex (and block every later recognition) forever. On timeout the
+        // WebView is destroyed and rebuilt on the next attempt.
+        val result = withTimeoutOrNull(FINGERPRINT_TIMEOUT_MS) {
+            generateOnce(samples)
+        }
+        if (result == null) {
+            destroyWebView()
+            throw IOException("音频指纹生成超时，请重试")
+        }
+        result
+    }
+
+    private fun destroyWebView() {
+        val view = webView ?: return
+        webView = null
+        view.post {
+            view.stopLoading()
+            view.removeJavascriptInterface("MeloXNative")
+            view.destroy()
+        }
+    }
+
+    private suspend fun generateOnce(samples: FloatArray): String =
         withContext(Dispatchers.Main) {
             val bytes = ByteBuffer.allocate(samples.size * 4).order(ByteOrder.LITTLE_ENDIAN)
             samples.forEach(bytes::putFloat)
@@ -262,15 +378,10 @@ private class FingerprintRuntime(private val context: Context) {
                 runtimeView.loadUrl("file:///android_asset/AudioFingerprint/runtime.html")
             }
         }
-    }
 
-    fun close() {
-        val runtimeView = webView ?: return
-        webView = null
-        runtimeView.post {
-            runtimeView.stopLoading()
-            runtimeView.removeJavascriptInterface("MeloXNative")
-            runtimeView.destroy()
-        }
+    fun close() = destroyWebView()
+
+    private companion object {
+        const val FINGERPRINT_TIMEOUT_MS = 20_000L
     }
 }

@@ -12,6 +12,8 @@ import java.security.SecureRandom
 import java.util.Base64
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.FormBody
 import okhttp3.OkHttpClient
@@ -117,7 +119,26 @@ class SpotifyOAuth(
         }
     }
 
-    suspend fun refresh(session: SpotifySession): SpotifySession = withContext(Dispatchers.IO) {
+    /**
+     * Single-flight across every SpotifyOAuth instance (provider, API
+     * client, playback refresher): concurrent refreshes of the same
+     * session share one token request; a caller whose session was
+     * already refreshed (or replaced by a new login) gets the stored
+     * session instead of burning the rotated refresh token again.
+     */
+    suspend fun refresh(session: SpotifySession): SpotifySession =
+        RefreshMutex.withLock {
+            val current = SpotifySessionStore.read(context)
+            if (current != session &&
+                (current.refreshToken != session.refreshToken ||
+                    !current.needsRefresh())) {
+                return@withLock current
+            }
+            refreshLocked(session)
+        }
+
+    private suspend fun refreshLocked(session: SpotifySession): SpotifySession =
+        withContext(Dispatchers.IO) {
         if (session.refreshToken.isBlank()) throw IOException("Spotify 登录已过期，请重新登录")
         val token = requestToken(
             FormBody.Builder()
@@ -154,6 +175,8 @@ class SpotifyOAuth(
     }
 
     companion object {
+        private val RefreshMutex = Mutex()
+
         /** Port registered for librespot's keymaster client. Spotify matches it literally. */
         const val RedirectPort = 5588
         const val RedirectUri = "http://127.0.0.1:$RedirectPort/login"

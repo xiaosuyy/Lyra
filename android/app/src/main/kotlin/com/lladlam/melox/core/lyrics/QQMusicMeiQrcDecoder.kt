@@ -7,6 +7,9 @@ import java.util.zip.InflaterInputStream
 /** Hard cap on decompressed lyric text; generous for any real document. */
 private const val MAX_DECOMPRESSED_LYRIC_BYTES = 4 * 1024 * 1024
 
+/** Hard cap on encrypted QRC hex input (2 chars per byte). */
+private const val MAX_ENCRYPTED_HEX_CHARS = 8 * 1024 * 1024
+
 object QQMusicMeiQrcDecoder {
     enum class DESMode {
         DES_ENCRYPT,
@@ -455,18 +458,21 @@ object QQMusicMeiQrcDecoder {
     private val KEY2 = "123ZXC!@#)(*$%^&".toByteArray()
     private val KEY3 = "!@#)(*$%^&abcDEF".toByteArray()
 
-    private fun funcDes(buff: ByteArray, key: ByteArray, length: Int): ByteArray {
+    private fun funcDes(buff: ByteArray, key: ByteArray, length: Int): ByteArray =
+        desPass(buff, key, length, DESMode.DES_ENCRYPT)
+
+    private fun desPass(buff: ByteArray, key: ByteArray, length: Int, mode: DESMode): ByteArray {
         val schedule = Array(16) { LongArray(6) }
-        desKeySetup(key, schedule, DESMode.DES_ENCRYPT)
-        var output = ByteArray(0) // Initialize as empty array
-        for (i in 0 until length step 8) {
-            val block = buff.copyOfRange(i, minOf(i + 8, length)) // Handle partial blocks
-            val paddedBlock = if (block.size < 8) {
-                block.copyOf(8)  // Pad with zeros if necessary
-            } else {
-                block
-            }
-            output += desCrypt(paddedBlock, schedule)
+        desKeySetup(key, schedule, mode)
+        // Preallocated output: the former `output += block` loop was O(n^2)
+        // copying, so a multi-MB payload turned decryption into a CPU DoS.
+        val blocks = (length + 7) / 8
+        val output = ByteArray(blocks * 8)
+        for (blockIndex in 0 until blocks) {
+            val i = blockIndex * 8
+            val block = buff.copyOfRange(i, minOf(i + 8, length))
+            val paddedBlock = if (block.size < 8) block.copyOf(8) else block
+            desCrypt(paddedBlock, schedule).copyInto(output, i)
         }
         return output
     }
@@ -512,6 +518,9 @@ object QQMusicMeiQrcDecoder {
 //传入歌词
     fun decodeLyric(data: String): String {
         if(data=="") return ""
+        // Complexity bound: real QRC hex is tens of KB. Anything beyond the
+        // cap is rejected before the three DES passes touch it.
+        if (data.length > MAX_ENCRYPTED_HEX_CHARS) return ""
         try {
             val decodedData = hexStringToByteArray(data)
             val decodedContents = lyricDecode(decodedData, decodedData.size)

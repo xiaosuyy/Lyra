@@ -50,8 +50,6 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalContentColor
@@ -77,6 +75,9 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
@@ -177,11 +178,13 @@ fun Title(
     onBack: (() -> Unit)? = null,
     rightIcon: ImageVector? = null,
     onRightIcon: (() -> Unit)? = null,
+    rightIconDescription: String? = null,
     rightBarIcon: @Composable (RowScope.() -> Unit)? = null,
     bottomPadding: Dp = 134.dp,
     extraTopPadding: Dp = 0.dp,
     topRightIcon: ImageVector? = null,
     onTopRightIcon: (() -> Unit)? = null,
+    topRightIconDescription: String? = null,
     titleHorizontalPadding: Dp = 20.dp,
     revealIndex: Int? = null,
     liquidBackButton: Boolean = false,
@@ -196,7 +199,7 @@ fun Title(
     val showIndexBar = indexBarLabels.isNotEmpty() && onIndexSelect != null
     val effectiveRightBarIcon: @Composable (RowScope.() -> Unit)? =
         rightBarIcon ?: if (topRightIcon != null && onTopRightIcon != null) {
-            { TitleBarIcon(icon = topRightIcon, onBack = onTopRightIcon) }
+            { TitleBarIcon(icon = topRightIcon, onBack = onTopRightIcon, contentDescription = topRightIconDescription) }
         } else null
 
     val pageColor = titlePageColor()
@@ -231,6 +234,7 @@ fun Title(
                                 subTitle = subTitle,
                                 rightIcon = rightIcon,
                                 onRightIcon = onRightIcon,
+                                rightIconDescription = rightIconDescription,
                                 alpha = collapse.largeTitleAlpha,
                                 titleHorizontalPadding = titleHorizontalPadding,
                             )
@@ -288,11 +292,13 @@ fun TitleWithLazyVerticalGrid(
     onBack: (() -> Unit)? = null,
     rightIcon: ImageVector? = null,
     onRightIcon: (() -> Unit)? = null,
+    rightIconDescription: String? = null,
     rightBarIcon: @Composable (RowScope.() -> Unit)? = null,
     minItemSize: Dp = 100.dp,
     extraTopPadding: Dp = 0.dp,
     topRightIcon: ImageVector? = null,
     onTopRightIcon: (() -> Unit)? = null,
+    topRightIconDescription: String? = null,
     gridState: LazyGridState = rememberLazyGridState(),
     liquidBackButton: Boolean = false,
     onRefresh: (() -> Unit)? = null,
@@ -305,7 +311,7 @@ fun TitleWithLazyVerticalGrid(
     val showIndexBar = indexBarLabels.isNotEmpty() && onIndexSelect != null
     val effectiveRightBarIcon: @Composable (RowScope.() -> Unit)? =
         rightBarIcon ?: if (topRightIcon != null && onTopRightIcon != null) {
-            { TitleBarIcon(icon = topRightIcon, onBack = onTopRightIcon) }
+            { TitleBarIcon(icon = topRightIcon, onBack = onTopRightIcon, contentDescription = topRightIconDescription) }
         } else null
     val pageColor = titlePageColor()
     val titleBackdrop = rememberTitleBackdrop()
@@ -343,6 +349,7 @@ fun TitleWithLazyVerticalGrid(
                                 subTitle = subTitle,
                                 rightIcon = rightIcon,
                                 onRightIcon = onRightIcon,
+                                rightIconDescription = rightIconDescription,
                                 alpha = collapse.largeTitleAlpha,
                                 grid = true,
                             )
@@ -577,12 +584,13 @@ fun TitleBarIcon(
     icon: ImageVector? = null,
     onBack: (() -> Unit)? = null,
     contentColor: Color? = null,
+    contentDescription: String? = null,
 ) {
     if (icon == null) return
     Box(
         modifier = modifier
             .padding(end = 10.dp)
-            .size(38.dp)
+            .size(44.dp)
             .background(
                 (Color.White withNight Color(0xFF1C1C1E)).copy(alpha = 0.28f),
                 CircleShape,
@@ -590,8 +598,12 @@ fun TitleBarIcon(
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
+                role = Role.Button,
                 onClick = { onBack?.invoke() },
-            ),
+            )
+            .semantics {
+                contentDescription?.let { this.contentDescription = it }
+            },
         contentAlignment = Alignment.Center,
     ) {
         Icon(
@@ -666,7 +678,7 @@ fun TitleBar(
                                 LiquidTopBarButton(
                                     onClick = onBack,
                                     backdrop = barGlassBackdrop,
-                                    icon = rememberVectorPainter(Icons.AutoMirrored.Filled.ArrowBack),
+                                    symbol = com.lladlam.melox.ui.glass.MeloXSymbol.ChevronLeft,
                                     contentDescription = "返回",
                                     iconSize = 18.dp,
                                     iconOffset = DpOffset((-2).dp, 0.dp),
@@ -677,7 +689,7 @@ fun TitleBar(
                                 )
                             } else {
                                 SonifyGlassCircleButton(
-                                    icon = Icons.AutoMirrored.Filled.ArrowBack,
+                                    symbol = com.lladlam.melox.ui.glass.MeloXSymbol.ChevronLeft,
                                     contentDescription = "返回",
                                     tint = backIconTint ?: MaterialTheme.colorScheme.onSurface,
                                     onClick = onBack,
@@ -746,7 +758,8 @@ fun TitleBar(
  */
 @Composable
 fun SonifyGlassCircleButton(
-    icon: ImageVector,
+    icon: ImageVector? = null,
+    symbol: com.lladlam.melox.ui.glass.MeloXSymbol? = null,
     contentDescription: String?,
     tint: Color,
     enabled: Boolean = true,
@@ -770,12 +783,22 @@ fun SonifyGlassCircleButton(
             ),
         contentAlignment = Alignment.Center,
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = contentDescription,
-            modifier = Modifier.size(iconSize).alpha(if (enabled) 1f else 0.45f),
-            tint = tint,
-        )
+        if (symbol != null) {
+            com.lladlam.melox.ui.glass.MeloXSymbolIcon(
+                symbol = symbol,
+                modifier = Modifier.size(iconSize).alpha(if (enabled) 1f else 0.45f),
+                color = tint,
+                iconSize = iconSize.value.sp,
+                contentDescription = contentDescription,
+            )
+        } else if (icon != null) {
+            Icon(
+                imageVector = icon,
+                contentDescription = contentDescription,
+                modifier = Modifier.size(iconSize).alpha(if (enabled) 1f else 0.45f),
+                tint = tint,
+            )
+        }
     }
 }
 
@@ -785,6 +808,7 @@ private fun TitleItem(
     subTitle: String?,
     rightIcon: ImageVector?,
     onRightIcon: (() -> Unit)?,
+    rightIconDescription: String? = null,
     alpha: State<Float>,
     grid: Boolean = false,
     titleHorizontalPadding: Dp = 20.dp,
@@ -816,13 +840,17 @@ private fun TitleItem(
             ) {
                 Box(
                     modifier = Modifier
-                        .size(24.dp)
+                        .size(44.dp)
                         .clickable(
                             enabled = onRightIcon != null,
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
+                            role = Role.Button,
                             onClick = onRightIcon ?: {},
-                        ),
+                        )
+                        .semantics {
+                            rightIconDescription?.let { contentDescription = it }
+                        },
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(

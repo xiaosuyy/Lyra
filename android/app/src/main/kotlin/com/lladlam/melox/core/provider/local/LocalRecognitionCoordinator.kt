@@ -63,7 +63,9 @@ class LocalRecognitionCoordinator(
                 .minByOrNull { candidate ->
                     if (local.durationMs > 0L && candidate.durationMs > 0L) abs(candidate.durationMs - local.durationMs) else Long.MAX_VALUE
                 }
-                ?: candidates.firstOrNull()
+            // No unconditional firstOrNull fallback: when no candidate passes
+            // title+artist+duration validation, recognition stays unmatched
+            // instead of binding the track to an arbitrary search result.
         }
         val enriched = matched?.let {
             NeteaseSearchClient(cookieProvider = { "" }).ensureArtwork(it)
@@ -72,6 +74,9 @@ class LocalRecognitionCoordinator(
             repository.updateRecognition(fileKey, it)
             runCatching { AmlldbLyricsClient().lyrics(it.id) }
                 .getOrNull()
+                // Never persist an empty document as cached lyrics: it used to
+                // be returned forever, permanently blocking later retries.
+                ?.takeIf { lyrics -> lyrics.lines.isNotEmpty() }
                 ?.let { lyrics -> repository.updateLyrics(fileKey, lyrics) }
         }
         return LocalRecognitionOutcome(repository.track(fileKey) ?: local, enriched)

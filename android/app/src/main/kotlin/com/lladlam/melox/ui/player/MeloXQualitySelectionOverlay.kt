@@ -9,6 +9,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -20,7 +21,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lladlam.melox.R
 import com.lladlam.melox.core.audio.MusicQuality
-import com.lladlam.melox.core.audio.MusicQualityPreferences
 import com.lladlam.melox.core.audio.MusicQualityRuntime
 import com.lladlam.melox.core.audio.NeteaseQualityClient
 import com.lladlam.melox.core.audio.SongAudioResource
@@ -31,6 +31,7 @@ import com.lladlam.melox.core.music.model.MusicSource
 import com.lladlam.melox.core.music.model.SourceId
 import com.lladlam.melox.playback.PlaybackTrackIdentity
 import com.lladlam.melox.playback.CrossProviderPlaybackRuntime
+import com.lladlam.melox.playback.PlaybackResolutionNotice
 import com.lladlam.melox.playback.ProviderPlaybackQualityRuntime
 import com.lladlam.melox.core.music.provider.PlaybackAccountStore
 import com.lladlam.melox.ui.glass.MeloXGlassButton
@@ -107,14 +108,26 @@ internal fun MeloXQualitySelectionOverlay(
 
     BackHandler(enabled = visible, onBack = onDismiss)
 
-    val selected = downloadedQuality ?: MusicQualityPreferences.read(context)
-    val actualQuality = when {
+    // Notice state is the resolver's own record (preview/degraded/
+    // unverified/unknown) for this exact track; consume it instead of
+    // guessing from the selected tier.
+    val notice by PlaybackResolutionNotice.state.collectAsStateWithLifecycle()
+    val trackNotice = notice?.takeIf { info ->
+        identity != null && info.trackKey ==
+            "${identity.sourceId.builtIn?.storageValue ?: identity.sourceId.value}:${identity.value}"
+    }
+    // Unknown actual shows 未知, never the selected/requested tier.
+    val actualQuality: MusicQuality? = when {
         downloadedQuality != null -> downloadedQuality
+        trackNotice != null -> trackNotice.actualQuality?.toMusicQuality()
+            // Native NetEase notice may carry null while the server-level
+            // runtime bridge has the proven tier; third-party unknown
+            // must not resurrect a stale native tier.
+            ?: MusicQualityRuntime.actualFor(songId)
+                ?.takeIf { trackNotice.sourceLabel == "netease" }
         source == MusicSource.Netease -> MusicQualityRuntime.actualFor(songId)
             ?: providerActual?.toMusicQuality()
-            ?: selected
-        providerActual != null -> providerActual!!.toMusicQuality() ?: selected
-        else -> selected
+        else -> providerActual?.toMusicQuality()
     }
     val sourceLabel = when {
         downloadedQuality != null -> stringResource(R.string.player_quality_downloaded)
@@ -122,21 +135,29 @@ internal fun MeloXQualitySelectionOverlay(
         source != MusicSource.Netease -> stringResource(R.string.player_quality_source, sourceId.displayName)
         else -> stringResource(R.string.player_quality_current_playback)
     }
-    val details = qualityDetails(
-        context = context,
-        resource = availability.resourceFor(actualQuality),
-        quality = actualQuality,
-        source = sourceId,
-        downloaded = downloadedQuality != null,
-    )
+    val details = if (actualQuality == null) {
+        trackNotice?.message
+            ?: "实际音质未知（音源未提供可验证的音质信息）"
+    } else {
+        qualityDetails(
+            context = context,
+            resource = availability.resourceFor(actualQuality),
+            quality = actualQuality,
+            source = sourceId,
+            downloaded = downloadedQuality != null,
+        )
+    }
 
     MeloXGlassDialog(
         visible = visible,
         onDismiss = onDismiss,
+        maxHeightFraction = 0.8f,
     ) {
         Text(stringResource(R.string.player_quality_title), style = MaterialTheme.typography.titleLarge)
         Text(
-            text = stringResource(R.string.player_quality_current, actualQuality.title),
+            text = stringResource(
+                R.string.player_quality_current,
+                actualQuality?.title ?: "未知"),
             modifier = Modifier.padding(top = 9.dp),
             color = foreground.copy(alpha = 0.68f),
             fontSize = 14.sp,

@@ -11,6 +11,8 @@
  */
 package com.lladlam.melox.ui.sonify.library
 
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
@@ -36,6 +38,7 @@ import com.lladlam.melox.core.model.SearchSong
 import com.lladlam.melox.ui.glass.MeloXSymbol
 import com.lladlam.melox.ui.glass.MeloXSymbolIcon
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun SonifyMusicList(
     music: SearchSong,
@@ -48,7 +51,12 @@ internal fun SonifyMusicList(
         Modifier
             .height(64.dp)
             .fillMaxWidth()
-            .clickable(onClick = itemClick)
+            // Gesture map: tap plays, long-press opens the same actions as
+            // the visible trailing more button.
+            .combinedClickable(
+                onClick = itemClick,
+                onLongClick = onLongClick ?: onMore,
+            )
             .padding(horizontal = horizontalPadding),
         verticalAlignment = Alignment.CenterVertically,
     ) {

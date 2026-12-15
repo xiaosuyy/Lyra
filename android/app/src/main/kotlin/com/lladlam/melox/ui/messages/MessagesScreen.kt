@@ -1,5 +1,7 @@
 package com.lladlam.melox.ui.messages
 
+import com.lladlam.melox.ui.meloXUserMessage
+
 import androidx.compose.runtime.saveable.rememberSaveable
 import com.lladlam.melox.ui.state.rememberRetainedPageState
 
@@ -19,6 +21,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -33,16 +36,13 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -63,7 +63,6 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil3.compose.AsyncImage
 import com.kyant.shapes.Capsule
 import com.lladlam.melox.R
 import com.lladlam.melox.core.account.NeteaseSessionStore
@@ -71,17 +70,35 @@ import com.lladlam.melox.core.network.MeloXMessageContact
 import com.lladlam.melox.core.network.MeloXPrivateMessage
 import com.lladlam.melox.core.network.MeloXPrivateMessageResource
 import com.lladlam.melox.core.network.NeteaseMusicOperationsClient
+import com.lladlam.melox.core.library.NeteasePlaylistSummary
+import com.lladlam.melox.core.model.SearchSong
+import com.lladlam.melox.core.network.MeloXPrivateMessageResourceKind
 import com.lladlam.melox.core.network.NeteaseSearchClient
+import com.lladlam.melox.playback.PlaybackCommands
+import com.lladlam.melox.ui.library.MeloXUnifiedAlbumDetailScreen
+import com.lladlam.melox.ui.library.providerAccountKey
+import com.lladlam.melox.core.music.model.MusicSource
+import com.lladlam.melox.ui.library.MeloXUnifiedPlaylistDetailScreen
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import com.lladlam.melox.ui.glass.MeloXGlassMaterial
 import com.lladlam.melox.ui.glass.MeloXFrostedGlassSpec
 import com.lladlam.melox.ui.glass.meloXGlassPopupRimColor
 import com.lladlam.melox.ui.glass.MeloXSymbol
 import com.lladlam.melox.ui.glass.MeloXSymbolIcon
-import com.lladlam.melox.ui.glass.MeloXIosGroupedList
 import com.lladlam.melox.ui.glass.meloXGlassMenuSurfaceColor
 import com.lladlam.melox.ui.glass.meloXGlassSurface
 import com.lladlam.melox.ui.glass.MeloXIosListRow
 import com.lladlam.melox.ui.glass.meloXLiquidButton
+import com.lladlam.melox.ui.glass.MeloXAsyncImage
+import com.lladlam.melox.ui.glass.MeloXBrandRed
+import com.lladlam.melox.ui.glass.MeloXEmptyState
+import com.lladlam.melox.ui.glass.MeloXGlassButton
+import com.lladlam.melox.ui.glass.MeloXGlassButtonStyle
+import com.lladlam.melox.ui.glass.MeloXLoadingIndicator
+import com.lladlam.melox.ui.glass.MeloXRowCover
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -90,8 +107,22 @@ import kotlinx.coroutines.launch
 
 @Composable
 fun MessagesScreen(onBack: () -> Unit) {
-    var selectedContact by rememberRetainedPageState { mutableStateOf<MeloXMessageContact?>(null) }
-    var selectingContact by rememberSaveable { mutableStateOf(false) }
+    // retained 按账号隔离（userId/cookie 指纹）+ 回前台重读：换号后旧账号的
+    // 会话/未读/已选联系人不展示，更不能拿新 cookie 给旧联系人发消息。
+    val context = LocalContext.current.applicationContext
+    var resumeTick by remember { mutableIntStateOf(0) }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { resumeTick++ }
+    val accountKey = remember(resumeTick) {
+        providerAccountKey(context, MusicSource.Netease)
+    }
+    var selectedContact by rememberRetainedPageState(accountKey) { mutableStateOf<MeloXMessageContact?>(null) }
+    var selectingContact by rememberSaveable(accountKey) { mutableStateOf(false) }
+    // 本地已读集合：打开会话即清未读徽标，不等服务端下次列表刷新。
+    var clearedUnreadIds by rememberRetainedPageState(accountKey) { mutableStateOf<Set<Long>>(emptySet()) }
+    fun openContact(contact: MeloXMessageContact) {
+        clearedUnreadIds = clearedUnreadIds + contact.id
+        selectedContact = contact.copy(unreadCount = 0)
+    }
 
     BackHandler(enabled = selectedContact != null || selectingContact) {
         if (selectedContact != null) selectedContact = null else selectingContact = false
@@ -101,19 +132,23 @@ fun MessagesScreen(onBack: () -> Unit) {
     if (activeContact != null) {
         MessagesDetailScreen(
             contact = activeContact,
+            accountKey = accountKey,
             onBack = { selectedContact = null },
         )
     } else if (selectingContact) {
         MessageContactsScreen(
+            accountKey = accountKey,
             onBack = { selectingContact = false },
             onContactSelected = {
                 selectingContact = false
-                selectedContact = it
+                openContact(it)
             },
         )
     } else {
         MessagesConversationList(
-            onContactSelected = { selectedContact = it },
+            accountKey = accountKey,
+            clearedUnreadIds = clearedUnreadIds,
+            onContactSelected = { openContact(it) },
             onStartMessage = { selectingContact = true },
             onBack = onBack,
         )
@@ -122,6 +157,8 @@ fun MessagesScreen(onBack: () -> Unit) {
 
 @Composable
 private fun MessagesConversationList(
+    accountKey: String,
+    clearedUnreadIds: Set<Long>,
     onContactSelected: (MeloXMessageContact) -> Unit,
     onStartMessage: () -> Unit,
     onBack: () -> Unit,
@@ -134,22 +171,48 @@ private fun MessagesConversationList(
         NeteaseSearchClient(cookieProvider = { NeteaseSessionStore.readCookie(context) })
     }
 
-    var contacts by rememberRetainedPageState { mutableStateOf<List<MeloXMessageContact>>(emptyList()) }
-    var loading by remember { mutableStateOf(true) }
-    var error by remember { mutableStateOf<String?>(null) }
-    var reload by remember { mutableIntStateOf(0) }
+    var contacts by rememberRetainedPageState(accountKey) { mutableStateOf<List<MeloXMessageContact>>(emptyList()) }
+    var loading by remember(accountKey) { mutableStateOf(true) }
+    var error by remember(accountKey) { mutableStateOf<String?>(null) }
+    var reload by remember(accountKey) { mutableIntStateOf(0) }
+    // 客户端 limit 上限 100 且无 offset：先取 50，「加载更多」扩到 100，
+    // 到顶后明示上限，不静默截断。
+    var conversationLimit by rememberSaveable(accountKey) { mutableIntStateOf(50) }
+    val loadGeneration = remember(accountKey) { mutableIntStateOf(0) }
 
-    LaunchedEffect(reload) {
+    LaunchedEffect(accountKey, reload, conversationLimit) {
+        val generation = ++loadGeneration.intValue
+        fun isCurrent() = loadGeneration.intValue == generation
         loading = true
         error = null
-        runCatching {
+        try {
             val profile = account.accountProfile()
-            val recent = ops.privateMessageConversations(profile.userId, limit = 50)
+            val recent = ops.privateMessageConversations(profile.userId, limit = conversationLimit)
+            if (!isCurrent()) return@LaunchedEffect
             contacts = recent
                 .filter { it.id != profile.userId }
                 .distinctBy(MeloXMessageContact::id)
-        }.onFailure { error = it.message ?: context.getString(R.string.message_dm_failed) }
-        loading = false
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            if (isCurrent()) error = failure.meloXUserMessage(context.getString(R.string.message_dm_failed))
+        } finally {
+            if (isCurrent()) loading = false
+        }
+    }
+    // Publish the real loaded unread total for the Home tab badge.
+    LaunchedEffect(accountKey) { MeloXMessagesUnreadStore.clear() }
+    val visibleContacts = remember(contacts, clearedUnreadIds) {
+        contacts.map { contact ->
+            if (contact.id in clearedUnreadIds && contact.unreadCount > 0) {
+                contact.copy(unreadCount = 0)
+            } else {
+                contact
+            }
+        }
+    }
+    LaunchedEffect(visibleContacts) {
+        MeloXMessagesUnreadStore.publish(visibleContacts.sumOf { it.unreadCount })
     }
 
     Box(
@@ -210,7 +273,7 @@ private fun MessagesConversationList(
                     Modifier.fillMaxWidth().weight(1f),
                     contentAlignment = Alignment.Center,
                 ) {
-                    CircularProgressIndicator(Modifier.size(28.dp), strokeWidth = 2.5.dp)
+                    MeloXLoadingIndicator()
                 }
                 error != null && contacts.isEmpty() -> Box(
                     Modifier.fillMaxWidth().weight(1f),
@@ -234,19 +297,68 @@ private fun MessagesConversationList(
                         }
                     }
                 }
+                visibleContacts.isEmpty() -> Box(
+                    Modifier.fillMaxWidth().weight(1f),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    MeloXEmptyState(title = "暂无私信会话")
+                }
                 else -> LazyColumn(
                     modifier = Modifier.weight(1f),
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    item(key = "private-conversation-group") {
-                        MeloXIosGroupedList {
-                            contacts.forEachIndexed { index, contact ->
-                                MessagesConversationItem(
-                                    contact = contact,
-                                    showTopSeparator = index > 0,
-                                    onClick = { onContactSelected(contact) },
+                    // 逐行虚拟化（不再整表塞进一个 item），首尾圆角保持分组外观。
+                    itemsIndexed(visibleContacts, key = { _, contact -> "conversation-${contact.id}" }) { index, contact ->
+                        Box(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(
+                                    RoundedCornerShape(
+                                        topStart = if (index == 0) 20.dp else 0.dp,
+                                        topEnd = if (index == 0) 20.dp else 0.dp,
+                                        bottomStart = if (index == visibleContacts.lastIndex) 20.dp else 0.dp,
+                                        bottomEnd = if (index == visibleContacts.lastIndex) 20.dp else 0.dp,
+                                    ),
                                 )
+                                .background(MaterialTheme.colorScheme.onBackground.copy(alpha = 0.045f)),
+                        ) {
+                            MessagesConversationItem(
+                                contact = contact,
+                                showTopSeparator = index > 0,
+                                onClick = { onContactSelected(contact) },
+                            )
+                        }
+                    }
+                    if (conversationLimit < 100 && visibleContacts.size >= conversationLimit) {
+                        item(key = "conversation-load-more") {
+                            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                                MeloXGlassButton(
+                                    enabled = !loading,
+                                    onClick = { conversationLimit = 100 },
+                                    style = MeloXGlassButtonStyle.Bordered,
+                                ) { if (loading) MeloXLoadingIndicator(compact = true) else Text("加载更多会话") }
+                            }
+                        }
+                    } else if (visibleContacts.size >= 100) {
+                        item(key = "conversation-cap-note") {
+                            Text(
+                                "仅显示最近 100 个会话",
+                                modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
+                                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.62f),
+                                fontSize = 12.sp,
+                            )
+                        }
+                    }
+                    error?.let { message ->
+                        item(key = "conversation-error") {
+                            Row(
+                                Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center,
+                            ) {
+                                Text(message, color = MaterialTheme.colorScheme.error, fontSize = 13.sp)
+                                MeloXGlassButton(onClick = { reload++ }, style = MeloXGlassButtonStyle.Bordered) { Text("重试") }
                             }
                         }
                     }
@@ -277,6 +389,7 @@ private fun MessageGlassIconButton(
 
 @Composable
 private fun MessageContactsScreen(
+    accountKey: String,
     onBack: () -> Unit,
     onContactSelected: (MeloXMessageContact) -> Unit,
 ) {
@@ -287,22 +400,33 @@ private fun MessageContactsScreen(
     val account = remember(context) {
         NeteaseSearchClient(cookieProvider = { NeteaseSessionStore.readCookie(context) })
     }
-    var contacts by rememberRetainedPageState { mutableStateOf<List<MeloXMessageContact>>(emptyList()) }
-    var query by rememberSaveable { mutableStateOf("") }
-    var loading by remember { mutableStateOf(true) }
-    var error by remember { mutableStateOf<String?>(null) }
-    var reload by remember { mutableIntStateOf(0) }
+    var contacts by rememberRetainedPageState(accountKey) { mutableStateOf<List<MeloXMessageContact>>(emptyList()) }
+    var query by rememberSaveable(accountKey) { mutableStateOf("") }
+    var loading by remember(accountKey) { mutableStateOf(true) }
+    var error by remember(accountKey) { mutableStateOf<String?>(null) }
+    var reload by remember(accountKey) { mutableIntStateOf(0) }
 
-    LaunchedEffect(reload) {
+    val loadGeneration = remember(accountKey) { mutableIntStateOf(0) }
+    LaunchedEffect(accountKey, reload) {
+        val generation = ++loadGeneration.intValue
+        fun isCurrent() = loadGeneration.intValue == generation
         loading = true
         error = null
-        runCatching {
+        try {
             val profile = account.accountProfile()
-            contacts = ops.messageContacts(profile.userId, limit = 1_000)
+            // 排除自己：不能给自己发私信/分享。
+            val loaded = ops.messageContacts(profile.userId, limit = 1_000)
                 .filter { it.id != profile.userId }
                 .distinctBy(MeloXMessageContact::id)
-        }.onFailure { error = it.message ?: context.getString(R.string.message_contacts_failed) }
-        loading = false
+            if (!isCurrent()) return@LaunchedEffect
+            contacts = loaded
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            if (isCurrent()) error = failure.meloXUserMessage(context.getString(R.string.message_contacts_failed))
+        } finally {
+            if (isCurrent()) loading = false
+        }
     }
     val filtered = remember(query, contacts) {
         val keyword = query.trim()
@@ -360,44 +484,72 @@ private fun MessageContactsScreen(
                 ),
                 decorationBox = { inner ->
                     Box {
-                        if (query.isBlank()) Text(stringResource(R.string.message_search_contacts), color = MaterialTheme.colorScheme.onSurface.copy(alpha = .45f))
+                        if (query.isBlank()) Text(stringResource(R.string.message_search_contacts), color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.68f))
                         inner()
                     }
                 },
             )
+            if (query.isNotBlank()) {
+                Box(
+                    Modifier.size(36.dp).clickable { query = "" },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    MeloXSymbolIcon(MeloXSymbol.Xmark, Modifier.size(14.dp), MaterialTheme.colorScheme.onSurface.copy(alpha = .5f))
+                }
+            }
         }
         Spacer(Modifier.height(14.dp))
         when {
             loading && contacts.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator(Modifier.size(28.dp), strokeWidth = 2.5.dp)
+                MeloXLoadingIndicator()
             }
-            error != null && contacts.isEmpty() -> Text(error.orEmpty(), color = MaterialTheme.colorScheme.error)
-            filtered.isEmpty() -> Text(stringResource(R.string.message_no_contacts), color = MaterialTheme.colorScheme.onSurface.copy(alpha = .5f))
+            error != null && contacts.isEmpty() -> MeloXEmptyState(
+                title = "联系人加载失败",
+                body = error.orEmpty(),
+                action = {
+                    MeloXGlassButton(onClick = { reload++ }, style = MeloXGlassButtonStyle.BorderedProminent) { Text("重试") }
+                },
+            )
+            filtered.isEmpty() -> MeloXEmptyState(
+                title = if (query.isBlank()) stringResource(R.string.message_no_contacts)
+                else "暂无联系人",
+                body = if (query.isBlank()) null else "没有找到与「${query.trim()}」相关的联系人",
+            )
             else -> LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
-                item(key = "message-contact-group") {
-                    MeloXIosGroupedList {
-                        filtered.forEachIndexed { index, contact ->
-                            MeloXIosListRow(
-                                title = contact.name,
-                                subtitle = contact.signature.takeIf(String::isNotBlank),
-                                leading = {
-                                    AsyncImage(
-                                        model = contact.avatarUrl,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(44.dp).clip(CircleShape),
-                                    )
-                                },
-                                showTopSeparator = index > 0,
-                                onClick = { onContactSelected(contact) },
+                // 逐行虚拟化，首尾圆角保持分组外观。
+                itemsIndexed(filtered, key = { _, contact -> "contact-${contact.id}" }) { index, contact ->
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(
+                                RoundedCornerShape(
+                                    topStart = if (index == 0) 20.dp else 0.dp,
+                                    topEnd = if (index == 0) 20.dp else 0.dp,
+                                    bottomStart = if (index == filtered.lastIndex) 20.dp else 0.dp,
+                                    bottomEnd = if (index == filtered.lastIndex) 20.dp else 0.dp,
+                                ),
                             )
-                        }
+                            .background(MaterialTheme.colorScheme.onBackground.copy(alpha = 0.045f)),
+                    ) {
+                        MeloXIosListRow(
+                            title = contact.name,
+                            subtitle = contact.signature.takeIf(String::isNotBlank),
+                            leading = {
+                                MeloXAsyncImage(
+                                    model = contact.avatarUrl,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(44.dp).clip(CircleShape),
+                                )
+                            },
+                            showTopSeparator = index > 0,
+                            onClick = { onContactSelected(contact) },
+                        )
                     }
                 }
             }
         }
     }
 }
-
 @Composable
 private fun MessagesConversationItem(
     contact: MeloXMessageContact,
@@ -408,7 +560,7 @@ private fun MessagesConversationItem(
         title = contact.name,
         subtitle = contact.latestMessage ?: contact.signature.ifBlank { stringResource(R.string.message_none) },
         leading = {
-            AsyncImage(
+            MeloXAsyncImage(
                 model = contact.avatarUrl,
                 contentDescription = null,
                 modifier = Modifier
@@ -420,12 +572,12 @@ private fun MessagesConversationItem(
         trailing = if (contact.unreadCount > 0) {
             {
                 Box(
-                    Modifier.size(24.dp).background(MaterialTheme.colorScheme.primary, CircleShape),
+                    Modifier.size(24.dp).background(MeloXBrandRed, CircleShape),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
                         contact.unreadCount.coerceAtMost(99).toString(),
-                        fontSize = 11.sp,
+                        fontSize = 12.sp,
                         color = androidx.compose.ui.graphics.Color.White,
                     )
                 }
@@ -439,6 +591,7 @@ private fun MessagesConversationItem(
 @Composable
 private fun MessagesDetailScreen(
     contact: MeloXMessageContact,
+    accountKey: String,
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current.applicationContext
@@ -450,13 +603,19 @@ private fun MessagesDetailScreen(
         NeteaseSearchClient(cookieProvider = { NeteaseSessionStore.readCookie(context) })
     }
 
-    var messages by rememberRetainedPageState(contact.id) { mutableStateOf<List<MeloXPrivateMessage>>(emptyList()) }
-    var currentUserId by rememberSaveable { mutableStateOf(0L) }
-    var draft by rememberSaveable(contact.id) { mutableStateOf("") }
-    var loading by remember { mutableStateOf(true) }
-    var busy by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
-    var reload by remember { mutableIntStateOf(0) }
+    var messages by rememberRetainedPageState(accountKey, contact.id) { mutableStateOf<List<MeloXPrivateMessage>>(emptyList()) }
+    var currentUserId by rememberSaveable(accountKey) { mutableStateOf(0L) }
+    var draft by rememberSaveable(accountKey, contact.id) { mutableStateOf("") }
+    var loading by remember(accountKey, contact.id) { mutableStateOf(true) }
+    var busy by remember(accountKey, contact.id) { mutableStateOf(false) }
+    var error by remember(accountKey, contact.id) { mutableStateOf<String?>(null) }
+    var reload by remember(accountKey, contact.id) { mutableIntStateOf(0) }
+    var openResource by remember(accountKey, contact.id) { mutableStateOf<MeloXPrivateMessageResource?>(null) }
+    // 是否贴着底部：只有贴底（或自己刚发送）时新消息才自动滚到底，
+    // 用户上翻看历史时不被拽走。
+    var stickToBottom by remember(accountKey, contact.id) { mutableStateOf(true) }
+    var forceScrollToBottom by remember(accountKey, contact.id) { mutableIntStateOf(0) }
+    val loadGeneration = remember(accountKey, contact.id) { mutableIntStateOf(0) }
     val messageListState = rememberLazyListState()
     val messagesWithTime = remember(messages) {
         val labels = mutableSetOf<String>()
@@ -466,19 +625,54 @@ private fun MessagesDetailScreen(
         }
     }
 
-    LaunchedEffect(contact.id, reload) {
-        loading = true
-        error = null
-        runCatching {
+    LaunchedEffect(accountKey, contact.id, reload) {
+        val generation = ++loadGeneration.intValue
+        fun isCurrent() = loadGeneration.intValue == generation
+        if (messages.isEmpty()) loading = true
+        try {
             val profile = account.accountProfile()
+            if (!isCurrent()) return@LaunchedEffect
             currentUserId = profile.userId
-            messages = ops.privateMessageHistory(contact.id)
-        }.onFailure { error = it.message ?: context.getString(R.string.message_dm_failed) }
-        loading = false
+            val history = ops.privateMessageHistory(contact.id)
+            if (!isCurrent()) return@LaunchedEffect
+            // 保留本地已发送但服务端历史还没带回的消息，避免刷新把它们吞掉。
+            val serverIds = history.mapTo(mutableSetOf()) { it.id }
+            val localOnly = messages.filter { local ->
+                local.id < 0L && local.id !in serverIds && history.none { server ->
+                    server.fromUserId == local.fromUserId &&
+                        server.text == local.text &&
+                        kotlin.math.abs(server.timeMs - local.timeMs) < 5 * 60_000L
+                }
+            }
+            messages = (history + localOnly).sortedBy(MeloXPrivateMessage::timeMs)
+            error = null
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            if (isCurrent()) error = failure.meloXUserMessage(context.getString(R.string.message_dm_failed))
+        } finally {
+            if (isCurrent()) loading = false
+        }
     }
-    LaunchedEffect(messages.size, messages.lastOrNull()?.id) {
-        if (!loading && messages.isNotEmpty()) {
+    // 回到前台刷新 + 前台轮询新消息（手动刷新按钮在标题栏右侧）。
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { reload++ }
+    LaunchedEffect(accountKey, contact.id) {
+        while (true) {
+            delay(20_000)
+            reload++
+        }
+    }
+    LaunchedEffect(messageListState) {
+        snapshotFlow {
+            val info = messageListState.layoutInfo
+            val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: -1
+            lastVisible >= info.totalItemsCount - 2
+        }.collect { atBottom -> stickToBottom = atBottom }
+    }
+    LaunchedEffect(messages.size, messages.lastOrNull()?.id, forceScrollToBottom) {
+        if (!loading && messages.isNotEmpty() && (stickToBottom || forceScrollToBottom > 0)) {
             messageListState.animateScrollToItem(messages.lastIndex)
+            forceScrollToBottom = 0
         }
     }
     val send = {
@@ -490,14 +684,46 @@ private fun MessagesDetailScreen(
                 // exception thrown from the old onSuccess lambda escaped the
                 // coroutine, skipped `busy = false` and left the send button
                 // permanently disabled (or crashed the screen).
+                var sent = false
                 try {
+                    // 发送前复核账号：页面打开后换过号，绝不能拿新 cookie
+                    // 给旧账号的联系人发消息。
+                    if (providerAccountKey(context, MusicSource.Netease) != accountKey) {
+                        error = "账号已切换，已取消发送，请重新进入会话"
+                        return@launch
+                    }
                     ops.sendPrivateText(text, contact.id)
+                    sent = true
                     draft = ""
-                    messages = ops.privateMessageHistory(contact.id)
-                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    error = null
+                    // 先把已发送消息落到本地列表：随后刷新失败也不能让用户
+                    // 以为没发出去而重复发送。
+                    val localMessage = MeloXPrivateMessage(
+                        id = -System.currentTimeMillis(),
+                        fromUserId = currentUserId,
+                        toUserId = contact.id,
+                        text = text,
+                        timeMs = System.currentTimeMillis(),
+                    )
+                    messages = messages + localMessage
+                    stickToBottom = true
+                    forceScrollToBottom++
+                    try {
+                        val history = ops.privateMessageHistory(contact.id)
+                        val serverIds = history.mapTo(mutableSetOf()) { it.id }
+                        val localOnly = messages.filter { it.id < 0L && it.id != localMessage.id && it.id !in serverIds }
+                        messages = (history + localOnly).sortedBy(MeloXPrivateMessage::timeMs)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        error = "消息已发送，刷新失败，下拉或点刷新查看最新"
+                    }
+                } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Exception) {
-                    error = failure.message ?: context.getString(R.string.message_send_failed)
+                    if (!sent) {
+                        error = failure.meloXUserMessage(context.getString(R.string.message_send_failed))
+                    }
                 } finally {
                     busy = false
                 }
@@ -537,7 +763,7 @@ private fun MessagesDetailScreen(
             }
             Spacer(Modifier.weight(1f))
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                AsyncImage(
+                MeloXAsyncImage(
                     model = contact.avatarUrl,
                     contentDescription = null,
                     modifier = Modifier.size(36.dp).clip(CircleShape),
@@ -551,12 +777,39 @@ private fun MessagesDetailScreen(
                 )
             }
             Spacer(Modifier.weight(1f))
-            Box(Modifier.size(44.dp))
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .meloXLiquidButton(
+                        shape = CircleShape,
+                        surfaceColor = MaterialTheme.colorScheme.surface.copy(alpha = .10f),
+                    )
+                    .clickable { reload++ },
+                contentAlignment = Alignment.Center,
+            ) {
+                MeloXSymbolIcon(
+                    symbol = MeloXSymbol.Refresh,
+                    modifier = Modifier.size(20.dp),
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
         }
 
         if (loading && messages.isEmpty()) {
             Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
+                MeloXLoadingIndicator()
+            }
+        } else if (messages.isEmpty()) {
+            Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+                MeloXEmptyState(
+                    title = if (error != null) "消息加载失败" else "暂无消息",
+                    body = if (error != null) null else "发一条打个招呼吧",
+                    action = if (error != null) {
+                        {
+                            MeloXGlassButton(onClick = { reload++ }, style = MeloXGlassButtonStyle.BorderedProminent) { Text("重试") }
+                        }
+                    } else null,
+                )
             }
         } else {
             LazyColumn(
@@ -567,7 +820,30 @@ private fun MessagesDetailScreen(
             ) {
                 itemsIndexed(messagesWithTime, key = { index, item -> "message-$index-${item.first.id}" }) { _, (message, timeLabel) ->
                     val outgoing = message.fromUserId == currentUserId
-                    MessageBubble(message, outgoing, timeLabel)
+                    MessageBubble(
+                        message = message,
+                        outgoing = outgoing,
+                        timeLabel = timeLabel,
+                        onOpenResource = { resource ->
+                            when (resource.kind) {
+                                MeloXPrivateMessageResourceKind.Song -> PlaybackCommands.playQueue(
+                                    context = context,
+                                    songs = listOf(
+                                        SearchSong(
+                                            id = resource.id,
+                                            name = resource.title,
+                                            artists = resource.subtitle,
+                                            album = "",
+                                            artworkUrl = resource.artworkUrl,
+                                        ),
+                                    ),
+                                    selectedSongId = resource.id,
+                                )
+                                MeloXPrivateMessageResourceKind.Playlist,
+                                MeloXPrivateMessageResourceKind.Album -> openResource = resource
+                            }
+                        },
+                    )
                 }
             }
         }
@@ -595,20 +871,20 @@ private fun MessagesDetailScreen(
             Row(
                 Modifier
                     .weight(1f)
-                    .height(48.dp)
+                    .heightIn(min = 48.dp, max = 120.dp)
                     .meloXLiquidButton(
-                        shape = Capsule(),
+                        shape = RoundedCornerShape(24.dp),
                         surfaceColor = MaterialTheme.colorScheme.surface.copy(alpha = .10f),
                     )
-                    .padding(horizontal = 16.dp),
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 BasicTextField(
                     value = draft,
                     onValueChange = { draft = it },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                    keyboardActions = KeyboardActions(onSend = { send() }),
+                    singleLine = false,
+                    maxLines = 4,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Default),
                     textStyle = androidx.compose.ui.text.TextStyle(
                         color = MaterialTheme.colorScheme.onBackground,
                         fontSize = 15.sp,
@@ -618,7 +894,7 @@ private fun MessagesDetailScreen(
                         Box {
                             if (draft.isBlank()) Text(
                                 stringResource(R.string.message_input),
-                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f),
+                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.68f),
                                 fontSize = 15.sp,
                             )
                             inner()
@@ -637,12 +913,39 @@ private fun MessagesDetailScreen(
                     .clickable(enabled = !busy && draft.isNotBlank()) { send() },
                 contentAlignment = Alignment.Center,
             ) {
-                if (busy) Text("…", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
+                if (busy) com.lladlam.melox.ui.glass.MeloXLoadingIndicator(compact = true)
                 else MeloXSymbolIcon(
                     symbol = MeloXSymbol.ArrowUp,
                     modifier = Modifier.size(21.dp),
                     color = MaterialTheme.colorScheme.primary,
                 )
+            }
+        }
+        // 分享卡打开的歌单/专辑详情（覆盖在会话之上，返回先关详情）。
+        openResource?.let { resource ->
+            BackHandler { openResource = null }
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .background(MaterialTheme.colorScheme.background),
+            ) {
+                when (resource.kind) {
+                    MeloXPrivateMessageResourceKind.Playlist -> MeloXUnifiedPlaylistDetailScreen(
+                        playlist = NeteasePlaylistSummary(
+                            id = resource.id,
+                            name = resource.title,
+                            coverUrl = resource.artworkUrl,
+                            trackCount = 0,
+                            creatorName = resource.subtitle,
+                        ),
+                        onBack = { openResource = null },
+                    )
+                    MeloXPrivateMessageResourceKind.Album -> MeloXUnifiedAlbumDetailScreen(
+                        albumId = resource.id,
+                        onBack = { openResource = null },
+                    )
+                    MeloXPrivateMessageResourceKind.Song -> Unit
+                }
             }
         }
     }
@@ -653,6 +956,7 @@ private fun MessageBubble(
     message: MeloXPrivateMessage,
     outgoing: Boolean,
     timeLabel: String?,
+    onOpenResource: (MeloXPrivateMessageResource) -> Unit = {},
 ) {
     val context = LocalContext.current
     val bubbleColor = if (outgoing) Color(0xFF269DFD) else MaterialTheme.colorScheme.onBackground.copy(alpha = .09f)
@@ -667,8 +971,8 @@ private fun MessageBubble(
                 it,
                 modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp),
                 textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                color = MaterialTheme.colorScheme.onSurface.copy(alpha = .45f),
-                fontSize = 10.sp,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.68f),
+                fontSize = 12.sp,
                 letterSpacing = 1.sp,
             )
         }
@@ -701,7 +1005,11 @@ private fun MessageBubble(
                         }
                         drawPath(path, bubbleColor)
                     }
-                    .combinedClickable(onClick = {}, onLongClick = { menuExpanded = true })
+                    // 点按分享卡打开对应歌曲/歌单/专辑；长按仍是复制菜单。
+                    .combinedClickable(
+                        onClick = { message.resource?.let(onOpenResource) },
+                        onLongClick = { menuExpanded = true },
+                    )
                     .padding(start = if (outgoing) 13.dp else 37.dp, end = if (outgoing) 37.dp else 13.dp)
                     .padding(top = 9.dp, bottom = 23.dp),
             ) {
@@ -714,32 +1022,20 @@ private fun MessageBubble(
                     modifier = Modifier.padding(top = if (message.resource == null) 0.dp else 8.dp),
                 )
             }
-            DropdownMenu(
+            com.lladlam.melox.ui.glass.MeloXGlassMenu(
                 expanded = menuExpanded,
                 onDismissRequest = { menuExpanded = false },
-                modifier = Modifier.meloXGlassSurface(
-                    shape = RoundedCornerShape(20.dp),
-                    material = MeloXGlassMaterial.Regular,
-                    tint = Color.Transparent,
-                    surfaceColor = meloXGlassMenuSurfaceColor(),
-                    spec = MeloXFrostedGlassSpec,
-                )
-                    .clip(RoundedCornerShape(20.dp))
-                    .border(0.5.dp, meloXGlassPopupRimColor(), RoundedCornerShape(20.dp)),
-                containerColor = Color.Transparent,
-                tonalElevation = 0.dp,
-                shadowElevation = 0.dp,
-            ) {
-                DropdownMenuItem(
-                    text = { Text(stringResource(R.string.message_copy)) },
-                    onClick = {
+                items = listOf(
+                    com.lladlam.melox.ui.glass.MeloXGlassMenuItem(
+                        label = stringResource(R.string.message_copy),
+                    ) {
                         val summary = message.text.ifBlank { message.resource?.title.orEmpty() }
                         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                         clipboard.setPrimaryClip(ClipData.newPlainText(context.getString(R.string.message_clipboard_label), summary))
                         menuExpanded = false
                     },
-                )
-            }
+                ),
+            )
         }
     }
 }
@@ -747,17 +1043,18 @@ private fun MessageBubble(
 @Composable
 private fun MessageResourceCard(resource: MeloXPrivateMessageResource, outgoing: Boolean) {
     Row(verticalAlignment = Alignment.CenterVertically) {
-        AsyncImage(
+        MeloXAsyncImage(
             model = resource.artworkUrl,
             contentDescription = null,
-            modifier = Modifier.size(46.dp).clip(RoundedCornerShape(8.dp)),
+            // Shared song/resource row cover 52dp/8dp (avatars stay circular, not rows).
+            modifier = Modifier.size(MeloXRowCover.size).clip(RoundedCornerShape(MeloXRowCover.radius)),
         )
         Column(Modifier.weight(1f).padding(horizontal = 9.dp)) {
             Text(resource.title, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(
                 resource.subtitle,
-                color = if (outgoing) Color.White.copy(alpha = .76f) else MaterialTheme.colorScheme.onSurface.copy(alpha = .55f),
-                fontSize = 11.sp,
+                color = if (outgoing) Color.White.copy(alpha = .76f) else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.68f),
+                fontSize = 12.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -775,6 +1072,7 @@ private fun formatFullMessageTime(timeMs: Long): String {
     return SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(normalized))
 }
 
+@Composable
 private fun formatMessageTime(timeMs: Long): String {
     val normalizedTimeMs = if (timeMs in 1 until 100_000_000_000L) timeMs * 1_000L else timeMs
     val date = Date(normalizedTimeMs)
@@ -786,7 +1084,7 @@ private fun formatMessageTime(timeMs: Long): String {
             SimpleDateFormat("h:mm a", Locale.getDefault()).format(date)
         now.get(Calendar.YEAR) == messageCal.get(Calendar.YEAR) &&
             now.get(Calendar.DAY_OF_YEAR) - messageCal.get(Calendar.DAY_OF_YEAR) == 1 ->
-            "Yesterday"
+            stringResource(R.string.messages_yesterday)
         else -> SimpleDateFormat("M/d/yy", Locale.getDefault()).format(date)
     }
 }

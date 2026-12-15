@@ -108,47 +108,111 @@ class MeloXAutoMixAudioAnalyzer(private val context: Context) {
     // preventing unrelated visual analysis from spawning an unbounded decoder set.
     private val decodePermits = Semaphore(2)
 
+    /**
+     * Legacy numeric-identity entry point. Kept for existing callers, but a
+     * Long derived from `mediaId.hashCode()` (the old analysisSongId) is only
+     * 32 bits: collisions serve one track's BPM/beat grid for another. New
+     * callers must use the String-identity overload with a stable identity
+     * (e.g. the mediaId itself), which is SHA-256 hashed into every key.
+     */
     suspend fun analyze(
         songId: Long,
         uri: Uri,
         windowStartMs: Long = 0L,
         windowDurationMs: Long = Long.MAX_VALUE,
+        explicitUserRequest: Boolean = false,
+    ): MeloXAutoMixTrackAnalysis = analyzeInternal(
+        diagnosticId = songId,
+        cacheKey = "$songId|$uri|$windowStartMs|$windowDurationMs",
+        persistentKey = "$ANALYSIS_VERSION|$songId|$windowStartMs|$windowDurationMs",
+        uri = uri,
+        windowStartMs = windowStartMs,
+        windowDurationMs = windowDurationMs,
+        explicitUserRequest = explicitUserRequest,
+    )
+
+    /**
+     * Stable-identity entry point: [identity] is any string that uniquely and
+     * durably names the track (mediaId, "source:resourceId", ...). It is
+     * SHA-256 hashed before entering memory/persistent keys, so identity
+     * strength no longer depends on a 32-bit hashCode and raw ids do not land
+     * in file names.
+     *
+     * Unless [explicitUserRequest] (user pressed analyze), a cache miss while
+     * AutoMix/smart queue are off throws [MeloXAnalysisNotOptedInException]
+     * instead of downloading/decoding the full track. Cache hits are always
+     * served: reading a stored analysis costs no download.
+     */
+    suspend fun analyze(
+        identity: String,
+        uri: Uri,
+        windowStartMs: Long = 0L,
+        windowDurationMs: Long = Long.MAX_VALUE,
+        explicitUserRequest: Boolean = false,
+    ): MeloXAutoMixTrackAnalysis {
+        require(identity.isNotBlank()) { "analysis identity must not be blank" }
+        val digest = identityDigest(identity)
+        return analyzeInternal(
+            diagnosticId = digest.take(15).toLongOrNull(16) ?: 0L,
+            cacheKey = "id:$digest|$uri|$windowStartMs|$windowDurationMs",
+            persistentKey = persistentKeyForDigest(digest, windowStartMs, windowDurationMs),
+            uri = uri,
+            windowStartMs = windowStartMs,
+            windowDurationMs = windowDurationMs,
+            explicitUserRequest = explicitUserRequest,
+        )
+    }
+
+    private suspend fun analyzeInternal(
+        diagnosticId: Long,
+        cacheKey: String,
+        persistentKey: String,
+        uri: Uri,
+        windowStartMs: Long,
+        windowDurationMs: Long,
+        explicitUserRequest: Boolean,
     ): MeloXAutoMixTrackAnalysis =
         withContext(Dispatchers.IO) {
-            val key = "$songId|$uri|$windowStartMs|$windowDurationMs"
-            val persistentKey = "$ANALYSIS_VERSION|$songId|$windowStartMs|$windowDurationMs"
             if (MeloXAudioAnalysisPreferences.persistentEnabled(context)) {
                 persistentStore.get(persistentKey)?.let {
-                    MeloXAutoMixDiagnostics.cacheHit(songId, cacheSize())
+                    MeloXAutoMixDiagnostics.cacheHit(diagnosticId, cacheSize())
                     return@withContext it
                 }
             }
-            cached(key)?.let {
-                MeloXAutoMixDiagnostics.cacheHit(songId, cacheSize())
+            cached(cacheKey)?.let {
+                MeloXAutoMixDiagnostics.cacheHit(diagnosticId, cacheSize())
                 return@withContext it
             }
+            if (!explicitUserRequest &&
+                !MeloXAudioAnalysisPreferences.analysisOptedIn(context)
+            ) {
+                // No consumer for this analysis (AutoMix/smart off): refuse
+                // the full-track download/decode. Checked after cache hits
+                // and before any extractor/network work.
+                throw MeloXAnalysisNotOptedInException()
+            }
             val pending = CompletableDeferred<Result<MeloXAutoMixTrackAnalysis>>()
-            val existing = inFlight.putIfAbsent(key, pending)
+            val existing = inFlight.putIfAbsent(cacheKey, pending)
             if (existing != null) return@withContext existing.await().getOrThrow()
-            MeloXAutoMixDiagnostics.started(songId)
+            MeloXAutoMixDiagnostics.started(diagnosticId)
             try {
                 val result = decodePermits.withPermit {
-                    cached(key) ?: decode(uri, windowStartMs, windowDurationMs).also {
-                        putCached(key, it)
+                    cached(cacheKey) ?: decode(uri, windowStartMs, windowDurationMs).also {
+                        putCached(cacheKey, it)
                         if (MeloXAudioAnalysisPreferences.persistentEnabled(context)) {
                             persistentStore.put(persistentKey, it)
                         }
                     }
                 }
                 pending.complete(Result.success(result))
-                MeloXAutoMixDiagnostics.completed(songId, result.bpm, cacheSize())
+                MeloXAutoMixDiagnostics.completed(diagnosticId, result.bpm, cacheSize())
                 result
             } catch (error: Throwable) {
                 pending.complete(Result.failure(error))
-                MeloXAutoMixDiagnostics.failed(songId, error.message ?: error::class.java.simpleName)
+                MeloXAutoMixDiagnostics.failed(diagnosticId, error.message ?: error::class.java.simpleName)
                 throw error
             } finally {
-                inFlight.remove(key, pending)
+                inFlight.remove(cacheKey, pending)
             }
         }
 
@@ -158,7 +222,18 @@ class MeloXAutoMixAudioAnalyzer(private val context: Context) {
             persistentStore.get("$ANALYSIS_VERSION|$songId|-30000|30000") != null
     }
 
+    /** String-identity counterpart of [hasPersistentAnalysis]. */
+    fun hasPersistentAnalysis(identity: String): Boolean {
+        if (!MeloXAudioAnalysisPreferences.persistentEnabled(context)) return false
+        val digest = identityDigest(identity)
+        return persistentStore.get(persistentKeyForDigest(digest, 0L, 30_000L)) != null &&
+            persistentStore.get(persistentKeyForDigest(digest, -30_000L, 30_000L)) != null
+    }
+
     fun hasPersistentFullAnalysis(songId: Long): Boolean = persistentFullAnalysis(songId) != null
+
+    fun hasPersistentFullAnalysis(identity: String): Boolean =
+        persistentFullAnalysis(identity) != null
 
     /**
      * 已持久化的整曲分析（0..MAX 窗口）。返回非空时调用方无需再下载/解码音源，
@@ -167,6 +242,22 @@ class MeloXAutoMixAudioAnalyzer(private val context: Context) {
     fun persistentFullAnalysis(songId: Long): MeloXAutoMixTrackAnalysis? {
         if (!MeloXAudioAnalysisPreferences.persistentEnabled(context)) return null
         return persistentStore.get("$ANALYSIS_VERSION|$songId|0|${Long.MAX_VALUE}")
+    }
+
+    /** String-identity counterpart of [persistentFullAnalysis]. */
+    fun persistentFullAnalysis(identity: String): MeloXAutoMixTrackAnalysis? {
+        if (!MeloXAudioAnalysisPreferences.persistentEnabled(context)) return null
+        return persistentStore.get(
+            persistentKeyForDigest(identityDigest(identity), 0L, Long.MAX_VALUE),
+        )
+    }
+
+    /** Drops the persisted entries for [identity] (all standard windows). */
+    fun removePersistentAnalysis(identity: String) {
+        val digest = identityDigest(identity)
+        persistentStore.remove(persistentKeyForDigest(digest, 0L, 30_000L))
+        persistentStore.remove(persistentKeyForDigest(digest, -30_000L, 30_000L))
+        persistentStore.remove(persistentKeyForDigest(digest, 0L, Long.MAX_VALUE))
     }
 
     fun clear() {
@@ -224,11 +315,13 @@ class MeloXAutoMixAudioAnalyzer(private val context: Context) {
                 requestedStartMs
             }
             val startMs = requestedAbsoluteStartMs.coerceIn(0L, sourceDurationMs)
-            val endMs = if (requestedDurationMs == Long.MAX_VALUE) {
-                sourceDurationMs
+            val uncappedEndMs = if (requestedDurationMs == Long.MAX_VALUE) {
+                sourceDurationMs.takeIf { it > 0L } ?: Long.MAX_VALUE
             } else {
                 (startMs + requestedDurationMs).coerceAtMost(sourceDurationMs.takeIf { it > 0L } ?: Long.MAX_VALUE)
             }
+            // Bound the decode even for unknown-duration / multi-hour sources.
+            val endMs = minOf(uncappedEndMs, startMs + MAX_ANALYSIS_WINDOW_MS)
             if (startMs > 0L) {
                 extractor.seekTo(startMs * 1_000L, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
             }
@@ -472,6 +565,24 @@ class MeloXAutoMixAudioAnalyzer(private val context: Context) {
         private const val AUDIBLE_THRESHOLD = .035f
         private const val MAX_CACHE_ENTRIES = 1
         private const val ANALYSIS_VERSION = "v2"
+
+        /**
+         * Hard cap on one decode window. Full-track analysis of a multi-hour
+         * file otherwise decodes (and frame-buffers) without bound; AutoMix
+         * only needs song-length timelines, and tail windows (-30 s) still
+         * anchor at the real end of track.
+         */
+        const val MAX_ANALYSIS_WINDOW_MS = 20L * 60L * 1_000L
+
+        /** SHA-256 of a stable track identity; see analyze(identity, ...). */
+        internal fun identityDigest(identity: String): String =
+            MeloXAudioAnalysisStore.sha256Hex(identity)
+
+        private fun persistentKeyForDigest(
+            digest: String,
+            windowStartMs: Long,
+            windowDurationMs: Long,
+        ): String = "$ANALYSIS_VERSION|id:$digest|$windowStartMs|$windowDurationMs"
 
         private fun estimateTempo(frames: List<MeloXAutoMixFrame>): TempoEstimate {
             val signal = frames.map { (it.onset * .80f + it.novelty * .20f).toDouble() }

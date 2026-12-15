@@ -1,6 +1,8 @@
 package com.lladlam.melox.ui.legal
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,11 +19,13 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -106,10 +110,12 @@ fun MeloXLegalLinks(
 fun MeloXThirdPartyMusicSourceConsentDialog(
     onReject: () -> Unit,
     onAccept: () -> Unit,
+    visible: Boolean = true,
 ) {
     var showPolicy by remember { mutableStateOf(false) }
-    MeloXGlassDialog(visible = true, onDismiss = {}) {
+    MeloXGlassDialog(visible = visible, onDismiss = {}, dismissible = false) {
         Text(stringResource(R.string.legal_third_party_title), style = MaterialTheme.typography.titleLarge)
+        Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
         Text(
             stringResource(R.string.legal_third_party_body),
             modifier = Modifier.padding(top = 9.dp),
@@ -127,6 +133,16 @@ fun MeloXThirdPartyMusicSourceConsentDialog(
             color = MeloXSystemColors.Blue,
             fontWeight = FontWeight.Medium,
         )
+        // Non-dismissible by design (onDismiss = {}): say so instead of
+        // letting outside taps feel like a dead dialog.
+        Text(
+            "此弹窗无法点外关闭，请阅读后选择同意或不同意。",
+            modifier = Modifier.padding(top = 10.dp),
+            color = MaterialTheme.colorScheme.onSurface.copy(alpha = .52f),
+            fontSize = 12.sp,
+            lineHeight = 17.sp,
+        )
+        }
         Row(
             Modifier.fillMaxWidth().padding(top = 12.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -136,11 +152,13 @@ fun MeloXThirdPartyMusicSourceConsentDialog(
                 modifier = Modifier.weight(1f),
                 style = MeloXGlassButtonStyle.Plain,
             ) { Text(stringResource(R.string.legal_disagree)) }
+            // Primary confirm is brand-red prominent everywhere; the
+            // destructive tier is a different red reserved for deletion.
             MeloXGlassButton(
                 onClick = onAccept,
                 modifier = Modifier.weight(1f),
                 style = MeloXGlassButtonStyle.BorderedProminent,
-            ) { Text(stringResource(R.string.legal_agree_enable)) }
+            ) { Text(stringResource(R.string.legal_agree_enable), color = Color.White) }
         }
     }
     if (showPolicy) {
@@ -158,7 +176,7 @@ private fun LegalLink(text: String, tint: Color, onClick: () -> Unit) {
         modifier = Modifier
             .clip(MaterialTheme.shapes.small)
             .clickable(role = Role.Button, onClick = onClick)
-            .padding(horizontal = 4.dp, vertical = 5.dp),
+            .padding(horizontal = 6.dp, vertical = 10.dp),
         color = tint,
         fontSize = 13.sp,
         fontWeight = FontWeight.Medium,
@@ -171,15 +189,22 @@ fun MeloXLegalDocumentDialog(
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
-    val blocks = remember(document) {
-        val source = context.assets.open(document.assetPath).bufferedReader().use { it.readText() }
-        val localized = if (MeloXLyricScript.fromSystem() == MeloXLyricScript.Traditional) {
-            MeloXLyricScriptConverter.convertText(source, MeloXLyricScript.Traditional)
-        } else {
-            source
+    // Asset read + script conversion + parse are heavy enough to jank the
+    // first frame; do them on IO and show a spinner meanwhile.
+    val blocksState = produceState<List<LegalBlock>?>(initialValue = null, document) {
+        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            runCatching {
+                val source = context.assets.open(document.assetPath).bufferedReader().use { it.readText() }
+                val localized = if (MeloXLyricScript.fromSystem() == MeloXLyricScript.Traditional) {
+                    MeloXLyricScriptConverter.convertText(source, MeloXLyricScript.Traditional)
+                } else {
+                    source
+                }
+                parseLegalDocument(localized)
+            }.getOrDefault(emptyList())
         }
-        parseLegalDocument(localized)
     }
+    val blocks = blocksState.value
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -206,7 +231,7 @@ fun MeloXLegalDocumentDialog(
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(36.dp)
+                            .size(44.dp)
                             .clip(CircleShape)
                             .clickable(role = Role.Button, onClick = onDismiss),
                         contentAlignment = Alignment.Center,
@@ -215,7 +240,7 @@ fun MeloXLegalDocumentDialog(
                             symbol = MeloXSymbol.Xmark,
                             modifier = Modifier.size(16.dp),
                             color = MaterialTheme.colorScheme.onSurface,
-                            contentDescription = document.localizedTitle(context),
+                            contentDescription = stringResource(R.string.action_close),
                             iconSize = 15.sp,
                         )
                     }
@@ -227,10 +252,14 @@ fun MeloXLegalDocumentDialog(
                         fontWeight = FontWeight.SemiBold,
                         textAlign = TextAlign.Center,
                     )
-                    Spacer(Modifier.size(36.dp))
+                    Spacer(Modifier.size(44.dp))
                 }
 
-                LazyColumn(
+                if (blocks == null) {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator()
+                    }
+                } else LazyColumn(
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = androidx.compose.foundation.layout.PaddingValues(
                         start = 22.dp,
@@ -239,7 +268,7 @@ fun MeloXLegalDocumentDialog(
                         bottom = 32.dp,
                     ),
                 ) {
-                    itemsIndexed(blocks) { index, block ->
+                    itemsIndexed(blocks.orEmpty()) { index, block ->
                         LegalBlockText(
                             block = block,
                             first = index == 0,
@@ -256,9 +285,11 @@ fun MeloXFirstLaunchLegalConsent(
     onAgree: () -> Unit,
     onDecline: () -> Unit,
     onOpenProject: () -> Unit,
+    visible: Boolean = true,
 ) {
-    MeloXGlassDialog(visible = true, onDismiss = {}) {
+    MeloXGlassDialog(visible = visible, onDismiss = {}, dismissible = false) {
         Text(stringResource(R.string.legal_welcome), style = MaterialTheme.typography.titleLarge)
+        Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
         Text(
             text = stringResource(R.string.legal_welcome_body),
             modifier = Modifier.padding(top = 9.dp),
@@ -270,7 +301,7 @@ fun MeloXFirstLaunchLegalConsent(
         Text(
             text = stringResource(R.string.legal_agree_note),
             modifier = Modifier.padding(top = 8.dp),
-            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.54f),
+            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.68f),
             fontSize = 12.sp,
             lineHeight = 17.sp,
         )
@@ -285,6 +316,16 @@ fun MeloXFirstLaunchLegalConsent(
             fontSize = 13.sp,
             fontWeight = FontWeight.Medium,
         )
+        // Non-dismissible by design (onDismiss = {}): say so instead of
+        // letting outside taps feel like a dead dialog.
+        Text(
+            "阅读后点击同意继续；此弹窗无法点外关闭。",
+            modifier = Modifier.padding(top = 6.dp),
+            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.52f),
+            fontSize = 12.sp,
+            lineHeight = 17.sp,
+        )
+        }
         // ★ 2026-10-07 用户报障：「不同意并退出」被挤成**两行**。
         //
         //   算一下就知道这不是偶发，是必然：屏宽 360dp → 弹窗 304dp（两侧各 28dp）
@@ -320,6 +361,7 @@ fun MeloXFirstLaunchLegalConsent(
                     textAlign = TextAlign.Center,
                 )
             }
+            // Primary confirm is brand-red prominent everywhere.
             MeloXGlassButton(
                 onClick = onAgree,
                 modifier = Modifier.weight(1f),
@@ -328,6 +370,7 @@ fun MeloXFirstLaunchLegalConsent(
             ) {
                 Text(
                     text = stringResource(R.string.legal_agree_continue),
+                    color = Color.White,
                     fontSize = 15.sp,
                     textAlign = TextAlign.Center,
                 )

@@ -42,6 +42,9 @@ data class MeloXLanPlayback(
     val ready: Boolean = false,
     val ended: Boolean = false,
     val sampleTimeMs: Long = 0L,
+    /** Media3 repeat mode: 0=off, 1=one, 2=all. Synced in Together. */
+    val repeatMode: Int = 0,
+    val shuffle: Boolean = false,
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("playing", playing)
@@ -58,6 +61,8 @@ data class MeloXLanPlayback(
         .put("ready", ready)
         .put("ended", ended)
         .put("serverTimeMs", sampleTimeMs)
+        .put("repeatMode", repeatMode)
+        .put("shuffle", shuffle)
         .apply {
             artworkUrl?.let { put("artworkUrl", it) }
             trackId?.let { put("trackId", it) }
@@ -85,6 +90,8 @@ data class MeloXLanPlayback(
                 ready = value.optBoolean("ready"),
                 ended = value.optBoolean("ended"),
                 sampleTimeMs = value.optLong("serverTimeMs"),
+                repeatMode = value.optInt("repeatMode", 0).coerceIn(0, 2),
+                shuffle = value.optBoolean("shuffle"),
             )
         }
     }
@@ -197,11 +204,14 @@ data class MeloXLanCastHandshake(
     val port: Int,
     val format: MeloXLanCastFormat,
     val token: String = "",
+    /** Receiver writes 1-byte heartbeats on the PCM socket (death detection). */
+    val heartbeat: Boolean = false,
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("castPort", port)
         .put("format", format.toJson())
         .put("castToken", token)
+        .put("castHeartbeat", heartbeat)
 }
 
 /**
@@ -211,6 +221,8 @@ data class MeloXLanCastHandshake(
 data class MeloXLanRelay(
     val baseUrl: String,
     val token: String,
+    /** Relay URIs carry a bearer token: they must never be persisted. */
+    val transient: Boolean = true,
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("baseUrl", baseUrl)
@@ -226,6 +238,20 @@ data class MeloXLanRelay(
     }
 }
 
+/**
+ * Returns a persistable form of [uri], or null when nothing safe can be
+ * stored. `melox-lan://` relay URIs embed a bearer token, so they are
+ * rewritten to the re-resolvable NetEase form for [mediaId] (or dropped).
+ */
+internal fun meloXPersistableUri(uri: String?, mediaId: String): String? {
+    if (uri.isNullOrBlank()) return null
+    if (uri.startsWith("melox-lan://", ignoreCase = true)) {
+        val songId = mediaId.toLongOrNull()?.takeIf { it > 0L } ?: return null
+        return "melox://song/$songId"
+    }
+    return uri
+}
+
 internal data class MeloXLanDevice(
     val deviceId: String,
     val name: String,
@@ -238,7 +264,13 @@ internal data class MeloXLanDevice(
     val trusted: Boolean = false,
     val capabilities: Set<String> = emptySet(),
     val playback: MeloXLanPlayback = MeloXLanPlayback(),
+    /** Stable identity, only learned after PIN auth; [deviceId] may be ephemeral pre-auth. */
+    val stableDeviceId: String? = null,
 ) {
+    /**
+     * Pre-auth announce form. Deliberately leaks no model, app version or
+     * stable device id: [deviceId] here is the rotating ephemeral id.
+     */
     fun toJson(includeAddress: Boolean = true): JSONObject = JSONObject()
         .put("magic", MELOX_LAN_MAGIC)
         .put("v", MELOX_LAN_VERSION)
@@ -246,8 +278,6 @@ internal data class MeloXLanDevice(
         .put("deviceId", deviceId)
         .put("name", name)
         .put("platform", platform)
-        .put("model", model)
-        .put("appVersion", appVersion)
         .put("port", port)
         // Discovery is unauthenticated: never claim trust or leak playback
         // state here. Trust is only established by the PIN handshake.
@@ -284,6 +314,54 @@ internal class MeloXLanPreferences(context: Context) {
         get() = prefs.getString("device_name", null)
             ?: "${Build.MODEL} · MeloX".also { prefs.edit().putString("device_name", it).apply() }
 
+    /**
+     * Rotating id used in unauthenticated discovery. The stable [deviceId]
+     * is only revealed inside an authenticated session, so passive LAN
+     * listeners cannot fingerprint/track this device across networks.
+     */
+    val ephemeralDeviceId: String
+        get() {
+            val now = System.currentTimeMillis()
+            val existing = prefs.getString("ephemeral_id", null)
+            val expiresAt = prefs.getLong("ephemeral_expires_at", 0L)
+            if (!existing.isNullOrBlank() && now < expiresAt) return existing
+            val fresh = UUID.randomUUID().toString()
+            prefs.edit()
+                .putString("ephemeral_id", fresh)
+                .putLong("ephemeral_expires_at", now + EPHEMERAL_ID_TTL_MS)
+                .apply()
+            return fresh
+        }
+
+    /** Discovery-visible name with the hardware model stripped out. */
+    val discoveryName: String
+        get() {
+            val name = deviceName
+            val model = Build.MODEL.orEmpty()
+            val cleaned = if (model.isNotBlank() && name.contains(model)) {
+                name.replace(model, "").trim(' ', '·', '-').ifBlank { "MeloX" }
+            } else {
+                name
+            }
+            return "$cleaned · ${ephemeralDeviceId.takeLast(4)}"
+        }
+
+    /** Sensitive inbound actions from untrusted peers need on-device confirmation. */
+    var requireSensitiveConfirmation: Boolean
+        get() = prefs.getBoolean("require_sensitive_confirmation", true)
+        set(value) = prefs.edit().putBoolean("require_sensitive_confirmation", value).apply()
+
+    /**
+     * Legacy fallback: accept/send the raw PIN in the hello (old peers).
+     * Off by default; enabling it re-exposes the PIN on the wire.
+     */
+    var allowLegacyPinAuth: Boolean
+        get() = prefs.getBoolean("allow_legacy_pin_auth", false)
+        set(value) = prefs.edit().putBoolean("allow_legacy_pin_auth", value).apply()
+
+    val pinEpoch: Int
+        get() = prefs.getInt("pin_epoch", 0)
+
     var enabled: Boolean
         get() = prefs.getBoolean("enabled", false)
         set(value) = prefs.edit().putBoolean("enabled", value).apply()
@@ -297,13 +375,94 @@ internal class MeloXLanPreferences(context: Context) {
             ?.takeIf { it.length == 6 && it.all(Char::isDigit) }
             ?: newPin().also { prefs.edit().putString("pin", it).apply() }
 
-    fun regeneratePin(): String = newPin()
-        .also { prefs.edit().putString("pin", it).apply() }
+    /**
+     * Rotates the PIN and bumps [pinEpoch]. With [revokeTrusted] the trusted
+     * list is cleared too; the runtime additionally drops live sessions
+     * (untrusted always, trusted only when [revokeTrusted]).
+     */
+    fun regeneratePin(revokeTrusted: Boolean = false): String {
+        val fresh = newPin()
+        val editor = prefs.edit()
+            .putString("pin", fresh)
+            .putInt("pin_epoch", pinEpoch + 1)
+        if (revokeTrusted) editor.remove("trusted_devices")
+        editor.apply()
+        return fresh
+    }
 
     private fun newPin(): String = "%06d".format(SecureRandom().nextInt(1_000_000))
 
+    /**
+     * A trusted entry only counts when it is secret-bound (see
+     * [bindTrustedSecret]). Legacy entries that carry nothing but a
+     * self-reported deviceId never grant the trusted tier: anyone on the
+     * LAN could claim that id. They stay listed so the user can see and
+     * re-confirm them, but [isTrusted] is false until re-trusted.
+     */
     fun isTrusted(deviceId: String): Boolean =
-        trustedDevices().any { it.optString("deviceId") == deviceId }
+        trustedEntry(deviceId)?.optString("secret").isNullOrBlank().not()
+
+    fun trustedEntry(deviceId: String): JSONObject? =
+        trustedDevices().firstOrNull { it.optString("deviceId") == deviceId }
+
+    /** True for pre-secret trusted entries that need user re-confirmation. */
+    fun isLegacyTrusted(deviceId: String): Boolean {
+        val entry = trustedEntry(deviceId) ?: return false
+        return entry.optString("secret").isBlank() && !entry.optBoolean("pendingTrust")
+    }
+
+    /** User tapped trust; the secret is issued on the peer's next identify. */
+    fun isPendingTrust(deviceId: String): Boolean =
+        trustedEntry(deviceId)?.optBoolean("pendingTrust") == true
+
+    /**
+     * Binds [secret] to the trusted entry for [deviceId] (issued by this
+     * device at trust time, presented back as an HMAC proof by the peer).
+     * The secret lives only in this private prefs file, like the PIN.
+     */
+    fun bindTrustedSecret(deviceId: String, name: String, platform: String, secret: String) {
+        if (deviceId.isBlank() || secret.isBlank()) return
+        val devices = trustedDevices().filterNot { it.optString("deviceId") == deviceId }.toMutableList()
+        devices += JSONObject()
+            .put("deviceId", deviceId)
+            .put("name", name)
+            .put("platform", platform)
+            .put("secret", secret)
+            .put("boundAt", System.currentTimeMillis())
+        val array = JSONArray()
+        devices.forEach(array::put)
+        prefs.edit().putString("trusted_devices", array.toString()).apply()
+    }
+
+    // ---- Secrets other devices issued to us when they trusted us ----
+
+    fun peerTrustSecret(serverDeviceId: String): String? {
+        if (serverDeviceId.isBlank()) return null
+        val raw = prefs.getString("peer_trust_secrets", null) ?: return null
+        return runCatching { JSONObject(raw).optString(serverDeviceId) }
+            .getOrNull()?.takeIf(String::isNotBlank)
+    }
+
+    fun storePeerTrustSecret(serverDeviceId: String, secret: String) {
+        if (serverDeviceId.isBlank() || secret.isBlank()) return
+        val map = runCatching {
+            JSONObject(prefs.getString("peer_trust_secrets", null) ?: "{}")
+        }.getOrDefault(JSONObject())
+        map.put(serverDeviceId, secret)
+        prefs.edit().putString("peer_trust_secrets", map.toString()).apply()
+    }
+
+    fun clearPeerTrustSecret(serverDeviceId: String) {
+        val raw = prefs.getString("peer_trust_secrets", null) ?: return
+        val map = runCatching { JSONObject(raw) }.getOrNull() ?: return
+        map.remove(serverDeviceId)
+        prefs.edit().putString("peer_trust_secrets", map.toString()).apply()
+    }
+
+    /** One-time legacy plaintext cache-key cleanup migration marker. */
+    var legacyCacheKeysCleaned: Boolean
+        get() = prefs.getBoolean("legacy_cache_keys_cleaned_v1", false)
+        set(value) = prefs.edit().putBoolean("legacy_cache_keys_cleaned_v1", value).apply()
 
     fun trustedDevices(): List<JSONObject> {
         val raw = prefs.getString("trusted_devices", null) ?: return emptyList()
@@ -337,14 +496,23 @@ internal class MeloXLanPreferences(context: Context) {
 
     fun addTrusted(deviceId: String, name: String, platform: String) {
         if (deviceId.isBlank()) return
+        // Re-trusting an already secret-bound device keeps its binding;
+        // anything else becomes pending until the peer next identifies
+        // (after PIN proof), when the server issues its device secret.
+        if (isTrusted(deviceId)) return
         val devices = trustedDevices().filterNot { it.optString("deviceId") == deviceId }.toMutableList()
         devices += JSONObject()
             .put("deviceId", deviceId)
             .put("name", name)
             .put("platform", platform)
+            .put("pendingTrust", true)
         val array = JSONArray()
         devices.forEach(array::put)
         prefs.edit().putString("trusted_devices", array.toString()).apply()
+    }
+
+    fun clearTrusted() {
+        prefs.edit().remove("trusted_devices").apply()
     }
 
     fun removeTrusted(deviceId: String) {
@@ -353,3 +521,5 @@ internal class MeloXLanPreferences(context: Context) {
         prefs.edit().putString("trusted_devices", array.toString()).apply()
     }
 }
+
+private const val EPHEMERAL_ID_TTL_MS = 15 * 60_000L

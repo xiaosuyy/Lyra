@@ -49,9 +49,9 @@ class KugouDiscoveryClient(
         newSongLimit: Int = 12,
         rankingLimit: Int = 8,
     ): MusicHomeFeed {
-        val playlists = runCatching { recommendedPlaylists(playlistLimit) }.getOrDefault(emptyList())
-        val newSongs = runCatching { newSongs(newSongLimit) }.getOrDefault(emptyList())
-        val rankings = runCatching { rankings(rankingLimit) }.getOrDefault(emptyList())
+        val playlists = runCatching { recommendedPlaylists(playlistLimit) }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrDefault(emptyList())
+        val newSongs = runCatching { newSongs(newSongLimit) }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrDefault(emptyList())
+        val rankings = runCatching { rankings(rankingLimit) }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrDefault(emptyList())
         return MusicHomeFeed(
             recommendedPlaylists = playlists,
             newSongs = newSongs,

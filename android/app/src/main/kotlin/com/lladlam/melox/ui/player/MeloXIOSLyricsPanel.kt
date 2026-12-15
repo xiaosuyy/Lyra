@@ -1,5 +1,7 @@
 package com.lladlam.melox.ui.player
 
+import com.lladlam.melox.ui.meloXUserMessage
+
 import com.lladlam.melox.core.lyrics.precedesLead
 
 import android.content.Context
@@ -722,7 +724,7 @@ private fun MeloXAppleMusicLyricsPanel(
                     )
                 }
             }
-            .onFailure { errorMessage = it.message ?: "歌词加载失败" }
+            .onFailure { errorMessage = it.meloXUserMessage("歌词加载失败") }
         // A newly selected item always enters from its lyric start anchor.
         // Subsequent seeks keep using the normal position callback above.
         holdTrackAtStart = false
@@ -753,12 +755,17 @@ private fun MeloXAppleMusicLyricsPanel(
     val hasSyllableSync = remember(renderedDocument) { lines.any { it.syllables.isNotEmpty() } }
     val bilibiliOffsetMs = rememberBilibiliLyricOffset(mediaId)
     val lyricAdvanceMs = effectiveBilibiliLyricAdvance(MeloXSettingsRuntime.lyricAdvanceMs, bilibiliOffsetMs)
-    val isBilibiliLyrics = remember(mediaId) { isBilibiliMediaId(mediaId) }
-    val usesWordByWordPresentation = hasSyllableSync && MeloXSettingsRuntime.lyricWordByWordEnabled
-    val timedAdvanceMs = if (isBilibiliLyrics || MeloXSettingsRuntime.lyricAdvanceAppliesToWordByWord) {
-        lyricAdvanceMs
-    } else 0L
-    val lineAdvanceMs = if (usesWordByWordPresentation) timedAdvanceMs else lyricAdvanceMs
+    // Line focus always uses global advance + per-song offset. The
+    // word-by-word (syllable) clock only gets the global advance when the
+    // "advance applies to word-by-word" toggle is on; the per-song offset
+    // always applies so surfaces stay aligned per song.
+    val timedAdvanceMs = bilibiliOffsetMs.toLong() +
+        if (MeloXSettingsRuntime.lyricAdvanceAppliesToWordByWord) {
+            MeloXSettingsRuntime.lyricAdvanceMs.toLong()
+        } else {
+            0L
+        }
+    val lineAdvanceMs = lyricAdvanceMs
     var highlightedIndex by remember(document) {
         mutableIntStateOf(
             renderedDocument?.highlightedIndex(
@@ -1524,9 +1531,9 @@ private fun MeloXAppleMusicLyricsPanel(
             }
             document != null && lines.isEmpty() -> {
                 Text(
-                    text = "暂无歌词",
+                    text = "纯音乐，请欣赏",
                     modifier = Modifier.align(Alignment.Center),
-                    color = Color.White.copy(alpha = 0.42f),
+                    color = Color.White.copy(alpha = 0.62f),
                     fontSize = 18.sp,
                 )
             }
@@ -1534,7 +1541,7 @@ private fun MeloXAppleMusicLyricsPanel(
                 Text(
                     text = "暂无歌词",
                     modifier = Modifier.align(Alignment.Center),
-                    color = Color.White.copy(alpha = 0.42f),
+                    color = Color.White.copy(alpha = 0.62f),
                     fontSize = 18.sp,
                 )
             }
@@ -1773,12 +1780,15 @@ private fun MeloXAppleMusicLyricsPanel(
                             edgeBlurDp = edgeBlur,
                             renderingQuality = renderingQuality,
                             showTranslation = MeloXSettingsRuntime.showLyricTranslation &&
-                                !line.translation.isNullOrBlank(),
+                                !line.translation.isNullOrBlank() &&
+                                (MeloXSettingsRuntime.lyricTranslationDisplayMode == MeloXLyricAnnotationDisplayMode.AllLines || isActiveLine),
                             showRomanization = MeloXSettingsRuntime.showLyricRomanization &&
                                 !line.romanization.isNullOrBlank() &&
                                 (MeloXSettingsRuntime.lyricRomanizationDisplayMode == MeloXLyricAnnotationDisplayMode.AllLines || isActiveLine),
-                            reserveTranslation = MeloXSettingsRuntime.showLyricTranslation && !line.translation.isNullOrBlank(),
-                            reserveRomanization = MeloXSettingsRuntime.showLyricRomanization && !line.romanization.isNullOrBlank(),
+                            reserveTranslation = MeloXSettingsRuntime.showLyricTranslation && !line.translation.isNullOrBlank() &&
+                                (MeloXSettingsRuntime.lyricTranslationDisplayMode == MeloXLyricAnnotationDisplayMode.AllLines || isActiveLine),
+                            reserveRomanization = MeloXSettingsRuntime.showLyricRomanization && !line.romanization.isNullOrBlank() &&
+                                (MeloXSettingsRuntime.lyricRomanizationDisplayMode == MeloXLyricAnnotationDisplayMode.AllLines || isActiveLine),
                             onMeasured = { measured ->
                                 if (measured > 0 && rowHeightsPx[index] != measured) rowHeightsPx[index] = measured
                             },
@@ -1786,7 +1796,8 @@ private fun MeloXAppleMusicLyricsPanel(
                             onClick = { onInterfaceInteraction(); state.seekTo(line.timeMs) },
                             longPressShareEnabled = MeloXSettingsRuntime.lyricLongPressShareEnabled,
                             onLongClick = {
-                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                if (MeloXSettingsRuntime.hapticFeedbackEnabled)
+                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                 onInterfaceInteraction()
                                 shareInitialIndex = index
                             },
@@ -1824,12 +1835,15 @@ private fun MeloXAppleMusicLyricsPanel(
         //    挂到根节点（`LazyColumn` 的祖先）后：祖先与后代在同一条命中路径上，
         //    不构成遮挡，歌词在任何位置都能滚。
     }
-    shareInitialIndex?.let { initial ->
+    // Retained index keeps content for the exit animation.
+    val retainedShareIndex = com.lladlam.melox.ui.glass.rememberLastNonNull(shareInitialIndex)
+    retainedShareIndex?.let { initial ->
         MeloXLyricShareDialog(
             state = state,
             lines = lines,
             initialIndex = initial,
             onDismiss = { shareInitialIndex = null },
+            visible = shareInitialIndex != null,
         )
     }
 }
@@ -2046,7 +2060,7 @@ private fun MeloXUpstreamLyricLine(
                 style = TextStyle(
                     shadow = if (quantizedBlur > .05f) {
                         Shadow(
-                            color = Color.White.copy(alpha = .48f),
+                            color = Color.White.copy(alpha = 0.62f),
                             offset = Offset.Zero,
                             blurRadius = quantizedBlur,
                         )

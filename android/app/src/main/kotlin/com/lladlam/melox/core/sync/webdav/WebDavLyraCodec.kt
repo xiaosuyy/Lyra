@@ -172,8 +172,8 @@ object WebDavLyraCodec {
                 .filter(String::isNotEmpty)
                 .map { MusicArtistRef(name = it) }
                 .ifEmpty { listOf(MusicArtistRef(name = "未知歌手")) },
-            album = album.takeIf(String::isNotBlank)?.let { MusicAlbumRef(name = it, artworkUrl = coverUrl) },
-            artworkUrl = coverUrl,
+            album = album.takeIf(String::isNotBlank)?.let { MusicAlbumRef(name = it, artworkUrl = coverUrl?.let(MeloXTrackJson::sanitizeArtworkUrl)) },
+            artworkUrl = coverUrl?.let(MeloXTrackJson::sanitizeArtworkUrl),
             durationMs = durationMs.takeIf { it > 0L },
             availability = TrackAvailability.Playable,
         )
@@ -193,7 +193,7 @@ object WebDavLyraCodec {
             .put("album", track.album?.name.orEmpty())
             .put("albumId", 0)
             .put("durationMs", track.durationMs ?: 0L)
-            .put("coverUrl", track.artworkUrl?.takeIf { it.isNotBlank() && !it.startsWith("file:") && !it.startsWith("content:") } ?: JSONObject.NULL)
+            .put("coverUrl", track.artworkUrl?.takeIf { it.isNotBlank() && !it.startsWith("file:") && !it.startsWith("content:") }?.let(MeloXTrackJson::sanitizeArtworkUrl) ?: JSONObject.NULL)
             .put("mediaUri", JSONObject.NULL)
             .put("addedAt", addedAt)
             .put("userLyricOffsetMs", 0)
@@ -225,7 +225,7 @@ object WebDavLyraCodec {
         val audio = value.optJsonString("audioId")
             ?: value.optLong("id").takeIf { it != 0L }?.toString()
             ?: return null
-        val cover = value.optJsonString("coverUrl")
+        val cover = value.optJsonString("coverUrl")?.let(MeloXTrackJson::sanitizeArtworkUrl)
         val sourceId = parseChannelLenient(meloXSourceValueOf(channel)) ?: return null
         return MusicTrack(
             id = MusicResourceId(sourceId, audio),

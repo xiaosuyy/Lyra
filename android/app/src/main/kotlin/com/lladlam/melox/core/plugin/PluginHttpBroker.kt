@@ -172,7 +172,6 @@ class PluginHttpBroker internal constructor(
         } finally { calls.remove(call) }
     }
 
-    /** Progressive media can stream longer than API requests; redirects stay disabled. */
     private fun credentialHeader(url: HttpUrl): Pair<String, String> {
         check(accountCurrent()) { "plugin account changed" }
         val auth = manifest.authentication ?: error("credential permission denied")
@@ -183,64 +182,161 @@ class PluginHttpBroker internal constructor(
         return auth.header to (auth.prefix + lease.token)
     }
 
-    fun mediaClient(credentialRequested: Boolean = false): OkHttpClient = client.newBuilder().callTimeout(0, TimeUnit.SECONDS)
-        .readTimeout(15, TimeUnit.SECONDS).addInterceptor { chain ->
-            val call = chain.call()
-            calls.add(call)
-            try {
-                check(!closed && accountCurrent()) { "plugin media session revoked" }
-                authorize(chain.request().url)
-                val response = chain.proceed(chain.request())
-                val body = response.body
-                if (body == null) {
-                    calls.remove(call)
-                    response
-                } else {
-                    val guarded = object : okio.ForwardingSource(body.source()) {
-                        override fun read(sink: okio.Buffer, byteCount: Long): Long {
-                            if (closed || !accountCurrent()) {
-                                call.cancel()
-                                throw java.io.IOException("plugin media session revoked")
+    /**
+     * Progressive-media client. The initial URL must be on a manifest
+     * domain (authorize), but signed CDNs routinely 302 to a different
+     * host: redirects are followed manually (max 5 hops) with every hop
+     * re-checked — HTTPS/443 only, no userinfo, and DNS answers must be
+     * public-only (PluginPublicDns allowAnyPublicHost), so a redirect can
+     * never reach loopback/LAN/metadata addresses. Credentials and
+     * sensitive headers are never forwarded to a different host.
+     */
+    fun mediaClient(credentialRequested: Boolean = false): OkHttpClient =
+        client.newBuilder()
+            .callTimeout(0, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .dns(PluginPublicDns(manifest.networkDomains, allowAnyPublicHost = true))
+            .addInterceptor { chain ->
+                val call = chain.call()
+                calls.add(call)
+                try {
+                    check(!closed && accountCurrent()) { "plugin media session revoked" }
+                    // Initial URL stays pinned to manifest domains.
+                    authorize(chain.request().url)
+                    var request = chain.request()
+                    var response: okhttp3.Response? = null
+                    var hops = 0
+                    while (true) {
+                        val current = chain.proceed(request)
+                        val location = current.header("Location")
+                        if (current.code !in setOf(301, 302, 303, 307, 308) ||
+                            location.isNullOrBlank()
+                        ) {
+                            response = current
+                            break
+                        }
+                        check(hops < 5) { "too many media redirects" }
+                        hops++
+                        val next = request.url.resolve(location)
+                            ?: error("invalid media redirect")
+                        authorizeMediaRedirect(next)
+                        current.close()
+                        val builder = request.newBuilder().url(next)
+                        if (next.host != request.url.host) {
+                            // Never leak credentials/cookies to the CDN host.
+                            request.headers.names()
+                                .filter { name ->
+                                    name.lowercase(java.util.Locale.ROOT) in
+                                        setOf("cookie", "authorization") ||
+                                        name.equals(
+                                            manifest.authentication?.header.orEmpty(),
+                                            ignoreCase = true,
+                                        )
+                                }
+                                .forEach(builder::removeHeader)
+                        }
+                        if (current.code == 303) {
+                            builder.method("GET", null)
+                            builder.removeHeader("Content-Length")
+                            builder.removeHeader("Content-Type")
+                        }
+                        request = builder.build()
+                        check(!closed && accountCurrent()) { "plugin media session revoked" }
+                    }
+                    val finalResponse = checkNotNull(response)
+                    val body = finalResponse.body
+                    if (body == null) {
+                        calls.remove(call)
+                        finalResponse
+                    } else {
+                        val guarded = object : okio.ForwardingSource(body.source()) {
+                            override fun read(sink: okio.Buffer, byteCount: Long): Long {
+                                if (closed || !accountCurrent()) {
+                                    call.cancel()
+                                    throw java.io.IOException("plugin media session revoked")
+                                }
+                                return try {
+                                    val count = super.read(sink, byteCount)
+                                    if (closed || !accountCurrent()) {
+                                        call.cancel()
+                                        throw java.io.IOException("plugin media session revoked")
+                                    }
+                                    if (count == -1L) calls.remove(call)
+                                    count
+                                } catch (error: Throwable) {
+                                    calls.remove(call)
+                                    throw error
+                                }
                             }
-                            return try {
-                                 val count = super.read(sink, byteCount)
-                                 if (closed || !accountCurrent()) {
-                                     call.cancel()
-                                     throw java.io.IOException("plugin media session revoked")
-                                 }
-                                if (count == -1L) calls.remove(call)
-                                count
-                            } catch (error: Throwable) { calls.remove(call); throw error }
-                        }
-                        override fun close() {
-                            try { super.close() } finally { calls.remove(call) }
-                        }
-                    }.buffer()
-                    response.newBuilder().body(object : okhttp3.ResponseBody() {
-                        override fun contentType() = body.contentType()
-                        override fun contentLength() = body.contentLength()
-                        override fun source() = guarded
-                    }).build()
+
+                            override fun close() {
+                                try {
+                                    super.close()
+                                } finally {
+                                    calls.remove(call)
+                                }
+                            }
+                        }.buffer()
+                        finalResponse.newBuilder().body(object : okhttp3.ResponseBody() {
+                            override fun contentType() = body.contentType()
+                            override fun contentLength() = body.contentLength()
+                            override fun source() = guarded
+                        }).build()
+                    }
+                } catch (error: Throwable) {
+                    calls.remove(call)
+                    throw error
                 }
-            } catch (error: Throwable) { calls.remove(call); throw error }
-        }.addNetworkInterceptor { chain ->
-            authorize(chain.request().url)
-            check(!closed && accountCurrent()) { "plugin account changed" }
-            val request = if (credentialRequested) {
-                val (name, value) = credentialHeader(chain.request().url)
-                chain.request().newBuilder().header(name, value).build()
-            } else chain.request()
-            val response = chain.proceed(request)
-            if (closed || !accountCurrent()) {
-                response.close()
-                throw java.io.IOException("plugin media session revoked")
             }
-            if (PluginMediaFormats.unsupportedMime(response.header("Content-Type").orEmpty())) {
-                response.close()
-                throw java.io.IOException("UNSUPPORTED_MEDIA_FORMAT")
+            .addNetworkInterceptor { chain ->
+                val url = chain.request().url
+                if (url.host in manifest.networkDomains) {
+                    authorize(url)
+                } else {
+                    // Redirect hop (the app interceptor already checked it;
+                    // re-check here so no other path can reach a CDN host
+                    // without the same public-only policy).
+                    authorizeMediaRedirect(url)
+                }
+                check(!closed && accountCurrent()) { "plugin account changed" }
+                val request = if (credentialRequested &&
+                    url.host in manifest.networkDomains
+                ) {
+                    val (name, value) = credentialHeader(url)
+                    chain.request().newBuilder().header(name, value).build()
+                } else {
+                    chain.request()
+                }
+                val response = chain.proceed(request)
+                if (closed || !accountCurrent()) {
+                    response.close()
+                    throw java.io.IOException("plugin media session revoked")
+                }
+                if (response.code !in 300..399 &&
+                    PluginMediaFormats.unsupportedMime(response.header("Content-Type").orEmpty())
+                ) {
+                    response.close()
+                    throw java.io.IOException("UNSUPPORTED_MEDIA_FORMAT")
+                }
+                response
             }
-            response
-        }.build()
+            .build()
+
+    /** A redirect target: public HTTPS only, never a manifest-domain bypass to LAN. */
+    private fun authorizeMediaRedirect(url: HttpUrl) {
+        require(
+            url.scheme == "https" && url.port == 443 &&
+                url.username.isEmpty() && url.password.isEmpty() &&
+                url.toString().length <= 4096 &&
+                com.lladlam.melox.core.network.SsrfGuard.isAllowedLiteralHost(
+                    url.host,
+                    com.lladlam.melox.core.network.SsrfGuard.Policy.PublicOnly,
+                ),
+        ) { "PERMISSION_DENIED" }
+        // DNS-level public-only enforcement happens in PluginPublicDns at
+        // connect time for this hop, closing the rebinding window.
+    }
+
 
     override fun close() {
         closed = true

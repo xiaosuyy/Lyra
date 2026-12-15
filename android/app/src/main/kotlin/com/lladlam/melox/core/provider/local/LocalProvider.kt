@@ -52,8 +52,12 @@ class LocalProvider(context: Context) : MusicProvider, SearchCapability, Playbac
     override suspend fun searchSongs(query: String, page: Int, pageSize: Int): MusicPage<MusicTrack> {
         val normalized = query.trim().lowercase()
         val all = dedupeRecords(repository.tracks().filter { record ->
-            normalized.isBlank() || listOf(record.title, record.displayName, record.artist, record.album)
-                .any { it.lowercase().contains(normalized) }
+            // Records scanned before unsupported formats were excluded at
+            // scan time must not surface (or hide a playable copy via dedupe).
+            !LocalAudioFormats.isUnsupported(record.displayName, record.mimeType) &&
+                (normalized.isBlank() ||
+                    listOf(record.title, record.displayName, record.artist, record.album)
+                        .any { it.lowercase().contains(normalized) })
         })
         val safePage = page.coerceAtLeast(1)
         val safeSize = pageSize.coerceAtLeast(1)
@@ -69,16 +73,107 @@ class LocalProvider(context: Context) : MusicProvider, SearchCapability, Playbac
     override suspend fun aggregationTracks(page: Int, pageSize: Int): MusicPage<MusicTrack> =
         searchSongs("", page, pageSize)
 
+    /** Permission-loss recovery guidance for the UI, when the last scan failed. */
+    fun scanGuidance(): LocalMusicRepository.ScanGuidance? = repository.scanGuidance()
+
     override suspend fun resolvePlayback(track: MusicTrack, quality: AudioQualityTier): PlaybackResolution {
+        val record = repository.track(track.id.value)
         val metadata = track.providerMetadata as? ProviderTrackMetadata.Local
-            ?: repository.track(track.id.value)?.let { ProviderTrackMetadata.Local(it.contentUri, it.fileKey) }
+            ?: record?.let {
+                ProviderTrackMetadata.Local(it.contentUri, it.fileKey, it.cueStartMs, it.cueEndMs)
+            }
             ?: return PlaybackResolution.Unavailable("本地歌曲记录不存在")
         if (metadata.contentUri.isBlank()) return PlaybackResolution.Unavailable("本地歌曲 URI 为空")
+        if (record != null &&
+            LocalAudioFormats.isUnsupported(record.displayName, record.mimeType)
+        ) {
+            return PlaybackResolution.Unavailable(
+                "本地格式 ${LocalAudioFormats.extensionOf(record.displayName).uppercase()} " +
+                    "暂不支持解码（APE/WMA/DSF 等），请转换为 FLAC/MP3 后重新扫描",
+            )
+        }
+        if (!canRead(metadata.contentUri)) {
+            repository.recordScanFailure()
+            return PlaybackResolution.Unavailable(
+                LocalMusicRepository.DEFAULT_SCAN_GUIDANCE,
+            )
+        }
+        // Actual quality from the file's own metadata, never the requested
+        // tier echoed back. Probe on demand when the record lacks facts.
+        val probed = if (record?.bitrateBps == null && record?.sampleRateHz == null ||
+            record?.codec == null || record?.codec == "m4a" || record?.codec == "aac"
+        ) {
+            probeFileMetadata(metadata.contentUri)
+        } else {
+            null
+        }
+        // Extractor-probed codec wins over a stored container guess so
+        // ALAC is labelled ALAC (lossless), not AAC.
+        val codec = probed?.codec?.takeIf { it == "alac" }
+            ?: record?.codec ?: probed?.codec
+            ?: LocalAudioFormats.codecOf(record?.displayName.orEmpty(), record?.mimeType)
+        val bitrate = record?.bitrateBps ?: probed?.bitrateBps
+        val sampleRate = record?.sampleRateHz ?: probed?.sampleRateHz
         return PlaybackResolution.Playable(
             url = metadata.contentUri,
             requestedQuality = quality,
-            actualQuality = quality,
+            actualQuality = LocalAudioFormats.actualQuality(codec, bitrate, sampleRate),
+            bitrate = bitrate,
+            format = codec,
+            clipStartMs = metadata.cueStartMs ?: record?.cueStartMs,
+            clipEndMs = metadata.cueEndMs ?: record?.cueEndMs,
         )
+    }
+
+    private fun canRead(contentUri: String): Boolean {
+        val uri = runCatching { android.net.Uri.parse(contentUri) }.getOrNull() ?: return false
+        if (uri.scheme == "file") {
+            return uri.path?.let { java.io.File(it).canRead() } ?: false
+        }
+        return runCatching {
+            appContext.contentResolver.openAssetFileDescriptor(uri, "r")?.use { true } ?: false
+        }.getOrDefault(false)
+    }
+
+    private data class ProbedMetadata(
+        val bitrateBps: Int?,
+        val sampleRateHz: Int?,
+        val codec: String?,
+    )
+
+    private fun probeFileMetadata(contentUri: String): ProbedMetadata? {
+        val uri = runCatching { android.net.Uri.parse(contentUri) }.getOrNull() ?: return null
+        val retriever = android.media.MediaMetadataRetriever()
+        return runCatching {
+            retriever.setDataSource(appContext, uri)
+            ProbedMetadata(
+                bitrateBps = retriever
+                    .extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_BITRATE)
+                    ?.toIntOrNull()?.takeIf { it > 0 },
+                sampleRateHz = retriever
+                    .extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_SAMPLERATE)
+                    ?.toIntOrNull()?.takeIf { it > 0 },
+                codec = LocalAudioFormats.codecOf(
+                    "",
+                    extractorAudioMime(uri)
+                        ?: retriever.extractMetadata(
+                            android.media.MediaMetadataRetriever.METADATA_KEY_MIMETYPE,
+                        ),
+                ),
+            )
+        }.getOrNull().also { runCatching { retriever.release() } }
+    }
+
+    private fun extractorAudioMime(uri: android.net.Uri): String? {
+        val extractor = android.media.MediaExtractor()
+        return runCatching {
+            extractor.setDataSource(appContext, uri, null)
+            (0 until extractor.trackCount).firstNotNullOfOrNull { index ->
+                extractor.getTrackFormat(index)
+                    .getString(android.media.MediaFormat.KEY_MIME)
+                    ?.takeIf { it.startsWith("audio/") }
+            }
+        }.getOrNull().also { runCatching { extractor.release() } }
     }
 
     override suspend fun setFavorite(track: MusicTrack, favorite: Boolean) {
@@ -87,7 +182,19 @@ class LocalProvider(context: Context) : MusicProvider, SearchCapability, Playbac
 
     override suspend fun lyrics(track: MusicTrack): LyricsDocument {
         val local = repository.track(track.id.value) ?: return LyricsDocument(emptyList())
-        local.cachedLyrics?.let { return it }
+        local.cachedLyrics?.takeIf { it.lines.isNotEmpty() }?.let { return it }
+        // Embedded lyrics (ID3 USLT / Vorbis LYRICS) before any network
+        // recognition: the file's own words win and work offline.
+        val embedded = runCatching {
+            val uri = android.net.Uri.parse(local.contentUri)
+            appContext.contentResolver.openInputStream(uri)?.use {
+                LocalEmbeddedLyrics.read(it)
+            }
+        }.getOrNull()
+        if (embedded != null && embedded.lines.isNotEmpty()) {
+            repository.updateLyrics(track.id.value, embedded)
+            return embedded
+        }
         val id = local.recognizedNeteaseId
             ?: return LyricsDocument(emptyList())
         return AmlldbLyricsClient().lyrics(id).also { document ->
@@ -102,7 +209,7 @@ class LocalProvider(context: Context) : MusicProvider, SearchCapability, Playbac
             MusicPlaylistSummary(
                 id = MusicResourceId(source, playlist.id),
                 title = playlist.name,
-                trackCount = playlist.trackKeys.size,
+                trackCount = repository.resolvableTrackCount(playlist),
             )
         }
         val from = ((safePage - 1) * safeSize).coerceAtMost(all.size)
@@ -178,33 +285,27 @@ class LocalProvider(context: Context) : MusicProvider, SearchCapability, Playbac
                 else -> null
             }
             localRecord?.toMusicTrack()
-                ?: playlist.trackSnapshots[key]
+                ?: playlist.trackSnapshots[key]?.takeIf { snapshot ->
+                    // Bare-key snapshots must prove their identity; a snapshot
+                    // stored under a bare value belongs to exactly that track.
+                    localPlaylistTrackKey(snapshot.id) == key || snapshot.id.value == key
+                }
                 ?: parsed?.let { playlist.trackSnapshots[it.value] }
+                    ?.takeIf { it.id == parsed }
                 ?: recover(key)
         }
     }
 
     override suspend fun addTrackToPlaylist(track: MusicTrack, playlist: MusicPlaylistSummary) {
         if (isUnifiedFavorites(playlist)) {
-            MeloXUnifiedFavorites.set(appContext, track, true)
+            MeloXUnifiedFavorites.setFavorite(appContext, track, true)
             return
         }
-        val current = repository.playlists().firstOrNull { it.id == playlist.id.value }
-            ?: LocalPlaylist(playlist.id.value, playlist.title)
-        val trackKey = localPlaylistTrackKey(track.id)
-        repository.savePlaylist(
-            current.copy(
-                // 新键带 source；旧裸键若指向同一首歌，先移除避免一首歌两条。
-                trackKeys = current.trackKeys.filterNot { localPlaylistKeyMatches(it, track.id) } + trackKey,
-                // 记录重加时间：晚于删除墓碑的歌会复活（同步语义），并清掉本机墓碑。
-                trackAddedAt = current.trackAddedAt.filterKeys { !localPlaylistKeyMatches(it, track.id) } +
-                    (trackKey to System.currentTimeMillis()),
-                trackSnapshots = current.trackSnapshots.filterKeys { !localPlaylistKeyMatches(it, track.id) } +
-                    (trackKey to track),
-            ),
-        )
-        repository.clearPlaylistSongTombstone(playlist.id.value, trackKey)
-        repository.clearPlaylistSongTombstone(playlist.id.value, track.id.value)
+        // Fail cleanly instead of resurrecting a deleted/missing playlist as
+        // a partial shell with only this track.
+        if (!repository.addTrackToPlaylist(playlist.id.value, track)) {
+            throw IllegalStateException("歌单不存在或已被删除")
+        }
     }
 
     override suspend fun createPlaylist(name: String): MusicPlaylistSummary {
@@ -229,16 +330,18 @@ class LocalProvider(context: Context) : MusicProvider, SearchCapability, Playbac
 
     override suspend fun removeTrackFromPlaylist(track: MusicTrack, playlist: MusicPlaylistSummary) {
         if (isUnifiedFavorites(playlist)) {
-            MeloXUnifiedFavorites.set(appContext, track, false)
+            MeloXUnifiedFavorites.setFavorite(appContext, track, false)
             return
         }
         repository.playlists().firstOrNull { it.id == playlist.id.value }?.let {
+            // Bare legacy keys are matched through their snapshot identity,
+            // never by raw value across sources.
+            val bareKeys = it.trackSnapshots.filterValues { snap -> snap.id == track.id }.keys
+            fun matches(key: String) = localPlaylistKeyMatches(key, track.id) || key in bareKeys
             repository.savePlaylist(it.copy(
-                // 只删这首歌（source+value 全等；旧裸键按 value 兼容），
-                // 不再误删其他音源同 value 的歌。
-                trackKeys = it.trackKeys.filterNot { key -> localPlaylistKeyMatches(key, track.id) },
-                trackSnapshots = it.trackSnapshots.filterKeys { key -> !localPlaylistKeyMatches(key, track.id) },
-                trackAddedAt = it.trackAddedAt.filterKeys { key -> !localPlaylistKeyMatches(key, track.id) },
+                trackKeys = it.trackKeys.filterNot(::matches),
+                trackSnapshots = it.trackSnapshots.filterKeys { key -> !matches(key) },
+                trackAddedAt = it.trackAddedAt.filterKeys { key -> !matches(key) },
             ))
             // 记歌单内删歌墓碑：同步后另一台设备不把这首歌加回来。
             // （reorderPlaylistTrack 同样走 filterNot 但立即重加同 key，不能记。）
@@ -252,7 +355,12 @@ class LocalProvider(context: Context) : MusicProvider, SearchCapability, Playbac
             return
         }
         repository.playlists().firstOrNull { it.id == playlist.id.value }?.let {
-            val keys = it.trackKeys.filterNot { key -> localPlaylistKeyMatches(key, track.id) }.toMutableList()
+            val bareKeys = it.trackSnapshots.filterValues { snap -> snap.id == track.id }.keys
+            fun matches(key: String) = localPlaylistKeyMatches(key, track.id) || key in bareKeys
+            // Reordering a track that is not in the playlist is a no-op,
+            // never an insertion of a ghost entry.
+            if (it.trackKeys.none(::matches)) return@let
+            val keys = it.trackKeys.filterNot(::matches).toMutableList()
             keys.add(newIndex.coerceIn(0, keys.size), localPlaylistTrackKey(track.id))
             repository.savePlaylist(it.copy(trackKeys = keys))
         }
@@ -290,25 +398,31 @@ class LocalProvider(context: Context) : MusicProvider, SearchCapability, Playbac
         return best.values.toList()
     }
 
-    /** 无损格式直接给最高分；其余按 8*bytes/ms 估算码率（单位 kbps）。 */
-    private fun localQualityScore(record: LocalTrackRecord): Long {
-        val descriptor = (record.displayName + " " + record.mimeType.orEmpty()).lowercase()
-        val lossless = listOf("flac", "alac", "wav", "aiff", "ape", "dsf", "dff", "wv")
-        if (lossless.any { descriptor.contains(it) }) {
-            return 100_000_000L + (record.sizeBytes / 1024L)
-        }
-        if (record.durationMs <= 0L || record.sizeBytes <= 0L) return -1L
-        return (record.sizeBytes * 8L) / record.durationMs
-    }
+    /** Playable lossless > bitrate; unsupported formats always lose. */
+    private fun localQualityScore(record: LocalTrackRecord): Long =
+        LocalAudioFormats.dedupeScore(record)
 
     private fun LocalTrackRecord.toMusicTrack(): MusicTrack = MusicTrack(
         id = MusicResourceId(MusicSource.Local, fileKey),
         title = recognizedTitle ?: title.ifBlank { displayName },
         artists = listOf(MusicArtistRef(name = recognizedArtist ?: artist.ifBlank { "未知歌手" })),
-        album = (recognizedAlbum ?: album).takeIf(String::isNotBlank)?.let { MusicAlbumRef(name = it, artworkUrl = recognizedArtworkUrl ?: artworkUri) },
-        artworkUrl = recognizedArtworkUrl ?: artworkUri,
+        album = (recognizedAlbum ?: album).takeIf(String::isNotBlank)?.let {
+            MusicAlbumRef(name = it, artworkUrl = recognizedArtworkUrl ?: artworkUri ?: folderArtworkUri)
+        },
+        artworkUrl = recognizedArtworkUrl ?: artworkUri ?: folderArtworkUri,
         durationMs = durationMs.takeIf { it > 0L },
         availability = com.lladlam.melox.core.music.model.TrackAvailability.Playable,
-        providerMetadata = ProviderTrackMetadata.Local(contentUri = contentUri, fileKey = fileKey),
+        providerMetadata = ProviderTrackMetadata.Local(
+            contentUri = contentUri,
+            fileKey = fileKey,
+            cueStartMs = cueStartMs,
+            cueEndMs = cueEndMs,
+        ),
+        bestQuality = LocalAudioFormats.actualQuality(
+            codec ?: LocalAudioFormats.codecOf(displayName, mimeType),
+            bitrateBps,
+            sampleRateHz,
+        ),
+        bestBitrate = bitrateBps,
     )
 }

@@ -1,6 +1,7 @@
 package com.lladlam.melox.core.download
 
 import android.util.Log
+import com.lladlam.melox.core.network.readBoundedBytes
 import java.io.File
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
@@ -15,8 +16,9 @@ import java.nio.ByteOrder
  *
  * 这里做最小可用的标签写入：
  *  - MP3：重建 ID3v2.3（TIT2/TPE1/TALB/APIC）；
- *  - 分片 MP4/M4A（B 站 DASH 音轨）：往 moov/udta/meta/ilst 里塞 `covr`，
- *    只调整 moov 内部盒子的长度字段，不碰 moof/mdat 的相对偏移。
+ *  - 分片 MP4/M4A（B 站 DASH 音轨）：往 moov/udta/meta/ilst 里塞
+ *    `©nam`/`©ART`/`©alb`（有封面时再加 `covr`），只调整 moov 内部
+ *    盒子的长度字段，不碰 moof/mdat 的相对偏移。无封面时文本标签照样写。
  *
  * 全部失败都只记日志、不阻断下载（标签是增值项，不能把下载搞失败）。
  */
@@ -35,11 +37,14 @@ internal object DownloadArtworkTagger {
         artworkBytes: ByteArray?,
         artworkMime: String?,
     ) {
-        if (artworkBytes == null || artworkBytes.isEmpty()) return
         if (file.length() <= 0L || file.length() > MAX_TAGGABLE_FILE_BYTES) return
-        if (artworkBytes.size > MAX_ARTWORK_BYTES) return
+        // Text tags embed even when the cover could not be fetched (or was
+        // oversized): a missing cover must not blank title/artist/album.
+        val artwork = artworkBytes
+            ?.takeIf { it.isNotEmpty() && it.size <= MAX_ARTWORK_BYTES }
+            ?.let { Artwork(it, artworkMime?.contains("png", true) == true) }
+        if (artwork == null && title.isBlank() && artist.isBlank() && album.isBlank()) return
         runCatching {
-            val artwork = Artwork(artworkBytes, artworkMime?.contains("png", true) == true)
             val bytes = file.readBytes()
             val tagged = when {
                 isMp3(bytes) -> tagMp3(bytes, title, artist, album, artwork)
@@ -53,9 +58,9 @@ internal object DownloadArtworkTagger {
                 temp.copyTo(file, overwrite = true)
                 temp.delete()
             }
-            Log.i(TAG, "embedded artwork into ${file.name} (${tagged.size} bytes)")
+            Log.i(TAG, "embedded tags into ${file.name} (${tagged.size} bytes, artwork=${artwork != null})")
         }.onFailure { error ->
-            Log.w(TAG, "embed artwork failed for ${file.name}: ${error.javaClass.simpleName} ${error.message}")
+            Log.w(TAG, "embed tags failed for ${file.name}: ${error.javaClass.simpleName} ${error.message}")
         }
     }
 
@@ -75,14 +80,14 @@ internal object DownloadArtworkTagger {
         title: String,
         artist: String,
         album: String,
-        artwork: Artwork,
+        artwork: Artwork?,
     ): ByteArray {
         val audioStart = id3Size(source)
         val frames = ArrayList<ByteArray>()
         if (title.isNotBlank()) frames += textFrame("TIT2", title)
         if (artist.isNotBlank()) frames += textFrame("TPE1", artist)
         if (album.isNotBlank()) frames += textFrame("TALB", album)
-        frames += apicFrame(artwork)
+        if (artwork != null) frames += apicFrame(artwork)
         val body = ByteArrayOutputStreamCompat()
         frames.forEach(body::write)
         val payload = body.toByteArray()
@@ -174,7 +179,7 @@ internal object DownloadArtworkTagger {
         title: String,
         artist: String,
         album: String,
-        artwork: Artwork,
+        artwork: Artwork?,
     ): ByteArray? {
         val buffer = ByteBuffer.wrap(source).order(ByteOrder.BIG_ENDIAN)
         val moov = findBox(buffer, 0, source.size, "moov") ?: return null
@@ -182,7 +187,10 @@ internal object DownloadArtworkTagger {
         val meta = udta?.let { findBox(buffer, it.dataStart, it.end, "meta", fullBox = true) }
         val ilst = meta?.let { findBox(buffer, it.dataStart, it.end, "ilst") }
 
-        val covr = buildCovr(artwork)
+        // ©nam/©ART/©alb text atoms plus covr when a cover is available;
+        // without a cover the text atoms still embed.
+        val covr = buildIlstItems(title, artist, album, artwork)
+        if (covr.isEmpty()) return null
         val moovBytes = source.copyOfRange(moov.offset, moov.end)
         // 需要增大 size 字段的盒子（相对 moov 的偏移），0 = moov 自身。
         val grow = mutableListOf(0)
@@ -260,6 +268,35 @@ internal object DownloadArtworkTagger {
             ((bytes[offset + 1].toInt() and 0xFF) shl 16) or
             ((bytes[offset + 2].toInt() and 0xFF) shl 8) or
             (bytes[offset + 3].toInt() and 0xFF)
+
+    private fun buildIlstItems(
+        title: String,
+        artist: String,
+        album: String,
+        artwork: Artwork?,
+    ): ByteArray {
+        val out = ByteArrayOutputStreamCompat()
+        // iTunes atom names start with 0xA9 (©), not ASCII.
+        if (title.isNotBlank()) out.write(textAtom(byteArrayOf(0xA9.toByte(), 'n'.code.toByte(), 'a'.code.toByte(), 'm'.code.toByte()), title))
+        if (artist.isNotBlank()) out.write(textAtom(byteArrayOf(0xA9.toByte(), 'A'.code.toByte(), 'R'.code.toByte(), 'T'.code.toByte()), artist))
+        if (album.isNotBlank()) out.write(textAtom(byteArrayOf(0xA9.toByte(), 'a'.code.toByte(), 'l'.code.toByte(), 'b'.code.toByte()), album))
+        if (artwork != null) out.write(buildCovr(artwork))
+        return out.toByteArray()
+    }
+
+    private fun textAtom(type: ByteArray, value: String): ByteArray {
+        val text = value.toByteArray(Charsets.UTF_8)
+        val data = ByteArray(16 + text.size)
+        writeBigEndian(data, 0, data.size)
+        "data".toByteArray(Charsets.US_ASCII).copyInto(data, 4)
+        writeBigEndian(data, 8, 1) // type 1 = UTF-8; 12..15 locale = 0
+        text.copyInto(data, 16)
+        val atom = ByteArray(8 + data.size)
+        writeBigEndian(atom, 0, atom.size)
+        type.copyInto(atom, 4)
+        data.copyInto(atom, 8)
+        return atom
+    }
 
     private fun buildCovr(artwork: Artwork): ByteArray {
         val dataPayload = artwork.bytes
@@ -357,8 +394,10 @@ internal object DownloadArtworkLoader {
                 if (!response.isSuccessful) return@use null
                 val body = response.body ?: return@use null
                 if (body.contentLength() > MAX_BYTES) return@use null
-                val bytes = body.bytes()
-                if (bytes.isEmpty() || bytes.size > MAX_BYTES) null else bytes to response.header("Content-Type")
+                // Bounded read: a missing/lying Content-Length must not
+                // allocate an unbounded cover body before the size check.
+                val bytes = body.byteStream().use { it.readBoundedBytes(MAX_BYTES) }
+                if (bytes.isEmpty()) null else bytes to response.header("Content-Type")
             }
         }.onFailure {
             Log.w("MeloXDownloadTags", "artwork fetch failed: ${it.javaClass.simpleName}")

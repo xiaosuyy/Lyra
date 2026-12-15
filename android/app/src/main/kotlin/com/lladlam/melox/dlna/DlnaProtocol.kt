@@ -174,8 +174,12 @@ internal object DlnaController {
         return ((parts[0].toLongOrNull() ?: 0) * 3600 + (parts[1].toLongOrNull() ?: 0) * 60 +
             (parts[2].toDoubleOrNull() ?: 0.0).toLong()) * 1000
     }
-    fun metadata(source: DlnaMediaSource, url: String): String =
+    /**
+     * DIDL metadata. [artworkUrl] must be the proxied art URL (or null):
+     * the raw source artwork URL is never handed to the renderer.
+     */
+    fun metadata(source: DlnaMediaSource, url: String, artworkUrl: String? = null): String =
         """<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/"><item id="0" parentID="-1" restricted="1"><dc:title>${DlnaXml.escape(source.title)}</dc:title><upnp:artist>${DlnaXml.escape(source.artist)}</upnp:artist><upnp:album>${DlnaXml.escape(source.album)}</upnp:album><upnp:class>object.item.audioItem.musicTrack</upnp:class>""" +
-            (source.artwork?.let { "<upnp:albumArtURI>${DlnaXml.escape(it)}</upnp:albumArtURI>" } ?: "") +
+            (artworkUrl?.let { "<upnp:albumArtURI>${DlnaXml.escape(it)}</upnp:albumArtURI>" } ?: "") +
             "<res protocolInfo=\"http-get:*:${DlnaXml.escape(source.mimeType)}:*\" duration=\"${time(source.durationMs)}\">${DlnaXml.escape(url)}</res></item></DIDL-Lite>"
 }

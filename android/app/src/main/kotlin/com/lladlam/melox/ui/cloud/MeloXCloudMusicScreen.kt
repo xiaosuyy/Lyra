@@ -1,5 +1,7 @@
 package com.lladlam.melox.ui.cloud
 
+import com.lladlam.melox.ui.meloXUserMessage
+
 import androidx.compose.runtime.saveable.rememberSaveable
 import com.lladlam.melox.ui.state.rememberRetainedPageState
 
@@ -23,6 +25,10 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.CircularProgressIndicator
+import com.lladlam.melox.ui.glass.MeloXEmptyState
+import com.lladlam.melox.ui.glass.MeloXLoadingIndicator
+import com.lladlam.melox.ui.glass.MeloXLoadingState
+import com.lladlam.melox.ui.glass.MeloXRowCover
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
@@ -47,9 +53,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil3.compose.AsyncImage
 import com.lladlam.melox.R
 import com.lladlam.melox.core.account.NeteaseSessionStore
+import com.lladlam.melox.core.music.model.MusicSource
+import com.lladlam.melox.ui.library.providerAccountKey
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import com.lladlam.melox.core.network.MeloXCloudPage
 import com.lladlam.melox.core.network.MeloXCloudSong
 import com.lladlam.melox.core.network.NeteaseUniversalSearchClient
@@ -66,6 +75,7 @@ import com.lladlam.melox.ui.glass.MeloXTypography
 import com.lladlam.melox.ui.glass.MeloXIosTopBar
 import com.lladlam.melox.ui.glass.meloXContentSurface
 import com.lladlam.melox.ui.glass.meloXLiquidButton
+import com.lladlam.melox.ui.glass.MeloXAsyncImage
 import com.lladlam.melox.ui.meloXEdgeOverscrollHaptic
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -84,24 +94,31 @@ fun MeloXCloudMusicScreen(
         NeteaseUniversalSearchClient(cookieProvider = { NeteaseSessionStore.readCookie(app) })
     }
     val scope = rememberCoroutineScope()
-    var values by rememberRetainedPageState { mutableStateOf<List<MeloXCloudSong>>(emptyList()) }
-    var query by rememberSaveable { mutableStateOf("") }
-    var loading by remember { mutableStateOf(false) }
-    var loadingMore by remember { mutableStateOf(false) }
-    var searchingRemaining by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
-    var loadMoreError by remember { mutableStateOf<String?>(null) }
-    var quota by rememberSaveable { mutableStateOf("") }
-    var totalCount by rememberSaveable { mutableIntStateOf(0) }
-    var usedBytes by rememberSaveable { mutableLongStateOf(0L) }
-    var maxBytes by rememberSaveable { mutableLongStateOf(0L) }
-    var hasMore by rememberSaveable { mutableStateOf(false) }
-    var nextOffset by rememberSaveable { mutableIntStateOf(0) }
-    var searchReloadToken by remember { mutableIntStateOf(0) }
-    var pendingDelete by remember { mutableStateOf<MeloXCloudSong?>(null) }
-    var uploading by remember { mutableStateOf(false) }
-    var uploadProgress by remember { mutableStateOf<Float?>(null) }
-    var uploadError by remember { mutableStateOf<String?>(null) }
+    // 账号键：切账号后保留态全部失效，旧账号的删除/上传入口随之消失。
+    // 回前台重读（换号在别的 Activity），否则 key 永远是首帧的旧账号。
+    var resumeTick by remember { mutableIntStateOf(0) }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { resumeTick++ }
+    val accountKey = remember(app, resumeTick) {
+        providerAccountKey(app, MusicSource.Netease)
+    }
+    var values by rememberRetainedPageState(accountKey) { mutableStateOf<List<MeloXCloudSong>>(emptyList()) }
+    var query by rememberSaveable(accountKey) { mutableStateOf("") }
+    var loading by remember(accountKey) { mutableStateOf(false) }
+    var loadingMore by remember(accountKey) { mutableStateOf(false) }
+    var searchingRemaining by remember(accountKey) { mutableStateOf(false) }
+    var error by remember(accountKey) { mutableStateOf<String?>(null) }
+    var loadMoreError by remember(accountKey) { mutableStateOf<String?>(null) }
+    var quota by rememberSaveable(accountKey) { mutableStateOf("") }
+    var totalCount by rememberSaveable(accountKey) { mutableIntStateOf(0) }
+    var usedBytes by rememberSaveable(accountKey) { mutableLongStateOf(0L) }
+    var maxBytes by rememberSaveable(accountKey) { mutableLongStateOf(0L) }
+    var hasMore by rememberSaveable(accountKey) { mutableStateOf(false) }
+    var nextOffset by rememberSaveable(accountKey) { mutableIntStateOf(0) }
+    var searchReloadToken by remember(accountKey) { mutableIntStateOf(0) }
+    var pendingDelete by remember(accountKey) { mutableStateOf<MeloXCloudSong?>(null) }
+    var uploading by remember(accountKey) { mutableStateOf(false) }
+    var uploadProgress by remember(accountKey) { mutableStateOf<Float?>(null) }
+    var uploadError by remember(accountKey) { mutableStateOf<String?>(null) }
 
     fun applyPage(page: MeloXCloudPage, append: Boolean) {
         values = if (append) {
@@ -131,7 +148,7 @@ fun MeloXCloudMusicScreen(
                 applyPage(it, append = false)
                 if (query.isNotBlank()) searchReloadToken++
             }
-            .onFailure { error = it.message ?: app.getString(R.string.cloud_load_failed) }
+            .onFailure { error = it.meloXUserMessage(app.getString(R.string.cloud_load_failed)) }
         loading = false
     }
 
@@ -147,7 +164,7 @@ fun MeloXCloudMusicScreen(
                     applyPage(page, append = true)
                 }
             }
-            .onFailure { loadMoreError = it.message ?: app.getString(R.string.cloud_load_failed) }
+            .onFailure { loadMoreError = it.meloXUserMessage(app.getString(R.string.cloud_load_failed)) }
         loadingMore = false
     }
 
@@ -161,7 +178,7 @@ fun MeloXCloudMusicScreen(
                 val page = runCatching {
                     client.cloudSongs(limit = CloudPageSize, offset = nextOffset)
                 }.getOrElse { failure ->
-                    loadMoreError = failure.message ?: app.getString(R.string.cloud_load_failed)
+                    loadMoreError = failure.meloXUserMessage(app.getString(R.string.cloud_load_failed))
                     break
                 }
                 if (page.values.isEmpty()) {
@@ -193,13 +210,13 @@ fun MeloXCloudMusicScreen(
                     // the remaining-page scan exactly once.
                     refresh()
                 }
-                .onFailure { uploadError = it.message ?: app.getString(R.string.cloud_upload_failed) }
+                .onFailure { uploadError = it.meloXUserMessage(app.getString(R.string.cloud_upload_failed)) }
             uploading = false
             uploadProgress = null
         }
     }
 
-    LaunchedEffect(Unit) { if (values.isEmpty()) refresh() }
+    LaunchedEffect(accountKey) { if (values.isEmpty()) refresh() }
 
     val normalizedQuery = query.trim()
     val isSearching = normalizedQuery.isNotEmpty()
@@ -273,7 +290,7 @@ fun MeloXCloudMusicScreen(
                                         app.getString(R.string.cloud_song_total, totalCount)
                                     }
                                 }
-                                .onFailure { error = it.message ?: app.getString(R.string.cloud_delete_failed) }
+                                .onFailure { error = it.meloXUserMessage(app.getString(R.string.cloud_delete_failed)) }
                         }
                     },
                     modifier = Modifier.weight(1f),
@@ -331,7 +348,7 @@ fun MeloXCloudMusicScreen(
             ).padding(horizontal = 14.dp, vertical = 11.dp),
         ) {
             if (query.isBlank()) {
-                Text(stringResource(R.string.cloud_search), color = MaterialTheme.colorScheme.onSurface.copy(alpha = .4f))
+                Text(stringResource(R.string.cloud_search), color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.68f))
             }
             BasicTextField(
                 query,
@@ -362,9 +379,7 @@ fun MeloXCloudMusicScreen(
             modifier = Modifier.fillMaxSize(),
         ) {
             when {
-                loading && values.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator()
-                }
+                loading && values.isEmpty() -> MeloXLoadingState()
                 error != null && values.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Text(error.orEmpty(), color = MaterialTheme.colorScheme.error)
@@ -393,13 +408,14 @@ fun MeloXCloudMusicScreen(
                             ) {
                                 val progress = uploadProgress
                                 if (progress != null) {
+                                    // Determinate upload %: not a loading state, stays raw.
                                     CircularProgressIndicator(
                                         progress = { progress },
                                         modifier = Modifier.size(20.dp),
                                         strokeWidth = 2.dp,
                                     )
                                 } else {
-                                    CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                                    MeloXLoadingIndicator(compact = true)
                                 }
                                 Text(
                                     if (progress != null) {
@@ -426,7 +442,7 @@ fun MeloXCloudMusicScreen(
                                     },
                                     modifier = Modifier.weight(1f),
                                     fontSize = 12.sp,
-                                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = .48f),
+                                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.68f),
                                 )
                                 Text(
                                     if (isSearching) stringResource(R.string.cloud_play_search_results) else stringResource(R.string.cloud_play_all),
@@ -443,7 +459,7 @@ fun MeloXCloudMusicScreen(
                             }
                         }
                     }
-                    itemsIndexed(displayed, key = { index, item -> "cloud-$index-${item.id}" }) { _, item ->
+                    itemsIndexed(displayed, key = { index, item -> "cloud-$index-${item.id}" }) { index, item ->
                         MeloXSwipeActionRow(
                             startActions = emptyList(),
                             endActions = listOf(
@@ -454,7 +470,13 @@ fun MeloXCloudMusicScreen(
                                 ) { pendingDelete = item },
                             ),
                             onClick = {
-                                PlaybackCommands.playQueue(context, displayed.map(MeloXCloudSong::song), item.song.id)
+                                val queue = displayed.map(MeloXCloudSong::song)
+                                val rotated = if (index in queue.indices) {
+                                    queue.drop(index) + queue.take(index)
+                                } else {
+                                    queue
+                                }
+                                PlaybackCommands.playQueue(context, rotated, item.song.id)
                             },
                             onLongClick = null,
                         ) {
@@ -463,22 +485,17 @@ fun MeloXCloudMusicScreen(
                     }
                     if (displayed.isEmpty() && !loading && !searchingRemaining && (!isSearching || !hasMore)) {
                         item(key = "empty") {
-                            Column(
-                                Modifier.fillMaxWidth().padding(vertical = 48.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(12.dp),
-                            ) {
-                                Text(
-                                    if (isSearching) stringResource(R.string.cloud_no_search_results) else stringResource(R.string.cloud_empty),
-                                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = .5f),
-                                )
-                                if (!isSearching) {
-                                    MeloXGlassButton(
-                                        onClick = { uploadLauncher.launch("audio/*") },
-                                        style = MeloXGlassButtonStyle.Plain,
-                                    ) { Text(stringResource(R.string.cloud_upload)) }
-                                }
-                            }
+                            MeloXEmptyState(
+                                title = if (isSearching) stringResource(R.string.cloud_no_search_results) else stringResource(R.string.cloud_empty),
+                                action = if (!isSearching) {
+                                    {
+                                        MeloXGlassButton(
+                                            onClick = { uploadLauncher.launch("audio/*") },
+                                            style = MeloXGlassButtonStyle.Bordered,
+                                        ) { Text(stringResource(R.string.cloud_upload)) }
+                                    }
+                                } else null,
+                            )
                         }
                     }
                     if (searchingRemaining) {
@@ -488,12 +505,12 @@ fun MeloXCloudMusicScreen(
                                 horizontalArrangement = Arrangement.Center,
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                                MeloXLoadingIndicator(compact = true)
                                 Spacer(Modifier.size(8.dp))
                                 Text(
                                     stringResource(R.string.cloud_searching_all),
                                     fontSize = 12.sp,
-                                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = .5f),
+                                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.68f),
                                 )
                             }
                         }
@@ -503,7 +520,7 @@ fun MeloXCloudMusicScreen(
                             Row(
                                 Modifier.fillMaxWidth().padding(vertical = 16.dp),
                                 horizontalArrangement = Arrangement.Center,
-                            ) { CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp) }
+                            ) { MeloXLoadingIndicator(compact = true) }
                         }
                     }
                     loadMoreError?.let { message ->
@@ -515,7 +532,7 @@ fun MeloXCloudMusicScreen(
                                 Text(
                                     message,
                                     fontSize = 12.sp,
-                                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = .55f),
+                                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.68f),
                                 )
                                 Text(
                                     if (isSearching) stringResource(R.string.account_retry) else stringResource(R.string.action_refresh),
@@ -554,7 +571,7 @@ private fun CloudHeaderActions(
 ) {
     Text(
         if (uploading) stringResource(R.string.cloud_uploading) else stringResource(R.string.cloud_upload),
-        color = if (uploading) MaterialTheme.colorScheme.primary.copy(alpha = .45f) else MaterialTheme.colorScheme.primary,
+        color = if (uploading) MaterialTheme.colorScheme.primary.copy(alpha = 0.68f) else MaterialTheme.colorScheme.primary,
         modifier = Modifier.clickable(enabled = !uploading, onClick = onUpload).padding(10.dp),
     )
     Text(
@@ -576,11 +593,12 @@ private fun CloudSongRow(item: MeloXCloudSong, onDelete: () -> Unit) {
             .padding(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        AsyncImage(
+        MeloXAsyncImage(
             item.song.artworkUrl,
             null,
             contentScale = ContentScale.Crop,
-            modifier = Modifier.size(52.dp).clip(RoundedCornerShape(8.dp)),
+            // Song-row cover: shared 52dp/8dp token.
+            modifier = Modifier.size(MeloXRowCover.size).clip(RoundedCornerShape(MeloXRowCover.radius)),
         )
         Spacer(Modifier.size(12.dp))
         Column(Modifier.weight(1f)) {
@@ -594,7 +612,7 @@ private fun CloudSongRow(item: MeloXCloudSong, onDelete: () -> Unit) {
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 fontSize = 12.sp,
-                color = MaterialTheme.colorScheme.onSurface.copy(alpha = .5f),
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.68f),
             )
         }
         Text(

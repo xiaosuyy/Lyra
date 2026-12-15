@@ -10,6 +10,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -126,6 +127,24 @@ internal fun MeloXTextPVLyricsPanel(
             measurer = measurer,
             modifier = Modifier.fillMaxSize(),
         )
+        // Translation/romanization follow the same toggles as other styles.
+        val annotation = listOfNotNull(
+            current?.romanization?.takeIf {
+                it.isNotBlank() && MeloXSettingsRuntime.showLyricRomanization
+            },
+            current?.translation?.takeIf {
+                it.isNotBlank() && MeloXSettingsRuntime.showLyricTranslation
+            },
+        ).joinToString("\n")
+        if (annotation.isNotBlank()) {
+            Text(
+                annotation,
+                color = Color.White.copy(alpha = .72f),
+                fontSize = 13.sp,
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                modifier = Modifier.align(Alignment.BottomCenter).padding(horizontal = 24.dp, vertical = 18.dp),
+            )
+        }
         TextPVStateOverlay(state)
     }
 }
@@ -137,7 +156,10 @@ private fun TextPVStateOverlay(state: AlternativeLyricsState) {
             CircularProgressIndicator(color = Color.White)
         }
         state.error != null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Text(state.error, color = MaterialTheme.colorScheme.error)
+            Text("歌词加载失败：${state.error}", color = MaterialTheme.colorScheme.error)
+        }
+        state.instrumental -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Text("纯音乐，请欣赏", color = Color.White.copy(alpha = .56f))
         }
         !state.loading && state.lines.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             Text("暂无歌词", color = Color.White.copy(alpha = .56f))

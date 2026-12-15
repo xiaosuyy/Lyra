@@ -37,7 +37,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalHapticFeedback
+import com.lladlam.melox.ui.meloXHaptic
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -48,8 +48,11 @@ import kotlin.math.roundToInt
 
 /**
  * 左滑露出「更多」的行容器（对齐 Lyra 的 SwipeRevealMoreRow）：
- * 默认不显示更多按钮，左滑时整行左移、前导列（编号/封面）淡出，
- * 右侧滑入统一的圆形更多按钮。松手按 45% 阈值吸附/回弹，同一时刻仅一行展开。
+ * 行尾常驻可见的「更多」按钮（手势图谱：⋮ 不藏在左滑后面），左滑时整行
+ * 左移、前导列（编号/封面）淡出，右侧滑入统一的圆形更多按钮；两者点开
+ * 同一个 [moreMenu]。松手按 45% 阈值吸附/回弹，同一时刻仅一行展开。
+ * 长按开同一菜单由调用方把 rowModifier 的 clickable 换成
+ * combinedClickable(onLongClick = onMoreClick) 实现。
  */
 @Composable
 fun MeloXSwipeRevealMoreRow(
@@ -65,10 +68,12 @@ fun MeloXSwipeRevealMoreRow(
     moreContentDescription: String? = null,
     leading: (@Composable () -> Unit)? = null,
     moreMenu: (@Composable () -> Unit)? = null,
+    /** Always-visible trailing more button; opt out only for non-action rows. */
+    showMoreButton: Boolean = true,
     content: @Composable RowScope.() -> Unit,
 ) {
     val density = LocalDensity.current
-    val haptics = LocalHapticFeedback.current
+    val haptic = meloXHaptic()
     val scope = rememberCoroutineScope()
     val revealPx = with(density) { revealWidth.toPx() }
     val slidePx = with(density) { slideWidth.toPx() }
@@ -118,7 +123,7 @@ fun MeloXSwipeRevealMoreRow(
                         val crossed = offsetPx >= revealPx * 0.45f
                         if (crossed != crossedThreshold) {
                             crossedThreshold = crossed
-                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            haptic(HapticFeedbackType.SegmentTick)
                         }
                     },
                     onDragCancel = {
@@ -154,6 +159,43 @@ fun MeloXSwipeRevealMoreRow(
                 }
             }
             content()
+            if (showMoreButton) {
+                Box(
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            role = androidx.compose.ui.semantics.Role.Button,
+                            onClickLabel = androidx.compose.ui.res.stringResource(
+                                com.lladlam.melox.R.string.action_more,
+                            ),
+                            onClick = onMoreClick,
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    MeloXSymbolIcon(
+                        MeloXSymbol.MoreVertical,
+                        Modifier.size(20.dp),
+                        moreTint.copy(alpha = 0.55f),
+                        iconSize = 20.sp,
+                        contentDescription = androidx.compose.ui.res.stringResource(
+                            com.lladlam.melox.R.string.action_more,
+                        ),
+                    )
+                }
+            }
+        }
+
+        // The menu anchor is always composed at the row's right edge so the
+        // visible button / long-press can open the menu without a swipe;
+        // the revealed chip below is only the swipe affordance visual.
+        if (moreMenu != null) {
+            Box(Modifier.matchParentSize(), contentAlignment = Alignment.CenterEnd) {
+                Box(Modifier.width(revealWidth).fillMaxHeight()) {
+                    moreMenu()
+                }
+            }
         }
 
         if (swipeEnabled && offsetPx > 0.5f) {
@@ -195,6 +237,10 @@ fun MeloXSwipeRevealMoreRow(
                                 .clickable(
                                     interactionSource = remember { MutableInteractionSource() },
                                     indication = null,
+                                    role = androidx.compose.ui.semantics.Role.Button,
+                                    onClickLabel = androidx.compose.ui.res.stringResource(
+                                        com.lladlam.melox.R.string.action_more,
+                                    ),
                                     onClick = onMoreClick
                                 ),
                             contentAlignment = Alignment.Center
@@ -204,9 +250,11 @@ fun MeloXSwipeRevealMoreRow(
                                 Modifier.size(20.dp),
                                 moreTint,
                                 iconSize = 20.sp,
+                                contentDescription = androidx.compose.ui.res.stringResource(
+                                    com.lladlam.melox.R.string.action_more,
+                                ),
                             )
                         }
-                        moreMenu?.invoke()
                     }
                 }
             }

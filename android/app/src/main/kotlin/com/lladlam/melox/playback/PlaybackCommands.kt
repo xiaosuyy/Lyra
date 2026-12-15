@@ -17,6 +17,9 @@ import com.lladlam.melox.core.audio.MusicQuality
 import com.lladlam.melox.core.audio.MusicQualityPreferences
 import com.lladlam.melox.core.audio.MusicQualityRuntime
 import com.lladlam.melox.core.download.MeloXDownloadStore
+import com.lladlam.melox.core.download.OfflinePlayback
+import com.lladlam.melox.core.music.model.MusicResourceId
+import com.lladlam.melox.core.music.model.MusicSource
 import com.lladlam.melox.core.model.SearchSong
 import com.lladlam.melox.core.network.MeloXNetworkAvailability
 import com.lladlam.melox.core.recommendation.MeloXHomeRecommendationPool
@@ -37,6 +40,9 @@ object PlaybackCommands {
     const val QUEUE_ORIGINAL_INDEX_UNSET = -1
     const val HEART_MODE_KEY = "melox.playback.heart_mode"
     const val PLAYLIST_ID_KEY = "melox.queue.playlist_id"
+    /** Monotonic insertion sequence; restores original order for items
+     *  without an original index (endless/manual additions). */
+    const val QUEUE_SEQUENCE_KEY = "melox.queue.sequence"
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val mainExecutor = Executor { command -> mainHandler.post(command) }
@@ -47,10 +53,56 @@ object PlaybackCommands {
     @Volatile
     private var cloudShuffleGeneration = 0L
 
+    /**
+     * Generation guard for queue replacement: every playQueue/playAll
+     * (either command object) bumps it; async completions (cloud-shuffle
+     * fetch, MediaController connect) from an older generation are
+     * dropped, so rapid taps play the *last* tapped queue.
+     */
+    private val playQueueGeneration = java.util.concurrent.atomic.AtomicLong(0L)
+    private val queueSequence = java.util.concurrent.atomic.AtomicLong(0L)
+
+    /** Generation whose queue actually reached the player. */
+    @Volatile
+    private var dispatchedPlayQueueGeneration = 0L
+
+    internal fun nextPlayQueueGeneration(): Long = playQueueGeneration.incrementAndGet()
+
+    internal fun isCurrentPlayQueueGeneration(generation: Long): Boolean =
+        playQueueGeneration.get() == generation
+
+    /** True while the newest playQueue has not dispatched its timeline yet. */
+    internal fun isPlayQueuePending(): Boolean =
+        playQueueGeneration.get() != dispatchedPlayQueueGeneration
+
+    internal fun markPlayQueueDispatched(generation: Long) {
+        if (generation >= dispatchedPlayQueueGeneration) {
+            dispatchedPlayQueueGeneration = generation
+        }
+    }
+
+    /** Invalidates any in-flight playQueue without starting a new one. */
+    fun cancelPendingPlayQueue() {
+        dispatchedPlayQueueGeneration = playQueueGeneration.incrementAndGet()
+        cloudShuffleGeneration++
+    }
+
+    internal fun nextQueueSequence(): Long = queueSequence.incrementAndGet()
+
+    /** Keeps new sequences ahead of restored ones. */
+    internal fun observeQueueSequence(sequence: Long) {
+        queueSequence.updateAndGet { current -> maxOf(current, sequence) }
+    }
+
     @Volatile
     private var activeController: MediaController? = null
 
     fun currentSongId(): Long? = activeController?.currentMediaItem?.mediaId?.toLongOrNull()
+
+    /** Pause Media3 (MusicKit/Apple queue taking over; mutual exclusion). */
+    internal fun pauseActiveController() {
+        runCatching { activeController?.pause() }
+    }
 
     /**
      * Existing MeloX screens keep calling this legacy entry point. Provider-backed
@@ -70,7 +122,14 @@ object PlaybackCommands {
         // Every queue played from the app feeds the Sonify-style recommendation
         // pool. A playlist/album play or shuffle therefore contributes all of
         // its songs, not only the selected row.
+        if (songs.isEmpty()) {
+            // An empty queue must not kill a pending playQueue: no
+            // generation bump, no timeline touch, just the notice.
+            MeloXPlaybackNotice.show(context.applicationContext, MeloXPlaybackNotice.EMPTY_QUEUE)
+            return
+        }
         MeloXHomeRecommendationPool.appendSongs(songs)
+        val generation = nextPlayQueueGeneration()
         val appContext = context.applicationContext
         val selectedProviderTrack = songs.firstOrNull { it.id == selectedSongId }?.providerTrack
         if (selectedProviderTrack != null) {
@@ -85,10 +144,13 @@ object PlaybackCommands {
                 selectedTrackId = selectedProviderTrack.id,
                 startPositionMs = startPositionMs,
                 onFailure = onFailure,
+                generation = generation,
             )
             return
         }
 
+        // Mutual exclusion: Media3 starting stops MusicKit (Apple).
+        com.lladlam.melox.core.provider.applemusic.AppleMusicSdkBridge.stopPlayback()
         // 云端随机：播放网易云歌单且开关打开时，先请求服务端随机顺序，
         // 失败就回退本地随机（与 Mei 行为一致）。
         val cloudShuffleEligible = playlistId != null &&
@@ -103,6 +165,7 @@ object PlaybackCommands {
                         cookieProvider = { com.lladlam.melox.core.account.NeteaseSessionStore.readCookie(appContext) },
                     ).randomPlaylistIds(playlistId, seedSongId)
                 }.getOrNull()
+                if (!isCurrentPlayQueueGeneration(generation)) return@launch
                 dispatchNeteaseQueue(
                     context = context,
                     songs = songs,
@@ -112,6 +175,7 @@ object PlaybackCommands {
                     onFailure = onFailure,
                     playlistId = playlistId,
                     serverOrder = serverOrder,
+                    generation = generation,
                 )
             }
             return
@@ -125,6 +189,7 @@ object PlaybackCommands {
             onFailure = onFailure,
             playlistId = playlistId,
             serverOrder = null,
+            generation = generation,
         )
     }
 
@@ -137,6 +202,7 @@ object PlaybackCommands {
         onFailure: ((Throwable) -> Unit)?,
         playlistId: Long?,
         serverOrder: List<Long>?,
+        generation: Long,
     ) {
         val appContext = context.applicationContext
         val quality = com.lladlam.melox.core.audio.MeloXNetworkQualityPolicy.effectiveQuality(appContext)
@@ -153,6 +219,12 @@ object PlaybackCommands {
             {
                 try {
                     val controller = controllerFuture.get()
+                    if (!isCurrentPlayQueueGeneration(generation)) {
+                        // A newer playQueue superseded this one while the
+                        // controller was connecting; drop the stale queue.
+                        releaseIfNotActive(controller)
+                        return@addListener
+                    }
                     val sourceSongs = songs.ifEmpty {
                         MeloXPlaybackNotice.show(appContext, MeloXPlaybackNotice.EMPTY_QUEUE)
                         controller.release()
@@ -164,10 +236,20 @@ object PlaybackCommands {
                         .takeIf { it >= 0 } ?: 0
                     val playable = sourceSongs.mapIndexed { index, song -> index to song }
                         .let { indexed ->
-                            if (offline) indexed.filter { (_, song) -> downloads.contains(song.id) }
-                            else indexed
+                            // Any store counts offline (NetEase + provider/
+                            // plugin downloads + local), not NetEase only:
+                            // a provider-backed song in this queue must not
+                            // be dropped while its download sits on disk.
+                            if (offline) indexed.filter { (_, song) ->
+                                OfflinePlayback.isDownloaded(
+                                    appContext,
+                                    song.providerTrack?.id
+                                        ?: MusicResourceId(MusicSource.Netease, song.id.toString()),
+                                )
+                            } else indexed
                         }
                     if (playable.isEmpty()) {
+                        markPlayQueueDispatched(generation)
                         controller.release()
                         MeloXPlaybackNotice.show(appContext, MeloXPlaybackNotice.OFFLINE_NO_DOWNLOADS)
                         onFailure?.invoke(IOException("离线状态下没有可播放的已下载歌曲"))
@@ -216,7 +298,15 @@ object PlaybackCommands {
 
                     adoptController(controller)
                     controller.shuffleModeEnabled = false
+                    // A non-heart queue replaces the timeline: the heart
+                    // tier must not stay lit over ordinary songs.
+                    if (!heartMode) MeloXPlaybackModePreferences.exitHeartMode(appContext)
+                    MeloXPlaybackModePreferences.clearShuffleWrapState()
+                    // A local queue takeover ends any together session's
+                    // claim on the timeline/snapshot.
+                    MeloXPlaybackService.onLocalPlayQueue(appContext)
                     controller.setMediaItems(dispatchedQueue, dispatchedStartIndex, startPositionMs)
+                    markPlayQueueDispatched(generation)
                     Log.d(
                         TAG,
                         "Cloud shuffle=${serverOrder != null}, playlist=$playlistId",
@@ -230,6 +320,7 @@ object PlaybackCommands {
                         "Playback queue dispatched: size=${dispatchedQueue.size}, smart=$smartQueue, start=$dispatchedStartIndex, offline=$offline, quality=${quality.apiLevel}",
                     )
                 } catch (error: Throwable) {
+                    markPlayQueueDispatched(generation)
                     Log.e(TAG, "Unable to connect MediaController", error)
                     MeloXPlaybackNotice.show(
                         appContext,
@@ -274,94 +365,308 @@ object PlaybackCommands {
         )
     }
 
-    fun addToQueue(context: Context, song: SearchSong) {
-        val appContext = context.applicationContext
-        val quality = com.lladlam.melox.core.audio.MeloXNetworkQualityPolicy.effectiveQuality(appContext)
-        val controller = activeController
-        if (controller == null) {
-            playQueue(context, listOf(song), song.id)
-            return
-        }
-        val providerTrack = song.providerTrack
-        if (providerTrack != null) {
-            prioritizeManualQueue(controller)
-            val current = controller.currentMediaItemIndex.coerceAtLeast(-1)
-            val manualCount = ((current + 1) until controller.mediaItemCount).count { index ->
-                controller.getMediaItemAt(index).queueOrigin() == QUEUE_ORIGIN_MANUAL
-            }
-            val insertion = (current + 1 + manualCount).coerceIn(0, controller.mediaItemCount)
-            controller.addMediaItem(
-                insertion,
-                ProviderPlaybackCommands.mediaItemFor(
-                    track = providerTrack,
-                    neteaseQuality = quality,
-                    queueOrigin = QUEUE_ORIGIN_MANUAL,
-                ),
-            )
-            return
-        }
+    /**
+     * Runs [block] with a connected controller, connecting first if
+     * needed. After a cold start the service may already hold a
+     * restored queue while no controller has been adopted yet; queue
+     * edits must connect and edit that queue instead of replacing it
+     * with a single-song playQueue.
+     */
+    internal fun withController(context: Context, block: (MediaController) -> Unit) {
+        withController(context, attempt = 0, block = block)
+    }
 
-        val downloads = MeloXDownloadStore.get(appContext)
-        if (!MeloXNetworkAvailability.isOnline(appContext) && !downloads.contains(song.id)) {
-            MeloXPlaybackNotice.show(appContext, MeloXPlaybackNotice.OFFLINE_NO_DOWNLOADS)
+    private fun withController(
+        context: Context,
+        attempt: Int,
+        block: (MediaController) -> Unit,
+    ) {
+        // Generation guard: while a playQueue is still connecting/fetching,
+        // a queue edit must not land on the old timeline and then be
+        // overwritten (or, for insert-on-empty, replace the pending queue
+        // with a single song). Wait for dispatch, then edit the new queue.
+        if (isPlayQueuePending() && attempt < 30) {
+            mainHandler.postDelayed({ withController(context, attempt + 1, block) }, 100L)
             return
         }
-        prioritizeManualQueue(controller)
-        val current = controller.currentMediaItemIndex.coerceAtLeast(-1)
-        val manualCount = ((current + 1) until controller.mediaItemCount).count { index ->
-            controller.getMediaItemAt(index).queueOrigin() == QUEUE_ORIGIN_MANUAL
+        val generationAtCall = playQueueGeneration.get()
+        val existing = activeController
+        if (existing != null && existing.isConnected) {
+            block(existing)
+            return
         }
-        val insertion = (current + 1 + manualCount).coerceIn(0, controller.mediaItemCount)
-        controller.addMediaItem(
-            insertion,
-            song.toMediaItem(
-                quality,
-                QUEUE_ORIGIN_MANUAL,
-                QUEUE_ORIGINAL_INDEX_UNSET,
-                downloads.localArtworkUri(song.id),
-            ),
+        val appContext = context.applicationContext
+        val token = SessionToken(
+            appContext,
+            ComponentName(appContext, MeloXPlaybackService::class.java),
+        )
+        val future = MediaController.Builder(appContext, token).buildAsync()
+        future.addListener(
+            {
+                runCatching {
+                    val controller = future.get()
+                    adoptController(controller)
+                    if (playQueueGeneration.get() != generationAtCall &&
+                        isPlayQueuePending()
+                    ) {
+                        // A newer playQueue started while connecting; re-run
+                        // the guard so the edit lands on its queue.
+                        withController(context, attempt + 1, block)
+                    } else {
+                        block(controller)
+                    }
+                }.onFailure { error ->
+                    Log.e(TAG, "Unable to connect MediaController for queue edit", error)
+                }
+            },
+            mainExecutor,
         )
     }
 
-    fun playNext(context: Context, song: SearchSong) {
+    fun addToQueue(context: Context, song: SearchSong) = insertManual(context, song)
+
+    /**
+     * "Play next" appends to the manual next-block (FIFO): the first
+     * song queued this way plays first, later ones follow in request
+     * order, ahead of the base queue.
+     */
+    fun playNext(context: Context, song: SearchSong) = insertManual(context, song)
+
+    private fun insertManual(context: Context, song: SearchSong) {
         val appContext = context.applicationContext
-        val quality = com.lladlam.melox.core.audio.MeloXNetworkQualityPolicy.effectiveQuality(appContext)
-        val controller = activeController
-        if (controller == null) {
-            playQueue(context, listOf(song), song.id)
+        val quality = com.lladlam.melox.core.audio.MeloXNetworkQualityPolicy
+            .effectiveQuality(appContext)
+        val providerTrack = song.providerTrack
+        if (!MeloXNetworkAvailability.isOnline(appContext) &&
+            !OfflinePlayback.isDownloaded(
+                appContext,
+                providerTrack?.id
+                    ?: MusicResourceId(MusicSource.Netease, song.id.toString()),
+            )
+        ) {
+            MeloXPlaybackNotice.show(appContext, MeloXPlaybackNotice.OFFLINE_NO_DOWNLOADS)
             return
         }
-        val providerTrack = song.providerTrack
-        if (providerTrack != null) {
+        withController(appContext) { controller ->
+            if (controller.mediaItemCount == 0) {
+                // Nothing restored/playing: a single-song queue is right.
+                playQueue(appContext, listOf(song), song.id)
+                return@withController
+            }
             prioritizeManualQueue(controller)
-            val insertion = (controller.currentMediaItemIndex + 1).coerceIn(0, controller.mediaItemCount)
-            controller.addMediaItem(
-                insertion,
+            val origins = List(controller.mediaItemCount) { index ->
+                controller.getMediaItemAt(index).queueOrigin()
+            }
+            val insertion = MeloXPlaybackModePreferences.manualBlockInsertionIndex(
+                queueOrigins = origins,
+                currentIndex = controller.currentMediaItemIndex,
+                manualOrigin = QUEUE_ORIGIN_MANUAL,
+            )
+            val item = if (providerTrack != null) {
                 ProviderPlaybackCommands.mediaItemFor(
                     track = providerTrack,
                     neteaseQuality = quality,
                     queueOrigin = QUEUE_ORIGIN_MANUAL,
-                ),
-            )
-            return
+                )
+            } else {
+                song.toMediaItem(
+                    quality,
+                    QUEUE_ORIGIN_MANUAL,
+                    QUEUE_ORIGINAL_INDEX_UNSET,
+                    MeloXDownloadStore.get(appContext).localArtworkUri(song.id),
+                )
+            }
+            controller.addMediaItem(insertion, item)
         }
+    }
 
-        val downloads = MeloXDownloadStore.get(appContext)
-        if (!MeloXNetworkAvailability.isOnline(appContext) && !downloads.contains(song.id)) {
-            MeloXPlaybackNotice.show(appContext, MeloXPlaybackNotice.OFFLINE_NO_DOWNLOADS)
+    // ---------------------------------------------------------- queue editing
+
+    /** Deletes one queue occurrence by entry id. Returns false if absent. */
+    fun deleteQueueEntry(player: Player, entryId: String): Boolean {
+        val index = (0 until player.mediaItemCount).firstOrNull { candidate ->
+            player.getMediaItemAt(candidate).mediaMetadata.extras
+                ?.getString(QUEUE_ENTRY_ID_KEY) == entryId
+        } ?: return false
+        return deleteQueueItem(player, index)
+    }
+
+    fun deleteQueueItem(player: Player, index: Int): Boolean {
+        if (index !in 0 until player.mediaItemCount) return false
+        val item = player.getMediaItemAt(index)
+        MeloXSmartQueueBuilder.removeCandidate(
+            mediaId = item.mediaId,
+            entryKey = item.mediaMetadata.extras?.getString(QUEUE_ENTRY_ID_KEY),
+        )
+        player.removeMediaItem(index)
+        return true
+    }
+
+    /**
+     * Clears the queue. With [keepCurrent] the playing item stays (and
+     * keeps playing); otherwise everything goes and playback stops.
+     */
+    fun clearQueue(player: Player, keepCurrent: Boolean = true) {
+        val count = player.mediaItemCount
+        if (count == 0) return
+        MeloXSmartQueueBuilder.reset()
+        if (!keepCurrent) {
+            player.clearMediaItems()
             return
         }
-        prioritizeManualQueue(controller)
-        val insertion = (controller.currentMediaItemIndex + 1).coerceIn(0, controller.mediaItemCount)
-        controller.addMediaItem(
-            insertion,
-            song.toMediaItem(
-                quality,
-                QUEUE_ORIGIN_MANUAL,
-                QUEUE_ORIGINAL_INDEX_UNSET,
-                downloads.localArtworkUri(song.id),
-            ),
-        )
+        val current = player.currentMediaItemIndex
+        if (current !in 0 until count) {
+            player.clearMediaItems()
+            return
+        }
+        if (current + 1 < count) player.removeMediaItems(current + 1, count)
+        if (current > 0) player.removeMediaItems(0, current)
+    }
+
+    /** UI entry: delete one occurrence from the live (or restored) queue. */
+    fun removeFromQueue(context: Context, entryId: String) {
+        withController(context) { controller -> deleteQueueEntry(controller, entryId) }
+    }
+
+    /** UI entry: clear the live (or restored) queue and its archive. */
+    fun clearQueue(context: Context, keepCurrent: Boolean = true) {
+        withController(context) { controller ->
+            // Empty live queue (restore not landed / dispatch pending):
+            // clearing must not wipe the archive or kill the pending queue.
+            if (controller.mediaItemCount == 0) return@withController
+            clearQueue(controller, keepCurrent)
+            if (!keepCurrent) MeloXPlaybackQueueStore.clear(context)
+        }
+    }
+
+    /**
+     * Trims endless/autoplay growth: drops history older than
+     * [keepBehind] items before the current one. Returns items removed.
+     * Call before appending recommendations (with
+     * [MeloXPlaybackModePreferences.endlessAdditionAllowance]).
+     */
+    fun trimEndlessHistory(
+        player: Player,
+        keepBehind: Int = MeloXPlaybackModePreferences.ENDLESS_KEEP_BEHIND,
+    ): Int {
+        val current = player.currentMediaItemIndex
+        if (current <= keepBehind) return 0
+        val removeCount = current - keepBehind
+        player.removeMediaItems(0, removeCount)
+        return removeCount
+    }
+
+    // ---------------------------------------------------------- manual seek
+
+    /**
+     * Manual next that actually moves under repeat-one (Media3's
+     * seekToNextMediaItem restarts the same track there). Wraps at the
+     * end when the queue has more than one item; a single-item queue
+     * restarts. Repeat mode itself is left untouched.
+     */
+    fun seekToNextManual(player: Player): Boolean {
+        val count = player.mediaItemCount
+        if (count == 0) return false
+        ignoreExternalShuffle(player)
+        if (player.repeatMode != Player.REPEAT_MODE_ONE) {
+            if (player.hasNextMediaItem()) {
+                player.seekToNextMediaItem()
+                return true
+            }
+            return false
+        }
+        val current = player.currentMediaItemIndex.coerceIn(0, count - 1)
+        val target = if (count == 1) current else (current + 1) % count
+        seekManualTo(player, target)
+        return true
+    }
+
+    /** Manual previous; mirror of [seekToNextManual] under repeat-one. */
+    fun seekToPreviousManual(player: Player): Boolean {
+        val count = player.mediaItemCount
+        if (count == 0) return false
+        ignoreExternalShuffle(player)
+        if (player.repeatMode != Player.REPEAT_MODE_ONE) {
+            if (player.hasPreviousMediaItem()) {
+                player.seekToPreviousMediaItem()
+                return true
+            }
+            player.seekTo(0L)
+            return true
+        }
+        val current = player.currentMediaItemIndex.coerceIn(0, count - 1)
+        val target = if (count == 1) current else (current - 1 + count) % count
+        seekManualTo(player, target)
+        return true
+    }
+
+    private fun seekManualTo(player: Player, target: Int) {
+        val wasPlaying = player.playWhenReady
+        player.seekToDefaultPosition(target)
+        if (player.playbackState == Player.STATE_IDLE ||
+            player.playbackState == Player.STATE_ENDED
+        ) {
+            player.prepare()
+        }
+        if (wasPlaying) player.play()
+    }
+
+    fun seekToNextManual(context: Context) {
+        withController(context) { seekToNextManual(it) }
+    }
+
+    fun seekToPreviousManual(context: Context) {
+        withController(context) { seekToPreviousManual(it) }
+    }
+
+    /**
+     * Shuffle is an explicit timeline order in this app; Media3's own
+     * shuffle flag (which external controllers can flip) must never
+     * fight it. Returns true if external shuffle was found and cleared.
+     */
+    fun ignoreExternalShuffle(player: Player): Boolean {
+        if (!player.shuffleModeEnabled) return false
+        player.shuffleModeEnabled = false
+        return true
+    }
+
+    /**
+     * Reshuffles the future timeline after explicit-shuffle playback
+     * wraps from the last item to the first, so each cycle is a fresh
+     * order. Manual next-block items keep their FIFO positions; the
+     * track that just finished the previous cycle is not placed first.
+     * Returns true if a reshuffle was applied. Wire from the service's
+     * media-item-transition handler on wrap (index last -> 0, AUTO).
+     */
+    fun reshuffleOnWrap(context: Context, player: Player): Boolean {
+        val count = player.mediaItemCount
+        if (count <= 2) return false
+        val currentIndex = player.currentMediaItemIndex
+        if (currentIndex !in 0 until count) return false
+        val currentEntryId = player.currentMediaItem?.mediaMetadata?.extras
+            ?.getString(QUEUE_ENTRY_ID_KEY)
+        if (!MeloXPlaybackModePreferences.onShuffleWrap(context, currentEntryId)) {
+            return false
+        }
+        ignoreExternalShuffle(player)
+        val items = List(count) { player.getMediaItemAt(it) }
+        val future = items.drop(currentIndex + 1)
+        val manual = future.filter { it.queueOrigin() == QUEUE_ORIGIN_MANUAL }
+        val base = future.filter { it.queueOrigin() != QUEUE_ORIGIN_MANUAL }
+        if (base.size <= 1) return false
+        var shuffled = base.shuffled()
+        // Avoid the previous cycle's last track coming straight back:
+        // it is the item right before the wrapped-to current item in
+        // the old order when current is index 0.
+        val previousLast = items.getOrNull(currentIndex - 1)
+            ?: items.lastOrNull()?.takeIf { currentIndex == 0 }
+        if (previousLast != null && shuffled.firstOrNull() === previousLast &&
+            shuffled.size > 1
+        ) {
+            shuffled = shuffled.drop(1) + shuffled.first()
+        }
+        reorderFutureInPlace(player, manual + shuffled)
+        return true
     }
 
     fun changeQuality(context: Context, quality: MusicQuality) {
@@ -392,23 +697,43 @@ object PlaybackCommands {
         val currentIndex = controller.currentMediaItemIndex.coerceAtLeast(0)
         val currentPosition = controller.currentPosition.coerceAtLeast(0L)
         val shouldResume = controller.playWhenReady
+        val tier = effective.toCommonTier()
         val items = List(controller.mediaItemCount) { index ->
             val item = controller.getMediaItemAt(index)
+            val uri = item.localConfiguration?.uri
             val songId = item.mediaId.toLongOrNull()
-            if (songId == null) item else MediaItem.Builder()
-                .setMediaId(item.mediaId)
-                .setUri(
-                    NeteasePlaybackResolver.uriForSong(
-                        songId = songId,
-                        quality = effective,
-                        title = item.mediaMetadata.title?.toString(),
-                        artist = item.mediaMetadata.artist?.toString(),
-                        durationMs = item.mediaMetadata.extras
-                            ?.getLong(PlaybackTrackIdentity.DurationMsExtra, 0L),
-                    ),
-                )
-                .setMediaMetadata(item.mediaMetadata)
-                .build()
+            when {
+                // Provider items carry qualityTier in the URI; leaving them
+                // untouched meant a quality switch silently kept the old
+                // tier for every non-NetEase track in the queue.
+                uri?.scheme == "melox" && uri.host == "track" -> {
+                    val updated = uri.buildUpon().clearQuery().apply {
+                        uri.queryParameterNames.forEach { name ->
+                            if (name != "qualityTier" && name != "quality") {
+                                uri.getQueryParameters(name).forEach { value ->
+                                    appendQueryParameter(name, value)
+                                }
+                            }
+                        }
+                        appendQueryParameter("qualityTier", tier.name)
+                    }.build()
+                    item.buildUpon().setUri(updated).build()
+                }
+                songId != null && uri?.scheme == "melox" -> item.buildUpon()
+                    .setUri(
+                        NeteasePlaybackResolver.uriForSong(
+                            songId = songId,
+                            quality = effective,
+                            title = item.mediaMetadata.title?.toString(),
+                            artist = item.mediaMetadata.artist?.toString(),
+                            durationMs = item.mediaMetadata.extras
+                                ?.getLong(PlaybackTrackIdentity.DurationMsExtra, 0L),
+                        ),
+                    )
+                    .build()
+                // Local/downloaded/direct items keep their bytes.
+                else -> item
+            }
         }
         if (items.isEmpty()) return
         controller.setMediaItems(items, currentIndex.coerceIn(0, items.lastIndex), currentPosition)
@@ -436,16 +761,24 @@ object PlaybackCommands {
         val orderedBase = if (enabled) {
             base.shuffled()
         } else {
+            // Restore the original playlist order. Items without an
+            // original index (endless/manual additions) keep their
+            // insertion sequence after the original items instead of
+            // collapsing into mediaId order.
             base.sortedWith(
                 compareBy<MediaItem> { item ->
                     item.mediaMetadata.extras
                         ?.getInt(QUEUE_ORIGINAL_INDEX_KEY, QUEUE_ORIGINAL_INDEX_UNSET)
                         ?.takeIf { it >= 0 } ?: Int.MAX_VALUE
+                }.thenBy { item ->
+                    item.mediaMetadata.extras?.getLong(QUEUE_SEQUENCE_KEY, Long.MAX_VALUE)
+                        ?: Long.MAX_VALUE
                 }.thenBy { it.mediaId },
             )
         }
         reorderFutureInPlace(player, manual + orderedBase)
         player.shuffleModeEnabled = false
+        MeloXPlaybackModePreferences.clearShuffleWrapState()
         MeloXPlaybackModePreferences.setShuffle(context, enabled)
         // 云端随机：本地顺序先落地（即时反馈），服务端随机回来后再覆盖未来部分。
         if (enabled) requestCloudShuffle(context, player) else cloudShuffleGeneration++
@@ -492,6 +825,7 @@ object PlaybackCommands {
     }
 
     fun prioritizeManualQueue(player: Player) {
+        ignoreExternalShuffle(player)
         val currentIndex = player.currentMediaItemIndex
         if (currentIndex !in 0 until player.mediaItemCount) return
         val items = List(player.mediaItemCount) { player.getMediaItemAt(it) }
@@ -500,6 +834,10 @@ object PlaybackCommands {
         val base = future.filter { it.queueOrigin() != QUEUE_ORIGIN_MANUAL }
         if (manual.isEmpty()) return
         reorderFutureInPlace(player, manual + base)
+    }
+
+    internal fun releaseIfNotActive(controller: MediaController) {
+        if (controller !== activeController) controller.release()
     }
 
     internal fun adoptController(controller: MediaController) {
@@ -514,14 +852,19 @@ object PlaybackCommands {
         originalIndex: Int = QUEUE_ORIGINAL_INDEX_UNSET,
         artworkOverride: Uri? = null,
         heartMode: Boolean = MeloXPlaybackModeRuntime.heartModeActive,
+        playlistId: Long? = null,
     ): MediaItem = song.providerTrack?.let { track ->
         ProviderPlaybackCommands.mediaItemFor(
             track = track,
             neteaseQuality = quality,
             queueOrigin = queueOrigin,
             originalIndex = originalIndex,
+            heartMode = heartMode,
+            playlistId = playlistId,
         )
-    } ?: song.toMediaItem(quality, queueOrigin, originalIndex, artworkOverride, heartMode)
+    } ?: song.toMediaItem(
+        quality, queueOrigin, originalIndex, artworkOverride, heartMode, playlistId,
+    )
 
     /** Server-order ranking with a local-shuffle fallback for ids it did not return. */
     private fun orderByServerIds(items: List<MediaItem>, order: List<Long>): List<MediaItem> {
@@ -587,7 +930,17 @@ object PlaybackCommands {
                     putString(QUEUE_ORIGIN_KEY, queueOrigin)
                     putInt(QUEUE_ORIGINAL_INDEX_KEY, originalIndex)
                     putString(QUEUE_ENTRY_ID_KEY, UUID.randomUUID().toString())
+                    putLong(QUEUE_SEQUENCE_KEY, nextQueueSequence())
                     putBoolean(HEART_MODE_KEY, heartMode)
+                    // Originals survive the system-lyrics metadata swap
+                    // and queue persistence (never persist a lyric line
+                    // as the track title).
+                    putString(PlaybackTrackIdentity.TitleExtra, name)
+                    putString(PlaybackTrackIdentity.ArtistExtra, artists)
+                    putString(PlaybackTrackIdentity.AlbumExtra, album)
+                    artworkUrl?.takeIf(String::isNotBlank)?.let {
+                        putString(PlaybackTrackIdentity.ArtworkExtra, it)
+                    }
                     putLong(PlaybackTrackIdentity.DurationMsExtra, durationMs.coerceAtLeast(0L))
                     putBoolean(PlaybackTrackIdentity.IsFavoriteExtra, false)
                     playlistId?.let { putLong(PLAYLIST_ID_KEY, it) }

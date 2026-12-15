@@ -18,6 +18,7 @@ import com.lladlam.melox.core.music.model.PlaybackResolution
 import com.lladlam.melox.core.music.provider.AlbumCapability
 import com.lladlam.melox.core.music.provider.ArtistCapability
 import com.lladlam.melox.core.music.provider.CatalogSearchCapability
+import com.lladlam.melox.core.music.provider.DownloadCapability
 import com.lladlam.melox.core.music.provider.HomeFeedCapability
 import com.lladlam.melox.core.music.provider.LyricsCapability
 import com.lladlam.melox.core.music.provider.LocalAggregationCapability
@@ -39,6 +40,7 @@ class KugouProvider(
     CatalogSearchCapability,
     LyricsCapability,
     PlaybackCapability,
+    DownloadCapability,
     HomeFeedCapability,
     UserLibraryCapability,
     PlaylistCapability,
@@ -52,6 +54,7 @@ class KugouProvider(
     override val capabilities: Set<MusicCapability> = setOf(
         MusicCapability.Search,
         MusicCapability.Playback,
+        MusicCapability.Download,
         MusicCapability.Lyrics,
         MusicCapability.Library,
         MusicCapability.Playlists,
@@ -119,6 +122,12 @@ class KugouProvider(
         quality: AudioQualityTier,
     ): PlaybackResolution = api.resolvePlayback(track, quality)
 
+    /** Same resolution as playback; Preview results are never downloaded as full audio. */
+    override suspend fun resolveDownload(
+        track: MusicTrack,
+        quality: AudioQualityTier,
+    ): PlaybackResolution = api.resolvePlayback(track, quality)
+
     override suspend fun homeFeed(
         playlistLimit: Int,
         newSongLimit: Int,
@@ -133,7 +142,7 @@ class KugouProvider(
     override suspend fun aggregationTracks(page: Int, pageSize: Int): MusicPage<MusicTrack> {
         val playlists = discovery.userPlaylists(page = 1, pageSize = 20).items
         val tracks = playlists.flatMap { playlist ->
-            runCatching { this@KugouProvider.playlistDetail(playlist, page = 1, pageSize = pageSize).tracks }
+            runCatching { this@KugouProvider.playlistDetail(playlist, page = 1, pageSize = pageSize).tracks }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
                 .getOrDefault(emptyList())
         }.distinctBy { it.id.value }
         return MusicPage(tracks, page, pageSize, tracks.size.toLong())

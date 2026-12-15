@@ -16,6 +16,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
+import com.lladlam.melox.R
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
@@ -41,16 +43,17 @@ fun MeloXRecognitionOverlay(onBack: () -> Unit) {
             .statusBarsPadding(),
     ) {
         MeloXIosTopBar(
-            title = "听歌识曲",
+            title = stringResource(R.string.settings_route_recognition),
             contentPadding = PaddingValues(horizontal = 12.dp),
             navigation = {
                 MeloXSymbolIcon(
                     symbol = MeloXSymbol.Xmark,
                     modifier = Modifier
-                        .size(22.dp)
-                        .clickable(role = Role.Button, onClick = onBack),
+                        .size(44.dp)
+                        .clickable(role = Role.Button, onClick = onBack)
+                        .padding(11.dp),
                     color = MaterialTheme.colorScheme.onBackground,
-                    contentDescription = "关闭听歌识曲",
+                    contentDescription = stringResource(R.string.action_close),
                 )
             },
         )
@@ -61,7 +64,7 @@ fun MeloXRecognitionOverlay(onBack: () -> Unit) {
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp),
         ) {
-            MeloXRecognitionPanel(context)
+            MeloXRecognitionPanel(context, onCloseAfterPlay = onBack)
             Spacer(Modifier.height(48.dp))
         }
     }

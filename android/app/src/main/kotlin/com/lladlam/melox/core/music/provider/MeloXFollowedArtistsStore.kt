@@ -53,39 +53,154 @@ object MeloXFollowedArtistsStore {
         if (trimmed.isEmpty()) return@synchronized false
         val current = read(context)
         val key = Entry("manual", "", trimmed, null, 0L).key
-        if (current.any { it.key == key }) return@synchronized false
+        // Same artist may already exist as a platform entry; adding a manual
+        // duplicate makes unfollow delete one copy and the other resurrect.
+        if (current.any { it.key == key || it.name.trim().lowercase() == trimmed.lowercase() }) {
+            // Re-follow intent: clear tombstones AND refresh addedAtMs.
+            // Clearing only locally is not enough — another device's older
+            // tombstone (modifiedAt > our stale addedAt) would win the merge
+            // and unfollow again. A fresh addedAt makes the follow win.
+            val tombstones = readTombstones(context).toMutableMap()
+            val cleared = tombstones.keys.removeAll {
+                it == key || it.substringAfter(':', "").lowercase() == trimmed.lowercase()
+            }
+            if (cleared) writeTombstones(context, tombstones)
+            val now = System.currentTimeMillis()
+            write(
+                context,
+                current.map { entry ->
+                    if (entry.key == key ||
+                        entry.name.trim().lowercase() == trimmed.lowercase()
+                    ) {
+                        entry.copy(addedAtMs = maxOf(now, entry.addedAtMs))
+                    } else {
+                        entry
+                    }
+                },
+            )
+            scheduleSync(context)
+            return@synchronized false
+        }
         write(
             context,
             listOf(Entry("manual", "", trimmed, null, System.currentTimeMillis())) + current,
         )
         val tombstones = readTombstones(context).toMutableMap()
         if (tombstones.remove(key) != null) writeTombstones(context, tombstones)
+        scheduleSync(context)
         true
     }
 
     /** 取消关注：记删除墓碑，同步后另一台设备也会移除同一位艺人。 */
     fun remove(context: Context, key: String) = synchronized(writeLock) {
         val current = read(context)
-        if (current.none { it.key == key }) return@synchronized
-        write(context, current.filterNot { it.key == key })
+        val target = current.firstOrNull { it.key == key } ?: return@synchronized
+        // Remove every identity variant of the same artist (manual + platform)
+        // and tombstone each, otherwise the surviving copy resurrects on sync.
+        val variants = current.filter {
+            it.key == key || it.name.trim().lowercase() == target.name.trim().lowercase()
+        }
+        val variantKeys = variants.mapTo(HashSet()) { it.key }
+        write(context, current.filterNot { it.key in variantKeys })
+        val now = System.currentTimeMillis()
         val tombstones = readTombstones(context).toMutableMap()
-        tombstones[key] = System.currentTimeMillis()
+        variantKeys.forEach { tombstones[it] = now }
+        // Manual tombstone key is name-normalized exactly like Entry.key.
+        tombstones["manual:${target.name.trim().lowercase()}"] = now
         writeTombstones(
             context,
             tombstones.entries.sortedByDescending { it.value }.take(MaxTombstones).associate { it.toPair() },
         )
+        scheduleSync(context)
+    }
+
+    /** Account switch (replace/clear): drop entries + tombstones + corrupt backups. */
+    fun clearForAccountChange(context: Context) = synchronized(writeLock) {
+        prefs(context).edit {
+            putString(KeyEntries, "[]")
+            putString(KeyTombstones, "{}")
+            remove("$KeyEntries.corrupt_backup")
+            remove("$KeyTombstones.corrupt_backup")
+        }
+        revisionState.intValue++
+    }
+
+    /** True when a corrupt-backup payload is waiting (UI recovery entry). */
+    fun hasCorruptBackup(context: Context): Boolean =
+        !prefs(context).getString("$KeyEntries.corrupt_backup", null).isNullOrBlank() ||
+            !prefs(context).getString("$KeyTombstones.corrupt_backup", null).isNullOrBlank()
+
+    /**
+     * Restore entries/tombstones from the corrupt backup when it is actually
+     * parseable (e.g. backup taken for dropped entries, not broken JSON).
+     * Returns true if anything was restored; an unparseable backup is kept
+     * untouched for manual inspection instead of being silently dropped.
+     */
+    fun restoreFromCorruptBackup(context: Context): Boolean = synchronized(writeLock) {
+        var restored = false
+        prefs(context).getString("$KeyEntries.corrupt_backup", null)
+            ?.takeIf(String::isNotBlank)
+            ?.let { raw ->
+                val parsed = runCatching { JSONArray(raw) }.getOrNull()
+                if (parsed != null) {
+                    prefs(context).edit {
+                        putString(KeyEntries, raw)
+                        remove("$KeyEntries.corrupt_backup")
+                    }
+                    restored = true
+                }
+            }
+        prefs(context).getString("$KeyTombstones.corrupt_backup", null)
+            ?.takeIf(String::isNotBlank)
+            ?.let { raw ->
+                val parsed = runCatching { JSONObject(raw) }.getOrNull()
+                if (parsed != null) {
+                    prefs(context).edit {
+                        putString(KeyTombstones, raw)
+                        remove("$KeyTombstones.corrupt_backup")
+                    }
+                    restored = true
+                }
+            }
+        if (restored) revisionState.intValue++
+        restored
+    }
+
+    private fun scheduleSync(context: Context) {
+        runCatching {
+            com.lladlam.melox.core.sync.webdav.WebDavSyncManager.get(context)
+                .markLocalDataChanged()
+        }
     }
 
     fun tombstones(context: Context): Map<String, Long> = readTombstones(context)
 
     fun restoreTombstones(context: Context, incoming: Map<String, Long>) {
-        if (incoming.isEmpty()) return
-        val merged = readTombstones(context).toMutableMap()
-        incoming.forEach { (key, at) -> merged[key] = maxOf(merged[key] ?: 0L, at) }
-        writeTombstones(
-            context,
-            merged.entries.sortedByDescending { it.value }.take(MaxTombstones).associate { it.toPair() },
-        )
+        synchronized(writeLock) {
+            if (incoming.isEmpty()) return@synchronized
+            val current = read(context)
+            val merged = readTombstones(context).toMutableMap()
+            incoming.forEach { (key, at) ->
+                // A follow newer than the tombstone (re-followed on another
+                // device, or here) beats it: do not record the stale
+                // tombstone, and drop any older local one for that artist.
+                val refollowed = current.any { entry ->
+                    entry.addedAtMs > at &&
+                        (entry.key == key ||
+                            "manual:${entry.name.trim().lowercase()}" == key)
+                }
+                if (refollowed) {
+                    merged.remove(key)
+                } else {
+                    merged[key] = maxOf(merged[key] ?: 0L, at)
+                }
+            }
+            writeTombstones(
+                context,
+                merged.entries.sortedByDescending { it.value }.take(MaxTombstones)
+                    .associate { it.toPair() },
+            )
+        }
     }
 
     /**
@@ -94,15 +209,63 @@ object MeloXFollowedArtistsStore {
      * 了关注）。返回新增数量。
      */
     fun mergeForSync(context: Context, incoming: List<Entry>): Int = synchronized(writeLock) {
-        val tombstones = readTombstones(context)
+        val tombstones = readTombstones(context).toMutableMap()
         val current = read(context)
         val known = current.mapTo(HashSet()) { it.key }
+        val knownNames = current.mapTo(HashSet()) { it.name.trim().lowercase() }
+
+        fun tombstoneAt(entry: Entry): Long? = listOfNotNull(
+            tombstones[entry.key],
+            tombstones["manual:${entry.name.trim().lowercase()}"],
+        ).maxOrNull()
+
+        // Re-follow convergence: an incoming follow newer than our tombstone
+        // wins and deletes the stale tombstone (previously the tombstone
+        // blocked it forever and the two devices never converged). A follow
+        // older than / equal to the tombstone stays deleted.
+        var tombstonesChanged = false
+        incoming.forEach { entry ->
+            val at = tombstoneAt(entry)
+            if (at != null && entry.addedAtMs > at) {
+                tombstones.remove(entry.key)
+                tombstones.remove("manual:${entry.name.trim().lowercase()}")
+                tombstonesChanged = true
+            }
+        }
+        // Same for local entries re-followed here after the tombstone.
+        current.forEach { entry ->
+            val at = tombstoneAt(entry)
+            if (at != null && entry.addedAtMs > at) {
+                tombstones.remove(entry.key)
+                tombstones.remove("manual:${entry.name.trim().lowercase()}")
+                tombstonesChanged = true
+            }
+        }
+        if (tombstonesChanged) writeTombstones(context, tombstones)
+
         val additions = incoming
-            .filter { it.key !in known && it.key !in tombstones }
+            .filter { entry ->
+                val at = tombstoneAt(entry)
+                entry.key !in known && (at == null || entry.addedAtMs > at)
+            }
+            .filter { entry ->
+                // A manual copy of an artist already followed via a platform
+                // (or vice versa) is a duplicate, not a new follow.
+                entry.name.trim().lowercase() !in knownNames ||
+                    current.any { it.key == entry.key }
+            }
+            .sortedBy { if (it.sourceValue.equals("manual", ignoreCase = true)) 1 else 0 }
+            .distinctBy { it.name.trim().lowercase() }
             .distinctBy { it.key }
         val incomingKeys = incoming.mapTo(HashSet()) { it.key }
         val toRemove = current
-            .filter { it.key !in incomingKeys && it.key in tombstones }
+            .filter { entry ->
+                if (entry.key in incomingKeys) return@filter false
+                val at = tombstoneAt(entry) ?: return@filter false
+                // Only a tombstone at/after the follow removes it; a newer
+                // local re-follow survives an older remote unfollow.
+                at >= entry.addedAtMs
+            }
             .mapTo(HashSet()) { it.key }
         if (additions.isEmpty() && toRemove.isEmpty()) return@synchronized 0
         val updated = current.filterNot { it.key in toRemove } + additions
@@ -114,12 +277,16 @@ object MeloXFollowedArtistsStore {
 
     private fun read(context: Context): List<Entry> {
         val raw = prefs(context).getString(KeyEntries, null) ?: return emptyList()
-        val array = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
-        return buildList {
+        val array = runCatching { JSONArray(raw) }.getOrNull() ?: run {
+            backupCorruptValue(context, KeyEntries, raw)
+            return emptyList()
+        }
+        var dropped = 0
+        val entries = buildList {
             for (index in 0 until array.length()) {
-                val value = array.optJSONObject(index) ?: continue
+                val value = array.optJSONObject(index) ?: run { dropped++; continue }
                 val name = value.optJsonString("name").orEmpty()
-                if (name.isEmpty()) continue
+                if (name.isEmpty()) { dropped++; continue }
                 add(
                     Entry(
                         sourceValue = value.optJsonString("source") ?: "manual",
@@ -130,12 +297,34 @@ object MeloXFollowedArtistsStore {
                     ),
                 )
             }
-        }.take(MaxEntries)
+        }
+        if (dropped > 0) backupCorruptValue(context, KeyEntries, raw)
+        // Cap keeps the newest follows, never silently drops fresh additions
+        // that were appended at the end by a sync merge.
+        return entries.sortedByDescending { it.addedAtMs }.take(MaxEntries)
+    }
+
+    private fun backupCorruptValue(context: Context, key: String, raw: String) {
+        if (raw.isBlank()) return
+        // Keep the latest corrupt payload, but never overwrite a parseable
+        // backup with an unparseable one (that destroys the only copy
+        // restoreFromCorruptBackup could actually use).
+        val existing = prefs(context).getString("$key.corrupt_backup", null)
+        if (!existing.isNullOrBlank() && existing != raw) {
+            val existingParses = runCatching { JSONArray(existing) }.isSuccess ||
+                runCatching { JSONObject(existing) }.isSuccess
+            val rawParses = runCatching { JSONArray(raw) }.isSuccess ||
+                runCatching { JSONObject(raw) }.isSuccess
+            if (existingParses && !rawParses) return
+        }
+        prefs(context).edit { putString("$key.corrupt_backup", raw) }
     }
 
     private fun write(context: Context, entries: List<Entry>) {
         val array = JSONArray()
-        entries.take(MaxEntries).forEach { entry ->
+        entries.distinctBy { it.key }
+            .sortedByDescending { it.addedAtMs }
+            .take(MaxEntries).forEach { entry ->
             array.put(
                 JSONObject()
                     .put("source", entry.sourceValue)
@@ -151,7 +340,10 @@ object MeloXFollowedArtistsStore {
 
     private fun readTombstones(context: Context): Map<String, Long> {
         val raw = prefs(context).getString(KeyTombstones, null) ?: return emptyMap()
-        val value = runCatching { JSONObject(raw) }.getOrNull() ?: return emptyMap()
+        val value = runCatching { JSONObject(raw) }.getOrNull() ?: run {
+            backupCorruptValue(context, KeyTombstones, raw)
+            return emptyMap()
+        }
         return buildMap { value.keys().forEach { key -> put(key, value.optLong(key)) } }
     }
 

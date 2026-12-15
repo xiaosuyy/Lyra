@@ -105,7 +105,8 @@ internal fun MeloXSkylineLyricsPanel(
         if (state.lines.isNotEmpty()) {
             val index = state.index.coerceIn(state.lines.indices)
             SkylineAmbientField(
-                line = state.lines[index],
+                lines = state.lines,
+                index = index,
                 accent = accent,
                 modifier = Modifier.fillMaxSize(),
             )
@@ -177,6 +178,27 @@ internal fun MeloXSkylineLyricsPanel(
                 )
             }
         }
+        if (state.lines.isNotEmpty()) {
+            val currentLine = state.lines[state.index.coerceIn(state.lines.indices)]
+            val annotation = listOfNotNull(
+                currentLine.romanization?.takeIf {
+                    it.isNotBlank() && MeloXSettingsRuntime.showLyricRomanization
+                },
+                currentLine.translation?.takeIf {
+                    it.isNotBlank() && MeloXSettingsRuntime.showLyricTranslation
+                },
+            ).joinToString("\n")
+            if (annotation.isNotBlank()) {
+                Text(
+                    annotation,
+                    color = Color.White.copy(alpha = .66f),
+                    fontSize = 13.sp,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                    modifier = Modifier.align(Alignment.BottomCenter)
+                        .padding(horizontal = 24.dp, vertical = 16.dp),
+                )
+            }
+        }
         AlternativeLoading(state)
     }
 }
@@ -205,7 +227,8 @@ private fun SkylineBackground(accent: Color) {
 
 @Composable
 private fun SkylineAmbientField(
-    line: LyricLine,
+    lines: List<LyricLine>,
+    index: Int,
     accent: Color,
     modifier: Modifier = Modifier,
 ) {
@@ -220,14 +243,26 @@ private fun SkylineAmbientField(
     var items by remember { mutableStateOf<List<SkylineAmbientItem>>(emptyList()) }
     var nextId by remember { mutableStateOf(0) }
 
-    LaunchedEffect(line.text, maxCharacters, maxVisible) {
+    // Ambient-lines setting: how many lyric lines around the current one
+    // feed ambient fragments (0 = ambient field off entirely).
+    val ambientLines = MeloXSettingsRuntime.skylineAmbientLines.coerceIn(0, 4)
+    val line = lines[index]
+    LaunchedEffect(line.text, index, ambientLines, maxCharacters, maxVisible) {
+        if (ambientLines == 0) {
+            items = emptyList()
+            return@LaunchedEffect
+        }
         val grown = items.mapNotNull { item ->
             if (item.stage >= 3) null else item.copy(stage = item.stage + 1)
         }
-        val fragments = skylineFragments(line.text, maxCharacters)
-        val selected = if (fragments.size <= 4) fragments else {
-            val step = fragments.size / 4f
-            List(4) { index -> fragments[min((index * step).toInt(), fragments.lastIndex)] }
+        // Current line plus the following (ambientLines - 1) lines.
+        val sourceLines = lines.subList(index, min(lines.size, index + ambientLines))
+        val fragments = sourceLines.flatMap { skylineFragments(it.text, maxCharacters) }
+        val perLine = 4
+        val selected = if (fragments.size <= perLine * ambientLines) fragments else {
+            val count = perLine * ambientLines
+            val step = fragments.size / count.toFloat()
+            List(count) { i -> fragments[min((i * step).toInt(), fragments.lastIndex)] }
         }
         val additions = selected.map { fragment ->
             val identifier = nextId++

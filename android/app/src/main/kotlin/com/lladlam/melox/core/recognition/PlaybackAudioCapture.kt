@@ -12,7 +12,9 @@ import android.os.Build
 import androidx.core.content.ContextCompat
 import java.io.IOException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlin.math.max
 
@@ -68,9 +70,13 @@ internal object PlaybackAudioCapture {
             var offset = 0
             recorder.startRecording()
             while (offset < target) {
-                val count = recorder.read(pcm, offset, minOf(2048, target - offset), AudioRecord.READ_BLOCKING)
+                currentCoroutineContext().ensureActive()
+                val count = recorder.read(pcm, offset, minOf(2048, target - offset), AudioRecord.READ_NON_BLOCKING)
                 if (count < 0) throw IOException("系统音频读取失败：$count")
-                if (count == 0) continue
+                if (count == 0) {
+                    delay(20)
+                    continue
+                }
                 offset += count
             }
             if (offset < SongRecognitionClient.SampleRate) {

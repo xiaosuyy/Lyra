@@ -32,6 +32,48 @@ object MeloXSystemColors {
     val Separator = Color(0x4A3C3C43)
 }
 
+/**
+ * The only two reds in Lyra UI (design-drift audit 2026-12-15: five reds
+ * coexisted — system/pure/discovery-pink/Sonify/Netease — diluting the
+ * danger signal).
+ *
+ * - [MeloXBrandRed]: brand accent — selected state, heart/like, primary
+ *   highlights, badges. Never signals danger.
+ * - [MeloXDestructiveRed]: destructive/error only — delete, remove,
+ *   unsubscribe confirmations and error text. Never decoration.
+ *
+ * Provider brand colors on login screens (Netease red, Bilibili pink, …)
+ * are third-party identity, not Lyra UI red, and stay local to those screens.
+ */
+val MeloXBrandRed = Color(0xFFFF3147)
+val MeloXDestructiveRed = MeloXSystemColors.Red
+
+/** Dialog typography scale (one title/body size for every glass dialog). */
+object MeloXDialogType {
+    val title = TextStyle(fontWeight = FontWeight.SemiBold, fontSize = 17.sp, lineHeight = 22.sp)
+    val body = TextStyle(fontWeight = FontWeight.Normal, fontSize = 14.sp, lineHeight = 20.sp)
+}
+
+/** Song-row cover geometry: one size/radius for every list row.
+ *  Hero/grid/detail covers are not rows and keep their own geometry. */
+object MeloXRowCover {
+    val size = 52.dp
+    val radius = 8.dp
+}
+
+/** Empty/loading geometry: one spinner size, one empty-state type size. */
+object MeloXEmptyLoadingTokens {
+    val spinnerSize = 28.dp
+    val emptyTitleSize = 15.sp
+    val emptyBodySize = 13.sp
+}
+
+/** Secondary-text alpha floor (audit: 25 alpha variants, many unreadable). */
+object MeloXTextAlpha {
+    const val Secondary = 0.62f
+    const val Tertiary = 0.45f
+}
+
 /** Shared geometry for the iOS-style surfaces used outside the player. */
 object MeloXShapes {
     // Use the same continuous/capsule geometry exposed by the public Kyant

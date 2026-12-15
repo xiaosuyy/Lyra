@@ -3,6 +3,9 @@ package com.lladlam.melox.core.provider.youtubemusic
 import android.content.Context
 import android.net.Uri
 import com.lladlam.melox.core.lyrics.LrcLibLyricsClient
+import com.lladlam.melox.core.lyrics.LyricLine
+import com.lladlam.melox.core.lyrics.LyricQuality
+import com.lladlam.melox.core.lyrics.LyricTimingKind
 import com.lladlam.melox.core.lyrics.LyricsDocument
 import com.lladlam.melox.core.music.model.AudioQualityTier
 import com.lladlam.melox.core.music.model.MusicAccountSummary
@@ -47,12 +50,17 @@ import com.metrolist.innertube.models.Artist
 import com.metrolist.innertube.models.ArtistItem
 import com.metrolist.innertube.models.PlaylistItem
 import com.metrolist.innertube.models.SongItem
+import com.metrolist.innertube.models.WatchEndpoint
 import com.metrolist.innertube.models.YouTubeClient
 import com.metrolist.innertube.models.YTItem
 import com.metrolist.innertube.pages.ChartsPage
 import com.metrolist.innertube.pages.HomePage
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.schabi.newpipe.extractor.NewPipe
 import org.schabi.newpipe.extractor.ServiceList
@@ -310,7 +318,13 @@ class YouTubeMusicProvider(
             home = next.getOrNull() ?: break
             home.sections.forEach { section -> section.collect(playlists, songs) }
         }
-        val rankings = runCatching { chartSections() }.getOrDefault(emptyList())
+        val rankings = try {
+            chartSections()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            emptyList()
+        }
             .filter { section -> section.items.any { it is SongItem } }
             .map { section ->
                 val preview = section.items.filterIsInstance<SongItem>().take(3).map { it.toMusicTrack() }
@@ -333,32 +347,107 @@ class YouTubeMusicProvider(
         return YouTube.getChartsPage().getOrThrow().sections
     }
 
-    override suspend fun lyrics(track: MusicTrack): LyricsDocument {
+    override suspend fun lyrics(track: MusicTrack): LyricsDocument = coroutineScope {
         require(track.id.source == source)
-        return lyricsClient.lyrics(
-            title = track.title,
-            artist = track.artists.firstOrNull()?.name.orEmpty(),
-            durationMs = track.durationMs ?: 0L,
+        YouTubeSessionStore.apply(appContext)
+        // YouTube Music's own lyrics endpoint is tried alongside LRCLIB
+        // instead of never being consulted. YTM returns plain (unsynced)
+        // text, so a synced LRCLIB document still wins when both answer;
+        // otherwise the official YTM text is used before giving up.
+        val youtubeDeferred = async(Dispatchers.IO) { youtubeLyrics(track) }
+        val lrcLibDeferred = async(Dispatchers.IO) {
+            lyricsClient.lyrics(
+                title = track.title,
+                artist = track.artists.firstOrNull()?.name.orEmpty(),
+                durationMs = track.durationMs ?: 0L,
+            )
+        }
+        val lrcLib = lrcLibDeferred.await()
+        val youtube = youtubeDeferred.await()
+        when {
+            lrcLib.lines.isNotEmpty() && !lrcLib.isUnsynchronized -> lrcLib
+            youtube != null -> youtube
+            else -> lrcLib
+        }
+    }
+
+    /** Plain-text lyrics from YouTube Music's watch-next lyrics tab, if any. */
+    private suspend fun youtubeLyrics(track: MusicTrack): LyricsDocument? {
+        val text = try {
+            val next = YouTube.next(WatchEndpoint(videoId = track.id.value))
+                .getOrThrowCancellable()
+            // InnerTube wraps failures in Result (swallowing cancellation
+            // internally); re-check so a cancelled caller stops here.
+            currentCoroutineContext().ensureActive()
+            val endpoint = next.lyricsEndpoint ?: return null
+            YouTube.lyrics(endpoint).getOrThrowCancellable()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return null
+        }
+        currentCoroutineContext().ensureActive()
+        val lines = text.orEmpty().lineSequence()
+            .map(String::trim)
+            .filter(String::isNotBlank)
+            .toList()
+        if (lines.isEmpty()) return null
+        return LyricsDocument(
+            lines = lines.map {
+                LyricLine(timeMs = 0L, text = it, timingKind = LyricTimingKind.LineSynchronized)
+            },
+            quality = LyricQuality.Fallback,
+            pseudoTimingAllowed = false,
+            isUnsynchronized = true,
         )
     }
+
+    private fun <T> Result<T>.getOrThrowCancellable(): T =
+        getOrElse { failure ->
+            if (failure is CancellationException) throw failure
+            throw failure
+        }
 
     override suspend fun resolvePlayback(track: MusicTrack, quality: AudioQualityTier): PlaybackResolution {
         require(track.id.source == source) { "YouTubeMusicProvider cannot handle ${track.id.source}" }
         return withContext(Dispatchers.IO) {
-            runCatching {
+            try {
                 ensureNewPipe()
                 val info = StreamInfo.getInfo(ServiceList.YouTube, "https://www.youtube.com/watch?v=${track.id.value}")
+                currentCoroutineContext().ensureActive()
                 val streams = info.audioStreams.filter { it.content.isNotBlank() }
+                if (streams.isEmpty()) {
+                    val detail = info.errors.joinToString(" ") { it.message.orEmpty() }
+                    return@withContext PlaybackResolution.Unavailable(
+                        classifyYouTubeFailure(detail, null),
+                    )
+                }
                 // YouTube only serves lossy audio, so never report the requested
-                // Lossless/Hi-Res tier as if it had been delivered. Pick the stream
-                // closest to the requested data rate and report its real tier.
+                // Lossless/Hi-Res tier as if it had been delivered. Pick the
+                // stream closest to the requested data rate and report its
+                // real tier/bitrate/codec.
                 val targetBitrate = when (quality) {
                     AudioQualityTier.Standard -> 128
                     AudioQualityTier.High -> 256
-                    else -> Int.MAX_VALUE
+                    else -> 320
                 }
-                val stream = streams.minByOrNull { kotlin.math.abs(it.averageBitrate - targetBitrate) }
-                    ?: error("YouTube Music 无可用音频流")
+                // Multi-language dubs, descriptive narration and DRC
+                // (dynamic-range-compressed) variants must not beat the
+                // original audio track just for being closer in bitrate.
+                val stream = streams.minWithOrNull(
+                    compareBy(
+                        { candidate: org.schabi.newpipe.extractor.stream.AudioStream ->
+                            trackPenalty(candidate)
+                        },
+                        { candidate: org.schabi.newpipe.extractor.stream.AudioStream ->
+                            val codecBonus = if (candidate.codec.orEmpty().contains("opus", ignoreCase = true)) 16 else 0
+                            kotlin.math.abs(candidate.averageBitrate - targetBitrate) - codecBonus
+                        },
+                        { candidate: org.schabi.newpipe.extractor.stream.AudioStream ->
+                            -candidate.averageBitrate
+                        },
+                    ),
+                ) ?: error("YouTube Music 无可用音频流")
                 val actualQuality = when {
                     stream.averageBitrate >= 256 -> AudioQualityTier.High
                     else -> AudioQualityTier.Standard
@@ -368,10 +457,72 @@ class YouTubeMusicProvider(
                     requestedQuality = quality,
                     actualQuality = actualQuality,
                     bitrate = stream.averageBitrate.takeIf { it > 0 }?.times(1_000),
-                    format = stream.format?.suffix,
+                    format = normalizedFormat(stream),
                     expiresAtEpochMs = System.currentTimeMillis() + STREAM_URL_TTL_MS,
                 )
-            }.getOrElse { PlaybackResolution.Unavailable(it.message ?: "YouTube Music 播放失败") }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                PlaybackResolution.Unavailable(
+                    classifyYouTubeFailure(failure.message.orEmpty(), failure.javaClass.simpleName),
+                )
+            }
+        }
+    }
+
+    /**
+     * 0 = original audio, 1 = DRC variant of it, 2 = dubbed/descriptive/
+     * secondary track. Lower always wins over bitrate closeness.
+     */
+    private fun trackPenalty(stream: org.schabi.newpipe.extractor.stream.AudioStream): Int {
+        val typeName = stream.audioTrackType?.name.orEmpty().uppercase()
+        val trackName = stream.audioTrackName.orEmpty().lowercase()
+        val dubbedOrDescriptive = typeName in setOf("DUBBED", "DESCRIPTIVE", "SECONDARY") ||
+            "dubbed" in trackName || "descriptive" in trackName ||
+            "配音" in trackName || "描述" in trackName
+        if (dubbedOrDescriptive) return 2
+        // DRC variants surface as e.g. itag id "251-drc" in the extractor.
+        val drc = stream.id.orEmpty().contains("drc", ignoreCase = true) ||
+            "drc" in trackName
+        return if (drc) 1 else 0
+    }
+
+    /**
+     * Honest container label: Opus-in-WebM downloads must land as `.opus`,
+     * not `.webm`/`.ogg`; AAC as `.m4a`.
+     */
+    private fun normalizedFormat(stream: org.schabi.newpipe.extractor.stream.AudioStream): String? {
+        val codec = stream.codec.orEmpty().lowercase()
+        return when {
+            "opus" in codec -> "opus"
+            "mp4a" in codec || "aac" in codec -> "m4a"
+            else -> stream.format?.suffix?.lowercase()?.takeIf(String::isNotBlank)
+        }
+    }
+
+    /** Distinct, classified reasons instead of one generic playback failure. */
+    private fun classifyYouTubeFailure(message: String, exceptionName: String?): String {
+        val text = (message + " " + exceptionName.orEmpty()).lowercase()
+        return when {
+            "confirm your age" in text || "age-restricted" in text ||
+                "agerestricted" in text || "inappropriate for some users" in text ->
+                "年龄限制：该视频需要登录并验证年龄，匿名播放被拒绝"
+            "private video" in text || "privatecontent" in text ->
+                "私人视频：该视频不公开，无法播放"
+            "members-only" in text || "members only" in text ||
+                "join this channel" in text || "paidcontent" in text ||
+                "available to this channel's members" in text ->
+                "会员专属：该视频仅频道会员可看，无法播放"
+            "not available in your country" in text || "geographic" in text ||
+                "blocked it in your country" in text ->
+                "地区限制：该视频在当前地区不可用"
+            "sign in to confirm" in text || "not a bot" in text || "recaptcha" in text ->
+                "YouTube 要求验证（疑似机器人流量），请稍后重试"
+            "video unavailable" in text || "has been removed" in text ||
+                "account associated with this video has been terminated" in text ->
+                "视频已删除或不可用"
+            message.isNotBlank() -> "YouTube Music 播放失败：$message"
+            else -> "YouTube Music 播放失败"
         }
     }
 
@@ -440,8 +591,11 @@ class YouTubeMusicProvider(
         durationMs = duration?.takeIf { it > 0 }?.times(1000L),
         availability = TrackAvailability.Playable,
         providerMetadata = ProviderTrackMetadata.YouTube(videoId = id, setVideoId = setVideoId),
-        bestQuality = AudioQualityTier.High,
-        bestBitrate = 256_000,
+        // Playback goes through anonymous NewPipe extraction, which caps
+        // around 160 kbps Opus / 128 kbps AAC; the 256 kbps Premium tier is
+        // not what this path delivers, so do not advertise it.
+        bestQuality = null,
+        bestBitrate = null,
     )
 
     private fun PlaylistItem.toPlaylistSummary() = MusicPlaylistSummary(

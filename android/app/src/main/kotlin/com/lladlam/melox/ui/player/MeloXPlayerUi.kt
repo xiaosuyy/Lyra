@@ -1,5 +1,7 @@
 package com.lladlam.melox.ui.player
 
+import com.lladlam.melox.ui.meloXUserMessage
+
 import com.lladlam.melox.dlna.DlnaSession
 import com.lladlam.melox.miplay.MiPlaySession
 import com.lladlam.melox.usb.MeloXUsbAudioSession
@@ -155,6 +157,10 @@ data class MeloXQueueEntry(
     val artworkUrl: String?,
     val durationMs: Long = 0L,
     val origin: MeloXQueueOrigin = MeloXQueueOrigin.Base,
+    /** Stored queue-entry id extra, when present. [entryId] may carry a
+     *  position suffix to stay unique for duplicate tracks; this is the
+     *  raw occurrence identity commands/sleep-timer target. */
+    val rawEntryId: String? = null,
 )
 
 @Stable
@@ -285,6 +291,7 @@ class MeloXPlaybackUiState internal constructor(private val appContext: Context)
     var volume by mutableFloatStateOf(1f)
         private set
     var sleepTimerEndRealtimeMs by mutableLongStateOf(0L)
+    var sleepTimerEndOfTrack by mutableStateOf(false)
         private set
 
     // ★ 系统音量实时同步（2026-10-06）：volumeControlMode == System 时，用户用硬件音量键 /
@@ -479,11 +486,9 @@ class MeloXPlaybackUiState internal constructor(private val appContext: Context)
             val maxVolume = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
             audioManager.getStreamVolume(AudioManager.STREAM_MUSIC).toFloat() / maxVolume.toFloat()
         }
-        sleepTimerEndRealtimeMs = com.lladlam.melox.ui.settings.MeloXSettingsPreferences.long(
-            appContext,
-            SLEEP_TIMER_END_KEY,
-            0L,
-        ).takeIf { it > System.currentTimeMillis() } ?: 0L
+        sleepTimerEndRealtimeMs = com.lladlam.melox.playback.MeloXSleepTimer.endEpochMs(appContext)
+            .takeIf { it > System.currentTimeMillis() } ?: 0L
+        sleepTimerEndOfTrack = com.lladlam.melox.playback.MeloXSleepTimer.isEndOfTrack(appContext)
         if (rebuildQueue || queue.size != player.mediaItemCount) {
             queue = buildQueue(player)
         } else {
@@ -646,8 +651,8 @@ class MeloXPlaybackUiState internal constructor(private val appContext: Context)
         return List(player.mediaItemCount) { index ->
             val item = player.getMediaItemAt(index)
             val metadata = item.mediaMetadata
-            val rawEntryId = metadata.extras?.getString(PlaybackCommands.QUEUE_ENTRY_ID_KEY)
-                ?: "${item.mediaId}@$index"
+            val storedEntryId = metadata.extras?.getString(PlaybackCommands.QUEUE_ENTRY_ID_KEY)
+            val rawEntryId = storedEntryId ?: "${item.mediaId}@$index"
             val entryId = if (usedEntryIds.add(rawEntryId)) rawEntryId else "$rawEntryId@$index"
             MeloXQueueEntry(
                 index = index,
@@ -667,6 +672,7 @@ class MeloXPlaybackUiState internal constructor(private val appContext: Context)
                 } else {
                     MeloXQueueOrigin.Base
                 },
+                rawEntryId = storedEntryId,
             )
         }
     }
@@ -911,7 +917,7 @@ class MeloXPlaybackUiState internal constructor(private val appContext: Context)
                     heartMode = true,
                 )
             }.onFailure { error ->
-                rollbackHeartMode(error.message ?: "无法启动心动模式")
+                rollbackHeartMode(error.meloXUserMessage("无法启动心动模式"))
             }
         }
     }
@@ -1153,18 +1159,56 @@ class MeloXPlaybackUiState internal constructor(private val appContext: Context)
 
     fun setSleepTimer(minutes: Int) {
         if (minutes <= 0) return
-        val delayMillis = minutes * 60_000L
-        sleepTimerEndRealtimeMs = System.currentTimeMillis() + delayMillis
-        com.lladlam.melox.ui.settings.MeloXSettingsPreferences.setLong(
+        sleepTimerEndOfTrack = false
+        sleepTimerEndRealtimeMs = com.lladlam.melox.playback.MeloXSleepTimer.setMinutes(appContext, minutes)
+    }
+
+    /** Deletes one queue occurrence (duplicate songs stay distinct). */
+    fun removeQueueEntry(entry: MeloXQueueEntry) {
+        val player = controller ?: return
+        val index = queue.indexOfFirst { it.entryId == entry.entryId }
+        if (index !in 0 until player.mediaItemCount) return
+        val item = player.getMediaItemAt(index)
+        if (item.mediaId != entry.mediaId) return
+        val raw = entry.rawEntryId
+        val rawOccurrences = if (raw == null) 0 else (0 until player.mediaItemCount).count {
+            player.getMediaItemAt(it).mediaMetadata.extras
+                ?.getString(PlaybackCommands.QUEUE_ENTRY_ID_KEY) == raw
+        }
+        if (raw != null && rawOccurrences == 1) {
+            PlaybackCommands.deleteQueueEntry(player, raw)
+        } else {
+            // Missing/duplicated stored id: delete by exact position so the
+            // tapped occurrence goes, not the first same-song copy.
+            PlaybackCommands.deleteQueueItem(player, index)
+        }
+        refresh(rebuildQueue = true)
+    }
+
+    /** Clears history + upcoming, keeping the current track playing. */
+    fun clearQueue() {
+        val player = controller ?: return
+        PlaybackCommands.clearQueue(player, keepCurrent = true)
+        refresh(rebuildQueue = true)
+    }
+
+    fun setSleepTimerEndOfTrack() {
+        sleepTimerEndRealtimeMs = 0L
+        sleepTimerEndOfTrack = true
+        // Target this queue occurrence, not just the song: a duplicate of
+        // the same track later in the queue must not inherit the timer.
+        val current = queue.getOrNull(currentIndex)
+        com.lladlam.melox.playback.MeloXSleepTimer.setEndOfTrack(
             appContext,
-            SLEEP_TIMER_END_KEY,
-            sleepTimerEndRealtimeMs,
+            entryId = current?.rawEntryId,
+            mediaId = current?.mediaId ?: mediaId,
         )
     }
 
     fun cancelSleepTimer() {
         sleepTimerEndRealtimeMs = 0L
-        com.lladlam.melox.ui.settings.MeloXSettingsPreferences.setLong(appContext, SLEEP_TIMER_END_KEY, 0L)
+        sleepTimerEndOfTrack = false
+        com.lladlam.melox.playback.MeloXSleepTimer.clear(appContext)
     }
 
     private companion object {
@@ -1718,7 +1762,7 @@ private fun MeloXTransportButton(
             symbol = symbol,
             modifier = Modifier.size(42.dp),
             color = Color.White.copy(alpha = if (enabled) 1f else 0.28f),
-            variant = if (symbol == MeloXSymbol.Play || symbol == MeloXSymbol.Pause) MeloXSymbolVariant.Fill else MeloXSymbolVariant.Regular,
+            variant = if (symbol == MeloXSymbol.Play || symbol == MeloXSymbol.Pause) MeloXSymbolVariant.Emphasized else MeloXSymbolVariant.Regular,
             iconSize = if (symbol == MeloXSymbol.Play || symbol == MeloXSymbol.Pause) 56.sp else 42.sp,
         )
     }
@@ -1890,7 +1934,7 @@ internal fun Artwork(
             MeloXSymbolIcon(
                 symbol = MeloXSymbol.MusicNote,
                 modifier = Modifier.size(44.dp),
-                color = Color.White.copy(alpha = 0.24f),
+                color = Color.White.copy(alpha = 0.62f),
                 iconSize = 42.sp,
                 contentDescription = stringResource(R.string.player_artwork_default),
             )

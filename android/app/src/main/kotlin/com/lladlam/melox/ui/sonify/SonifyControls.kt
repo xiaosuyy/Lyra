@@ -54,14 +54,18 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import com.lladlam.melox.R
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil3.compose.AsyncImage
 import com.lladlam.melox.core.model.SearchSong
+import com.lladlam.melox.ui.glass.MeloXAsyncImage
 import com.lladlam.melox.ui.glass.MeloXSymbol
 import com.lladlam.melox.ui.glass.MeloXSymbolIcon
 import com.lladlam.melox.ui.glass.MeloXSymbolVariant
@@ -205,7 +209,9 @@ fun SonifyRoundActionButton(
                 role = Role.Button,
                 onClick = onClick,
             )
-            .then(Modifier),
+            .semantics {
+                contentDescription?.let { this.contentDescription = it }
+            },
         contentAlignment = Alignment.Center,
     ) {
         MeloXSymbolIcon(
@@ -221,21 +227,24 @@ fun SonifyRoundActionButton(
 fun SonifyPlayButton(
     enabled: Boolean,
     contentColor: Color = Color.White,
+    contentDescription: String? = null,
     onClick: () -> Unit,
 ) {
+    val playLabel = contentDescription ?: stringResource(R.string.action_play)
     Box(
         Modifier
             .size(64.dp)
             .background(contentColor, CircleShape)
             .alpha(if (enabled) 1f else 0.45f)
-            .clickable(enabled = enabled, role = Role.Button, onClick = onClick),
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .semantics { this.contentDescription = playLabel },
         contentAlignment = Alignment.Center,
     ) {
         MeloXSymbolIcon(
             symbol = MeloXSymbol.Play,
             modifier = Modifier.padding(start = 4.dp).size(28.dp),
             color = if (contentColor.luminance() > 0.5f) Color.Black else Color.White,
-            variant = MeloXSymbolVariant.Fill,
+            variant = MeloXSymbolVariant.Emphasized,
         )
     }
 }
@@ -255,7 +264,7 @@ fun SonifySongRow(
             .padding(horizontal = horizontalPadding),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        AsyncImage(
+        MeloXAsyncImage(
             model = song.artworkUrl,
             contentDescription = null,
             contentScale = ContentScale.Crop,
@@ -271,7 +280,7 @@ fun SonifySongRow(
             )
             Text(
                 text = song.artists,
-                color = LocalContentColor.current.copy(alpha = 0.5f),
+                color = LocalContentColor.current.copy(alpha = 0.62f),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 fontSize = 13.sp,
@@ -279,19 +288,20 @@ fun SonifySongRow(
             )
         }
         if (onMore != null) {
+            val moreLabel = stringResource(R.string.action_more)
             Box(
-                Modifier.size(38.dp).clickable(
+                Modifier.size(44.dp).clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
                     role = Role.Button,
                     onClick = onMore,
-                ),
+                ).semantics { contentDescription = moreLabel },
                 contentAlignment = Alignment.Center,
             ) {
                 MeloXSymbolIcon(
                     symbol = MeloXSymbol.MoreVertical,
                     modifier = Modifier.size(18.dp),
-                    color = LocalContentColor.current.copy(alpha = 0.38f),
+                    color = LocalContentColor.current.copy(alpha = 0.62f),
                 )
             }
         }

@@ -27,12 +27,72 @@ data class MeloXListenTogetherSnapshot(
     val commandUserId: String?,
     val clientSequence: Long,
     val serverSequence: Long,
+    /** Server wall-clock when the snapshot/command was issued, if reported. */
+    val serverTimeMs: Long = 0L,
+    /** Local wall-clock when this snapshot was received. */
+    val receivedAtMs: Long = 0L,
+    /** Round-trip time of the poll that produced this snapshot. */
+    val requestRttMs: Long = 0L,
+    val commandType: String? = null,
 ) {
     val randomMode: Boolean
         get() = playMode?.uppercase()?.let { it.contains("RANDOM") || it.contains("SHUFFLE") } == true
 
     val playbackSongIds: List<Long>
         get() = if (randomMode && randomSongIds.isNotEmpty()) randomSongIds else displaySongIds
+}
+
+/**
+ * Estimates the offset between the NetEase server clock and the local
+ * clock from poll samples. Keeps the lowest-RTT sample (least queuing
+ * error) and decays back to fresh samples after a minute.
+ */
+class TogetherClockEstimator {
+    private var bestOffsetMs: Long = 0L
+    private var bestRttMs: Long = Long.MAX_VALUE
+    private var sampledAtMs: Long = 0L
+
+    val offsetMs: Long get() = bestOffsetMs
+    val hasSample: Boolean get() = sampledAtMs > 0L
+
+    fun sample(serverTimeMs: Long, requestStartedMs: Long, responseReceivedMs: Long) {
+        if (serverTimeMs <= 0L) return
+        val rtt = (responseReceivedMs - requestStartedMs).coerceAtLeast(0L)
+        val offset = serverTimeMs - (requestStartedMs + responseReceivedMs) / 2L
+        val stale = responseReceivedMs - sampledAtMs > 60_000L
+        if (stale || rtt <= bestRttMs) {
+            bestOffsetMs = offset
+            bestRttMs = rtt
+            sampledAtMs = responseReceivedMs
+        }
+    }
+
+    fun reset() {
+        bestOffsetMs = 0L
+        bestRttMs = Long.MAX_VALUE
+        sampledAtMs = 0L
+    }
+}
+
+/**
+ * Best estimate of the room's current progress: the reported progress
+ * aged by (server-now - command-issued-at) when the server timestamps
+ * are known, otherwise by half the poll RTT plus time since receipt.
+ */
+fun estimateTogetherPositionMs(
+    snapshot: MeloXListenTogetherSnapshot,
+    localNowMs: Long,
+    clockOffsetMs: Long,
+): Long {
+    if (!snapshot.isPlaying) return snapshot.progressMs.coerceAtLeast(0L)
+    val ageMs = if (snapshot.serverTimeMs > 0L) {
+        (localNowMs + clockOffsetMs - snapshot.serverTimeMs)
+    } else {
+        val sinceReceipt = if (snapshot.receivedAtMs > 0L) localNowMs - snapshot.receivedAtMs else 0L
+        snapshot.requestRttMs / 2L + sinceReceipt
+    }
+    // Cap ageing so a stale snapshot cannot seek wildly ahead.
+    return snapshot.progressMs + ageMs.coerceIn(0L, 10_000L)
 }
 
 /** Complete Together transport mirroring MeloX's command and playlist protocol. */
@@ -43,10 +103,12 @@ class NeteaseListenTogetherTransport(
     private val eapi = NeteaseAuthenticatedEapi(cookieProvider, httpClient)
 
     suspend fun playback(roomId: String): MeloXListenTogetherSnapshot = withContext(Dispatchers.IO) {
+        val requestStartedMs = System.currentTimeMillis()
         val data = eapi.post(
             "/api/listen/together/sync/playlist/get",
             JSONObject().put("roomId", roomId),
         ).optJSONObject("data") ?: throw IOException("房间暂时没有播放数据")
+        val receivedAtMs = System.currentTimeMillis()
 
         val playlist = data.optJSONObject("playlist") ?: JSONObject()
         val command = data.optJSONObject("playCommand") ?: JSONObject()
@@ -63,10 +125,18 @@ class NeteaseListenTogetherTransport(
             targetSongId = target,
             formerSongId = former,
             progressMs = readLong(command, "progress").coerceAtLeast(0L),
-            isPlaying = status == "PLAY" || status == "PLAYING" || status.isBlank(),
+            // Missing/unknown playStatus defaults to paused, never playing.
+            isPlaying = status == "PLAY" || status == "PLAYING",
             commandUserId = command.optString("userId").takeIf(String::isNotBlank),
             clientSequence = readLong(command, "clientSeq"),
             serverSequence = readLong(command, "serverSeq"),
+            serverTimeMs = readFirstLong(
+                listOf(command, data),
+                "serverTime", "serverTimestamp", "timestamp", "updateTime", "commandTime",
+            ),
+            receivedAtMs = receivedAtMs,
+            requestRttMs = (receivedAtMs - requestStartedMs).coerceAtLeast(0L),
+            commandType = command.optString("commandType").takeIf(String::isNotBlank),
         )
     }
 
@@ -77,9 +147,10 @@ class NeteaseListenTogetherTransport(
         displaySongIds: List<Long>,
         randomSongIds: List<Long>,
     ) = withContext(Dispatchers.IO) {
-        val display = displaySongIds.filter { it > 0L }.distinct()
+        // Duplicates are meaningful queue occurrences; preserve them.
+        val display = displaySongIds.filter { it > 0L }
         if (display.isEmpty()) return@withContext
-        val random = randomSongIds.filter { it > 0L }.distinct().ifEmpty { display }
+        val random = randomSongIds.filter { it > 0L }.ifEmpty { display }
         val versionJson = JSONArray().put(JSONObject().put("userId", userId).put("version", version.coerceAtLeast(1)))
         val playlist = JSONObject()
             .put("commandType", "REPLACE")
@@ -155,17 +226,18 @@ class NeteaseListenTogetherTransport(
             is JSONObject -> value.optJSONArray("result") ?: JSONArray()
             else -> JSONArray()
         }
-        val seen = linkedSetOf<Long>()
-        for (index in 0 until array.length()) {
+        // Preserve duplicate occurrences (same song queued twice).
+        val ids = mutableListOf<Long>()
+        for (index in 0 until minOf(array.length(), MAX_TOGETHER_QUEUE)) {
             val id = when (val item = array.opt(index)) {
                 is Number -> item.toLong()
                 is String -> item.toLongOrNull()
                 is JSONObject -> readIdentifier(item, "id", "songId")
                 else -> null
             }
-            if (id != null && id > 0L) seen += id
+            if (id != null && id > 0L) ids += id
         }
-        return seen.toList()
+        return ids
     }
 
     private fun readIdentifier(value: JSONObject, vararg keys: String): Long? {
@@ -185,5 +257,21 @@ class NeteaseListenTogetherTransport(
         is Number -> raw.toLong()
         is String -> raw.toLongOrNull() ?: 0L
         else -> 0L
+    }
+
+    private fun readFirstLong(values: List<JSONObject>, vararg keys: String): Long {
+        for (value in values) {
+            for (key in keys) {
+                val parsed = readLong(value, key)
+                // Accept epoch millis (and seconds, scaled up).
+                if (parsed > 1_000_000_000_000L) return parsed
+                if (parsed > 1_000_000_000L) return parsed * 1_000L
+            }
+        }
+        return 0L
+    }
+
+    private companion object {
+        const val MAX_TOGETHER_QUEUE = 1_000
     }
 }

@@ -1,6 +1,9 @@
 package com.lladlam.melox.ui.sharing
 
+import com.lladlam.melox.ui.meloXUserMessage
+
 import android.graphics.Bitmap
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -35,6 +38,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -50,7 +54,6 @@ import com.lladlam.melox.ui.glass.MeloXGlassSegmentedControl
 import com.lladlam.melox.ui.glass.MeloXGlassSheet
 import com.lladlam.melox.ui.glass.MeloXSymbol
 import com.lladlam.melox.ui.glass.MeloXSymbolIcon
-import com.lladlam.melox.ui.player.ArtworkDynamicPaletteProvider
 import com.lladlam.melox.ui.player.MeloXProviderLyricsLoader
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -95,7 +98,7 @@ internal fun MusicSharePreviewDialog(
     LaunchedEffect(data) {
         scene = withContext(Dispatchers.IO) {
             MusicShareScene(
-                cover = ArtworkDynamicPaletteProvider.shareArtworkFor(context, data.artworkUrl),
+                cover = ShareCoverLoader.load(context, data.artworkUrl),
                 palette = AlbumColorExtractor.extract(context, data.artworkUrl),
             )
         }
@@ -139,7 +142,15 @@ internal fun MusicSharePreviewDialog(
         )
     }
 
-    MeloXGlassSheet(visible = true, onDismiss = onDismiss) {
+    MeloXGlassSheet(
+        visible = true,
+        onDismiss = onDismiss,
+        modifier = Modifier.heightIn(
+            max = with(LocalConfiguration.current) { screenHeightDp.dp * 0.86f },
+        ),
+    ) {
+        // 返回只收起海报预览，回到打开它的操作面板（调用方恢复状态）。
+        BackHandler(onBack = onDismiss)
         Column(
             Modifier
                 .fillMaxWidth()
@@ -213,7 +224,7 @@ internal fun MusicSharePreviewDialog(
                 Text(
                     "歌词 · 已选 ${selected.size}/$MaxSelectedLyrics",
                     fontSize = 13.sp,
-                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.58f),
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.68f),
                     modifier = Modifier.padding(top = 16.dp, bottom = 4.dp, start = 2.dp),
                 )
                 Column(
@@ -257,7 +268,7 @@ internal fun MusicSharePreviewDialog(
                 Text(
                     "正在获取歌词…",
                     fontSize = 13.sp,
-                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f),
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.68f),
                     modifier = Modifier.padding(top = 14.dp, start = 2.dp),
                 )
             }
@@ -288,7 +299,7 @@ internal fun MusicSharePreviewDialog(
                         )
                         runCatching { MusicShareExporter.share(context, full, data) }
                             .onSuccess { onDismiss() }
-                            .onFailure { error = it.message ?: "分享失败，请重试" }
+                            .onFailure { error = it.meloXUserMessage("分享失败，请重试") }
                         full.recycle()
                         busy = false
                     }

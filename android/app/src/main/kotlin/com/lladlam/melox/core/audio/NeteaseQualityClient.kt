@@ -61,6 +61,7 @@ class NeteaseQualityClient(
     fun playbackSourceBlocking(
         songId: Long,
         requestedQuality: MusicQuality,
+        allowOuterFallback: Boolean = true,
     ): NeteasePlaybackSource {
         val currentCookie = cookieProvider()
         val loggedIn = NeteaseSessionStore.containsMusicU(currentCookie)
@@ -137,6 +138,13 @@ class NeteaseQualityClient(
             requestedQuality = requestedQuality,
             lastError = lastError,
         )?.let { throw it }
+        if (!allowOuterFallback) {
+            // Downloads must not silently take the anonymous outer-url:
+            // for rights-limited tracks it is a preview clip at Standard,
+            // whatever tier was requested.
+            throw NeteasePlaybackUnavailableException(
+                "网易云未返回可下载的完整音源", lastError)
+        }
 
         MusicQualityRuntime.recordActual(
             songId = songId,
@@ -208,6 +216,9 @@ class NeteaseQualityClient(
                 val data = response.optJSONObject("data")
                     ?: response.optJSONArray("data")?.optJSONObject(0)
                     ?: throw IOException("download route returned no source")
+                if (isPreviewSource(data)) {
+                    throw IOException("网易云下载接口返回试听音源 ${candidate.apiLevel}")
+                }
                 val rawUrl = data.optString("url").takeIf(::isUsableHttpUrl)
                     ?: throw IOException("download route returned no URL")
                 val actual = MusicQuality.fromApiLevel(data.optString("level").takeIf(String::isNotBlank)) ?: candidate
@@ -221,9 +232,11 @@ class NeteaseQualityClient(
                 lastError = error
             }
         }
-        // Upstream DownloadStore falls back to the ordinary playback source when
-        // the account-specific download route is unavailable.
-        return runCatching { playbackSourceBlocking(songId, requestedQuality) }
+        // Fall back to playback candidates (preview-checked) but never to
+        // the anonymous outer-url degraded/preview route.
+        return runCatching {
+            playbackSourceBlocking(songId, requestedQuality, allowOuterFallback = false)
+        }
             .getOrElse { throw IOException("无法取得下载音源", lastError ?: it) }
     }
 

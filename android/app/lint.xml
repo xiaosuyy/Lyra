@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Lint policy: errors fail CI (abortOnError in build.gradle.kts).
+  This file does NOT blanket-disable checks. Downgrades below are only for
+  findings that are (a) mandated by third-party wire protocols or the
+  user-hosted-server design, or (b) a large known backlog tracked as
+  warnings. Everything else keeps its stock severity; in particular
+  TrustAllX509TrustManager / AllowAllHostnameVerifier are NOT configured
+  here — the two user-opt-in self-signed sites suppress them locally with
+  a justification comment, and any new site will fail lint.
+-->
+<lint>
+    <!-- Shipped locales (en default, zh-rCN, zh-rTW, ja) are complete;
+         tr was removed at ~1/5 translated. Keep this an error so a
+         half-translated locale can never silently ship again. -->
+    <issue id="MissingTranslation" severity="error" />
+    <issue id="ExtraTranslation" severity="error" />
+    <issue id="MissingDefaultResource" severity="error" />
+    <issue id="StringFormatMatches" severity="error" />
+    <issue id="StringFormatInvalid" severity="error" />
+
+    <!-- Security checks stay errors; opt-in exceptions are site-local. -->
+    <issue id="TrustAllX509TrustManager" severity="error" />
+    <issue id="AllowAllHostnameVerifier" severity="error" />
+    <issue id="MissingPermission" severity="error" />
+    <issue id="NewApi" severity="error" />
+    <issue id="WrongConstant" severity="error" />
+
+    <!-- GetInstance: NetEase/QQ/Kugou/Kuwo/LX wire protocols mandate
+         AES/DES-ECB + MD5 signing; these ciphers only speak to those
+         services and never protect local data (local secrets use
+         AES-GCM / Keystore). Downgraded to warning so new uses stay
+         visible in the report instead of being silently ignored. -->
+    <issue id="GetInstance" severity="warning" />
+
+    <!-- Cleartext is app-wide by design: WebDAV/Jellyfin/LAN servers are
+         user-hosted at runtime-typed hosts (often http:// NAS boxes), so
+         the network security config cannot pin domains. Music-source
+         APIs stay HTTPS in code. Warning keeps the tradeoff visible. -->
+    <issue id="InsecureBaseConfiguration" severity="warning" />
+
+    <!-- Known backlog, tracked as warnings (not errors) until burned
+         down: hardcoded UI strings, missing content descriptions,
+         unused resources, exported components that are intentional
+         entry points (deep links, share target, playback service). -->
+    <issue id="HardcodedText" severity="warning" />
+    <issue id="ContentDescription" severity="warning" />
+    <issue id="UnusedResources" severity="warning" />
+    <issue id="ExportedReceiver" severity="warning" />
+    <issue id="ExportedService" severity="warning" />
+    <issue id="ExportedContentProvider" severity="warning" />
+</lint>

@@ -77,27 +77,78 @@ internal object QishuiParsing {
 
     data class Audio(val url: String, val bitrate: Int, val format: String?, val durationMs: Long?, val expiresAtMs: Long?, val preview: Boolean)
 
-    fun audio(body: JSONObject, fullDurationMs: Long?, quality: AudioQualityTier): Audio? {
-        val player = body.optJSONObject("track_player") ?: return null
-        val model = player.optJSONObject("video_model") ?: runCatching { JSONObject(text(player, "video_model")) }.getOrNull() ?: return null
+    /** Why no clear audio could be resolved, for an honest user-facing reason. */
+    enum class AudioFailure {
+        /** Upstream returned spade-encrypted audio; there is no clear stream to play. */
+        Encrypted,
+        /** No usable variant at all (missing player model / untrusted URL). */
+        NoVariant,
+    }
+
+    sealed interface AudioResult {
+        data class Resolved(val audio: Audio) : AudioResult
+        data class Failed(val failure: AudioFailure) : AudioResult
+    }
+
+    fun audio(body: JSONObject, fullDurationMs: Long?, quality: AudioQualityTier): Audio? =
+        (audioResult(body, fullDurationMs, quality) as? AudioResult.Resolved)?.audio
+
+    fun audioResult(body: JSONObject, fullDurationMs: Long?, quality: AudioQualityTier): AudioResult {
+        val player = body.optJSONObject("track_player")
+            ?: return AudioResult.Failed(AudioFailure.NoVariant)
+        val model = player.optJSONObject("video_model")
+            ?: runCatching { JSONObject(text(player, "video_model")) }.getOrNull()
+            ?: return AudioResult.Failed(AudioFailure.NoVariant)
         val rawList = model.opt("video_list")
         val variants = when (rawList) {
             is JSONArray -> objects(rawList)
             is JSONObject -> rawList.keys().asSequence().mapNotNull { rawList.optJSONObject(it) }.toList()
             else -> emptyList()
         }
-        // Only resolve clear audio supplied by the user's current upstream session.
-        if (text(model, "spade_a").isNotBlank() || text(player, "spade_a").isNotBlank()) return null
-        val candidates = variants.filter { text(it, "spade_a").isBlank() }.mapNotNull { variant ->
+        // Only resolve clear audio supplied by the user's current upstream
+        // session. Spade-encrypted payloads are reported as such instead of
+        // collapsing into a generic "no audio" — logging in does not
+        // reliably turn them into clear streams.
+        val modelEncrypted = text(model, "spade_a").isNotBlank() ||
+            text(player, "spade_a").isNotBlank()
+        // Spade is per-variant: a model-level spade_a must not veto
+        // plaintext variants that carry no spade_a of their own.
+        val clearVariants = variants.filter { text(it, "spade_a").isBlank() }
+        if (clearVariants.isEmpty() && (modelEncrypted || variants.isNotEmpty())) {
+            return AudioResult.Failed(AudioFailure.Encrypted)
+        }
+        val candidates = clearVariants.mapNotNull { variant ->
             val url = listOf(text(variant, "main_url"), text(variant, "backup_url"))
                 .firstOrNull(::isAudioUrl) ?: return@mapNotNull null
-            Triple(variant, url, variant.optJSONObject("video_meta")?.optInt("bitrate", 0) ?: 0)
+            val rawBitrate = variant.optJSONObject("video_meta")?.optInt("bitrate", 0) ?: 0
+            val bitrate = if (rawBitrate in 1 until 10_000) rawBitrate * 1_000 else rawBitrate
+            Triple(variant, url, bitrate)
         }.sortedBy { it.third }
-        val selected = (if (quality == AudioQualityTier.Standard) candidates.firstOrNull() else candidates.lastOrNull()) ?: return null
+        if (candidates.isEmpty()) return AudioResult.Failed(AudioFailure.NoVariant)
+        val selected = when (quality) {
+            // Standard means ~128 kbps, not the lowest rung on the ladder
+            // (which could be a 48 kbps voice-grade stream). Pick the
+            // smallest variant at or above 96 kbps, else the highest below.
+            AudioQualityTier.Standard ->
+                candidates.firstOrNull { it.third >= 96_000 } ?: candidates.last()
+            AudioQualityTier.High ->
+                candidates.firstOrNull { it.third >= 256_000 } ?: candidates.last()
+            else -> candidates.last()
+        }
         val duration = (model.optDouble("video_duration", 0.0) * 1_000).toLong().takeIf { it > 0 }
+            ?: player.optLong("duration", 0L).takeIf { it > 0 }
         val expiry = player.optLong("expire_at", model.optLong("url_expire", 0)).takeIf { it > 0 }?.let { if (it < 10_000_000_000L) it * 1_000 else it }
-        return Audio(selected.second, selected.third, text(selected.first.optJSONObject("video_meta"), "vtype").takeIf(String::isNotBlank),
-            duration, expiry, player.optBoolean("is_preview") || (duration != null && fullDurationMs != null && duration + 2_000 < fullDurationMs))
+        val preview = player.optBoolean("is_preview") ||
+            model.optBoolean("is_preview") ||
+            selected.first.optBoolean("is_preview") ||
+            (duration != null && fullDurationMs != null && duration + 2_000 < fullDurationMs)
+        return AudioResult.Resolved(
+            Audio(
+                selected.second, selected.third,
+                text(selected.first.optJSONObject("video_meta"), "vtype").takeIf(String::isNotBlank),
+                duration, expiry, preview,
+            ),
+        )
     }
 
     fun isAudioUrl(value: String): Boolean {

@@ -8,6 +8,8 @@
  */
 package com.lladlam.melox.ui.sonify.library
 
+import com.lladlam.melox.ui.meloXUserMessage
+
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -16,6 +18,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import com.lladlam.melox.core.model.SearchSong
+import com.lladlam.melox.core.music.model.MusicAlbumSummary
 import com.lladlam.melox.core.network.MeloXAlbumSummary
 import com.lladlam.melox.ui.sonify.artist.ArtistDetail
 import kotlinx.coroutines.launch
@@ -27,6 +30,7 @@ internal fun SonifyArtistPage(
     onPlay: (List<SearchSong>, Int) -> Unit,
     onMoreSong: (SearchSong, List<SearchSong>) -> Unit,
     onOpenAlbum: (MeloXAlbumSummary) -> Unit,
+    onOpenProviderAlbum: ((MusicAlbumSummary) -> Unit)? = null,
     loadArtist: suspend () -> Result<SonifyArtistData>,
     setFollowed: (suspend (Boolean) -> Result<Unit>)? = null,
 ) {
@@ -46,7 +50,7 @@ internal fun SonifyArtistPage(
                 followed = it.artist.followed
                 error = null
             }
-            .onFailure { error = it.message ?: "歌手加载失败" }
+            .onFailure { error = it.meloXUserMessage("歌手加载失败") }
         loading = false
         refreshing = false
     }
@@ -63,7 +67,15 @@ internal fun SonifyArtistPage(
         onBack = onBack,
         onPlay = { queue, index -> onPlay(queue, index) },
         onMoreSong = { song, queue -> onMoreSong(song, queue) },
-        onOpenAlbum = onOpenAlbum,
+        onOpenAlbum = { album ->
+            val providerAlbum = data?.providerAlbums?.get(album.id)
+            if (providerAlbum != null && onOpenProviderAlbum != null) {
+                onOpenProviderAlbum(providerAlbum)
+            } else if (album.id > 0L) {
+                onOpenAlbum(album)
+            }
+            // 负哈希且无 provider 还原时不打开，避免误开网易云专辑。
+        },
         onToggleFollow = {
             if (followBusy || setFollowed == null || data?.canFollow != true) return@ArtistDetail
             val next = followed != true
@@ -74,7 +86,7 @@ internal fun SonifyArtistPage(
                         followed = next
                         data = data?.copy(artist = data!!.artist.copy(followed = next))
                     }
-                    .onFailure { error = it.message ?: "关注操作失败" }
+                    .onFailure { error = it.meloXUserMessage("关注操作失败") }
                 followBusy = false
             }
         },

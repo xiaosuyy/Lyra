@@ -64,19 +64,47 @@ class PluginRuntime(context: Context, private val plugin: PluginArchiveReader.Pa
     }
 
     suspend fun invoke(method: String): String = invoke(method, JSONArray())
+
+    /**
+     * Gate sharding: calls into the *same* plugin serialize on that plugin's
+     * own lock (fresh JS context per call, account/storage state must not
+     * interleave), but one plugin no longer blocks every other plugin behind
+     * a single global lock. The isolated worker itself is still single-busy
+     * and answers BUSY while another plugin runs; that is retried with a
+     * bounded, interruptible wait instead of holding a global gate, so an
+     * abandoned call (race loser, timeout, cancellation) leaves the queue
+     * immediately and [invokeBlocking] sends CANCEL to free the worker.
+     * True parallel execution needs a multi-invocation worker service.
+     */
     override suspend fun invoke(method: String, args: JSONArray): String = runInterruptible(Dispatchers.IO) {
-        gate.lockInterruptibly()
+        val pluginGate = gateFor(plugin.manifest.sourceId.value)
+        pluginGate.lockInterruptibly()
         val started = android.os.SystemClock.elapsedRealtime()
         var outcome = "OK"
         try {
             check(!closed.get()) { "plugin runtime is closed" }
-            invokeBlocking(method, args)
+            val busyDeadline = started + BUSY_WAIT_MS
+            while (true) {
+                try {
+                    return@runInterruptible invokeBlocking(method, args)
+                } catch (failure: Throwable) {
+                    val busy = failure is IllegalStateException && failure.message == "BUSY"
+                    if (!busy || android.os.SystemClock.elapsedRealtime() >= busyDeadline) throw failure
+                    // Worker is running another plugin; wait interruptibly
+                    // (cancellation abandons the wait, nothing is queued in
+                    // the worker) and retry. BUSY means our script never ran.
+                    Thread.sleep(BUSY_RETRY_MS)
+                    check(!closed.get()) { "plugin runtime is closed" }
+                }
+            }
+            @Suppress("UNREACHABLE_CODE")
+            error("unreachable")
         } catch (failure: Throwable) {
             outcome = PluginErrors.code(failure)
             throw failure
         } finally {
             try { runCatching { diagnostics.record(method, outcome, android.os.SystemClock.elapsedRealtime() - started) } }
-            finally { gate.unlock() }
+            finally { pluginGate.unlock() }
         }
     }
 
@@ -138,7 +166,11 @@ class PluginRuntime(context: Context, private val plugin: PluginArchiveReader.Pa
                     accepting.set(false)
                     val json = message.data.getString("json")
                     val error = message.data.getString("error")
-                    if (error != null) failure.set(IllegalStateException(PluginIpcPolicy.errorCode(error)))
+                    // BUSY is the worker's own single-busy signal (not a
+                    // script error); pass it through verbatim so the gate
+                    // can retry instead of failing the call.
+                    if (error != null) failure.set(IllegalStateException(
+                        if (error == "BUSY") "BUSY" else PluginIpcPolicy.errorCode(error)))
                     else if (json == null || json.toByteArray(Charsets.UTF_8).size > PluginIsolatedService.MAX_BYTES)
                         failure.set(IllegalStateException("INVALID_PLUGIN_RESULT"))
                     else result.set(json)
@@ -240,6 +272,12 @@ class PluginRuntime(context: Context, private val plugin: PluginArchiveReader.Pa
             failure.get()?.let { throw it }
             return (result.get() ?: error("plugin returned no result")).also { PluginJson.check(it) }
         } finally {
+            // Abandoned (caller cancelled / timed out / runtime closed) while
+            // the worker is still running our script: notify it with CANCEL
+            // before unbinding so it frees immediately instead of occupying
+            // the single-busy worker for the rest of its watchdog window and
+            // queueing every later plugin call behind a dead race loser.
+            if (done.count > 0L) runCatching { cancel() }
             interruptCall.compareAndSet(cancel, null)
             accepting.set(false)
             if (bound) runCatching { app.unbindService(connection) }
@@ -259,7 +297,21 @@ class PluginRuntime(context: Context, private val plugin: PluginArchiveReader.Pa
     }
 
     companion object {
-        // The API-24 compatible isolated service is shared, so invocations are serialized across plugins.
+        private const val BUSY_WAIT_MS = 10_000L
+        private const val BUSY_RETRY_MS = 150L
+
+        /**
+         * Per-plugin gates, sharded by plugin source id. Entries are tiny and
+         * bounded by the number of plugins ever loaded in the process.
+         */
+        private val pluginGates = java.util.concurrent.ConcurrentHashMap<String, ReentrantLock>()
+
+        private fun gateFor(pluginId: String): ReentrantLock =
+            pluginGates.computeIfAbsent(pluginId) { ReentrantLock(true) }
+
+        // Legacy global gate, kept only for raw Binder probes that have no
+        // plugin id. Normal invocations use the per-plugin gate above; a
+        // probe may still observe BUSY from the single-busy worker.
         private val gate = ReentrantLock(true)
 
         /** Raw in-process Binder probes must share the runtime lease with playback/restore calls. */

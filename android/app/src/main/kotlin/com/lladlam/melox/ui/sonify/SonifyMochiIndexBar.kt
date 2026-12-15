@@ -130,7 +130,8 @@ fun MochiIndexBar(
                             val i = IndexBarGeometry.indexAt(y, size.height.toFloat(), activeLabels.size)
                             if (i != current) {
                                 current = i
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                if (com.lladlam.melox.ui.settings.MeloXSettingsRuntime.hapticFeedbackEnabled)
+                                    haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
                                 select(i)
                             }
                         }

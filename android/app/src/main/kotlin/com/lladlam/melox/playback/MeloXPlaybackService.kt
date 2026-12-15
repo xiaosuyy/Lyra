@@ -32,6 +32,8 @@ import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.decoder.ffmpeg.FfmpegAudioRenderer
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.DefaultLoadControl
+import android.net.wifi.WifiManager
 import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.audio.AudioRendererEventListener
 import androidx.media3.exoplayer.audio.AudioSink
@@ -65,6 +67,8 @@ import com.lladlam.melox.core.audio.MusicQualityPreferences
 import com.lladlam.melox.core.audio.MusicQuality
 import com.lladlam.melox.core.download.MeloXDownloadStore
 import com.lladlam.melox.core.download.MeloXProviderDownloadStore
+import com.lladlam.melox.core.download.OfflinePlayback
+import com.lladlam.melox.ui.player.lyricAdvanceMsForMediaId
 import com.lladlam.melox.core.library.NeteaseLibraryClient
 import com.lladlam.melox.core.network.NeteaseMusicOperationsClient
 import com.lladlam.melox.core.model.SearchSong
@@ -86,7 +90,6 @@ import com.lladlam.melox.core.music.provider.MeloXMusicProviders
 import com.lladlam.melox.core.music.provider.MeloXUnifiedFavorites
 import com.lladlam.melox.core.music.provider.PlaylistCapability
 import com.lladlam.melox.core.music.provider.UserLibraryCapability
-import com.lladlam.melox.core.music.provider.ThirdPartyMusicSourceConsentStore
 import com.lladlam.melox.platform.xiaomi.HyperOsFocusBridge
 import com.lladlam.melox.platform.vivo.VivoAtomicIslandBridge
 import com.lladlam.melox.ui.settings.MeloXSettingsPreferences
@@ -121,6 +124,9 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
     private lateinit var equalizerController: MeloXEqualizerController
     private lateinit var playbackHistoryReporter: MeloXPlaybackHistoryReporter
     private var historySongId: Long? = null
+    /** Media id of the open reporter session (any source, not just NetEase). */
+    private var historyMediaId: String? = null
+    private var lastReporterProgressMs = 0L
     /**
      * 已经**真正出过声**并被记进历史/自动缓存计数的曲目。
      *
@@ -204,6 +210,10 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
                     MeloXLanRuntime.onPlaybackUpdated()
                 }
             }
+            // Reporter progress ~1/s even with the screen off (this
+            // runnable keeps ticking; modeMonitor does not), so the
+            // threshold/stats fire during background playback too.
+            player?.let { feedReporterProgress(it) }
             val nextDelayMs = when {
                 lanActive -> 100L
                 screenInteractive -> 500L
@@ -259,6 +269,33 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
     private var lastMaintenanceRealtimeMs = 0L
     private var lastQueuePositionPersistRealtimeMs = 0L
     private var appliedAudioFocusPolicy: Boolean? = null
+    private val errorAttempts = mutableMapOf<String, Int>()
+    private var bufferingSinceMs = 0L
+    private var bufferingWatchdogItemId: String? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var lastSetOutgoingVolume = -1f
+    private var lastSetIncomingVolume = -1f
+    private var preparedIncomingSeekMs = -1L
+    private var sleepEndTrackMediaId: String? = null
+    /** Occurrence identity of the last transitioned-to item (sleep target). */
+    private var lastKnownEntryId: String? = null
+    private var lastKnownMediaId: String? = null
+    /** Sleep deadline hit mid-crossfade: stop at handover, not mid-fade. */
+    private var pendingSleepStopAfterHandover = false
+    /** Guards crossfade-handover side effects to exactly once per mix. */
+    private var lastHandoverSideEffectsKey: String? = null
+    /** Buffering-watchdog re-prepares per occurrence (bounded). */
+    private val watchdogAttempts = mutableMapOf<String, Int>()
+    private var watchdogReadyEntryId: String? = null
+    /** Prefetch deferred by the buffer-level gate, retried by the monitor. */
+    private var pendingPrefetchEntryId: String? = null
+    /** Last persisted queue structure; metadata-only edits skip persist. */
+    private var lastPersistedQueueSignature: String? = null
+    private var lastAccountFingerprint: String? = null
+    private var localTakeoverSeenGeneration = 0L
+    private var togetherActive = false
+    private var savedPreTogetherQueue: Triple<List<MediaItem>, Int, Long>? = null
+    private var savedPreTogetherRepeatMode = Player.REPEAT_MODE_OFF
 
     private val audioAttributes = AudioAttributes.Builder()
         .setUsage(C.USAGE_MEDIA)
@@ -273,7 +310,12 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
             if (active != null && skipUnavailable && !MeloXNetworkAvailability.isOnline(this@MeloXPlaybackService)) {
                 // 与在线无音源路径同一上限：连续跳满一圈还没播起来就停，
                 // 否则损坏的已下载曲目会 error → skip → error 无限循环烧电。
-                if (offlineErrorSkipStreak >= active.mediaItemCount.coerceAtLeast(1)) {
+                val downloadedInQueue = (0 until active.mediaItemCount).count { index ->
+                    OfflinePlayback.isPlayableOffline(
+                        this@MeloXPlaybackService, active.getMediaItemAt(index),
+                    )
+                }
+                if (offlineErrorSkipStreak >= downloadedInQueue.coerceAtLeast(1)) {
                     Log.w(TAG, "Skipped $offlineErrorSkipStreak downloaded items in a row offline; stop to avoid a loop")
                     offlineErrorSkipStreak = 0
                     active.pause()
@@ -290,6 +332,7 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
                 }
             }
             Log.e(TAG, "Playback failed: code=${error.errorCodeName}, message=${error.message}", error)
+            if (active != null && handleClassifiedPlaybackError(active, error)) return
             // ── 无音源（VIP / 会员 / 版权 / 地区 / 拿不到链接）────────────────
             // ⚠ 旧行为：**在线时什么都不做**，播放器就此卡在 STATE_IDLE + 错误态。
             //   于是迷你栏滑过去后，`MeloXIOSMiniPlayer` 的 1.5s 兜底把内容弹回原来
@@ -312,7 +355,13 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
             val skipped = skipUnavailable && skipForwardFromUnavailable(active)
             Log.i(TAG, "Unavailable source: ${error.message}, skipped=$skipped")
             // 跳不过去（单曲循环 / 整队都无音源）时也必须出声，否则又是零反馈。
+            // Keep the specific provider reason (e.g. Qishui spade-encrypted
+            // audio) instead of collapsing it to a generic no-source toast.
+            val reason = MeloXPlaybackNotice.specificReason(error)
             val message = when {
+                reason != null && title.isNotBlank() ->
+                    "《$title》$reason" + if (skipped) "，已跳过" else ""
+                reason != null -> reason + if (skipped) "，已跳过" else ""
                 title.isBlank() -> if (skipped) "当前歌曲暂无可播放音源，已跳过" else "当前歌曲暂无可播放音源"
                 skipped -> "《$title》暂无可播放音源，已跳过"
                 else -> "《$title》暂无可播放音源"
@@ -353,10 +402,36 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
             // so pausing the standby deck cannot freeze the DAC.
             com.lladlam.melox.usb.MeloXUsbAudioSession.onPlaybackChanged(player?.isPlaying == true)
             listenedTimeTracker.onPlayingChanged(SystemClock.elapsedRealtime(), isPlaying)
+            // Anchor reporter progress at pause/resume so paused spans
+            // are never credited as listening time.
+            player?.let { feedReporterProgress(it, force = true) }
+            // Mutual exclusion: Media3 audio starting stops any MusicKit
+            // (Apple) playback so the two engines never sound together.
+            if (player?.isPlaying == true) {
+                runCatching {
+                    com.lladlam.melox.core.provider.applemusic.AppleMusicSdkBridge.stopPlayback()
+                }
+            }
             Log.d(TAG, "isPlaying=$isPlaying, ongoing=${isPlaybackOngoing()}")
             // 与 STATE_READY 那条路径互补：无缝切歌（新歌已预加载、不经过 BUFFERING）
             // 时 `onPlaybackStateChanged` 可能根本不触发，这里兜住。
-            if (isPlaying) player?.let(::markSongActuallyPlayed)
+            if (isPlaying) {
+                player?.let(::markSongActuallyPlayed)
+            } else if (jellyfinReportItemId != null && player?.currentMediaItem != null &&
+                PlaybackTrackIdentity.fromMediaItem(player?.currentMediaItem)
+                    ?.let { it.sourceId.builtIn == MusicSource.Jellyfin && it.value == jellyfinReportItemId } == true
+            ) {
+                // Pause: tell Jellyfin the real position + paused state so
+                // resume state does not drift with wall-clock estimates.
+                player?.let { active ->
+                    reportJellyfinPlayback(
+                        active.currentMediaItem,
+                        active.currentPosition,
+                        JellyfinReportEvent.Progress,
+                        paused = true,
+                    )
+                }
+            }
         }
 
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
@@ -380,21 +455,32 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
                 markSongActuallyPlayed(active)
             }
             if (playbackState == Player.STATE_ENDED) {
+                if (jellyfinReportItemId != null) {
+                    reportJellyfinPlayback(
+                        active.currentMediaItem,
+                        active.duration.takeIf { it != C.TIME_UNSET && it > 0L }
+                            ?: jellyfinReportPositionMs,
+                        JellyfinReportEvent.Stopped,
+                    )
+                }
                 if (lanBarrier) {
                     lanPlayback = buildLanPlayback(active)
                     MeloXLanRuntime.onTogetherTrackEnded()
                     return
                 }
-                historySongId?.let {
-                    playbackHistoryReporter.recordDuration(
+                historyMediaId?.let {
+                    playbackHistoryReporter.recordEnd(
                         it,
                         elapsedMs = listenedTimeTracker.elapsedMs(
                             SystemClock.elapsedRealtime(),
                             active.duration.takeIf { value -> value != C.TIME_UNSET && value > 0L },
                         ),
+                        durationMs = active.duration
+                            .takeIf { value -> value != C.TIME_UNSET && value > 0L },
                     )
                 }
                 historySongId = null
+                historyMediaId = null
                 listenedTimeTracker.reset(SystemClock.elapsedRealtime(), false)
                 if (!MeloXNetworkAvailability.isOnline(this@MeloXPlaybackService)) {
                     if (!skipToNextDownloaded(active)) active.pause()
@@ -405,22 +491,96 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
         }
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            // Jellyfin: previous track stopped at its last known position
+            // (repeat of the same item re-reports Started on actual play).
+            val reportingJellyfinId = jellyfinReportItemId
+            if (reportingJellyfinId != null &&
+                PlaybackTrackIdentity.fromMediaItem(mediaItem)
+                    ?.let { it.sourceId.builtIn == MusicSource.Jellyfin && it.value == reportingJellyfinId } != true
+            ) {
+                reportJellyfinPlayback(null, jellyfinReportPositionMs, JellyfinReportEvent.Stopped)
+            }
+            // Sleep end-of-track + reshuffle-on-wrap bookkeeping. The target
+            // is unified by queue-entry occurrence id (UI arm and service
+            // enforcement read the same identity); the outgoing occurrence
+            // is the one tracked from the previous transition, never
+            // "whatever is current now" (that made every track the target).
+            run {
+                val act = player
+                val toEntryId = mediaItem?.let {
+                    entryIdOf(it, act?.currentMediaItemIndex ?: -1)
+                }
+                // Mid-crossfade the outgoing deck reaching its boundary is
+                // not a stop point: completeAutoMix applies the sleep stop
+                // to the incoming deck at handover instead.
+                if (mixStartedAt == 0L) {
+                    val sleepAction = MeloXSleepTimer.onTrackTransition(
+                        this@MeloXPlaybackService,
+                        lastKnownEntryId, lastKnownMediaId,
+                        toEntryId, mediaItem?.mediaId, reason,
+                    )
+                    if (sleepAction == MeloXSleepTimer.EndOfTrackAction.StopNow && act != null) {
+                        MeloXSleepTimer.clear(this@MeloXPlaybackService)
+                        sleepEndTrackMediaId = null
+                        act.pause()
+                        restoreSleepFadeVolume(act)
+                    }
+                }
+                lastKnownEntryId = toEntryId
+                lastKnownMediaId = mediaItem?.mediaId
+                if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO && act != null &&
+                    act.repeatMode == Player.REPEAT_MODE_ALL &&
+                    act.currentMediaItemIndex == 0 && act.mediaItemCount > 2 &&
+                    MeloXPlaybackModePreferences.shuffle(this@MeloXPlaybackService)
+                ) {
+                    runCatching { PlaybackCommands.reshuffleOnWrap(this@MeloXPlaybackService, act) }
+                }
+            }
             recommendationSeed = null
             recommendationRetrySeed = null
             recommendationRetryAfterRealtimeMs = 0L
             autoMixRetrySourceId = null
             autoMixRetryAfterRealtimeMs = 0L
             val transitionedId = mediaItem?.mediaId?.toLongOrNull(); val previousHistoryId = historySongId
-            if (previousHistoryId != null && previousHistoryId != transitionedId) {
-                playbackHistoryReporter.recordDuration(previousHistoryId, elapsedMs = listenedTimeTracker.elapsedMs(SystemClock.elapsedRealtime()))
+            if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT &&
+                mediaItem?.mediaId != null && mediaItem.mediaId == historyMediaId
+            ) {
+                // Repeat-one loop: finalize the finished loop and count
+                // the replay as a new play (stats callback re-arms).
+                playbackHistoryReporter.onRepeat(mediaItem.mediaId)
+                listenedTimeTracker.reset(SystemClock.elapsedRealtime(), player?.isPlaying == true)
+            } else if (historyMediaId != null && historyMediaId != mediaItem?.mediaId) {
+                // Any source: close the previous reporter session. Below
+                // threshold it reports/counts nothing.
+                playbackHistoryReporter.recordEnd(
+                    historyMediaId!!,
+                    elapsedMs = listenedTimeTracker.elapsedMs(SystemClock.elapsedRealtime()),
+                )
             }
-            if (transitionedId != previousHistoryId) {
+            if (transitionedId != previousHistoryId || historyMediaId != mediaItem?.mediaId) {
                 historySongId = transitionedId
+                historyMediaId = mediaItem?.mediaId
                 listenedTimeTracker.reset(SystemClock.elapsedRealtime(), player?.isPlaying == true)
                 // ⚠ 这里**不再** recordStart / recordPlayback（2026-09-28 修）：
                 //   transition 只说明「切过去了」，不说明「出声了」。无音源的歌同样
                 //   会走到这里，旧实现于是把它记进了历史与自动缓存计数。
                 //   落库推迟到 `onPlaybackStateChanged(STATE_READY)` → `markSongActuallyPlayed`。
+            }
+            // Fill metadata durationMs once known so system UI shows total time while buffering.
+            if (mediaItem != null && mediaItem.mediaMetadata.durationMs == null) {
+                val known = mediaItem.mediaMetadata.extras
+                    ?.getLong(PlaybackTrackIdentity.DurationMsExtra, 0L)?.takeIf { it > 0L }
+                val act = player
+                if (known != null && act != null && act.currentMediaItem?.mediaId == mediaItem.mediaId) {
+                    runCatching {
+                        act.replaceMediaItem(
+                            act.currentMediaItemIndex,
+                            mediaItem.buildUpon().setMediaMetadata(
+                                mediaItem.mediaMetadata.buildUpon().setDurationMs(known).build(),
+                            ).build(),
+                        )
+                    }
+                }
             }
             MeloXAudioReactiveRuntime.select(mediaItem?.mediaId)
             mediaItem?.let(::scheduleBackgroundAnalysis)
@@ -444,12 +604,17 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
                     ensureAutoplayRecommendations()
                 }
                 if (!MeloXNetworkAvailability.isOnline(this@MeloXPlaybackService)) {
-                    val id = active.currentMediaItem?.mediaId?.toLongOrNull()
-                    if (id != null && !downloadStore.contains(id)) {
+                    val current = active.currentMediaItem
+                    if (current != null &&
+                        !OfflinePlayback.isPlayableOffline(this@MeloXPlaybackService, current)
+                    ) {
                         skipToNextDownloaded(active)
                     }
                 }
             }
+            // Favorite star follows the track: republish custom actions so
+            // system panels do not keep showing the previous song's state.
+            publishSystemFavoriteCustomActions()
             // An active crossfade owns the handoff. Do not destroy the incoming
             // deck if the outgoing deck reaches its boundary a few milliseconds
             // before the monitor promotes the already-playing incoming deck.
@@ -464,22 +629,81 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
 
 
         override fun onTimelineChanged(timeline: androidx.media3.common.Timeline, reason: Int) {
+            if (reason == Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED) {
+                unavailableSkipStreak = 0
+                offlineErrorSkipStreak = 0
+                errorAttempts.clear()
+            }
+            // Lyrics metadata swaps are not queue changes: no persist, no
+            // prepared-mix disturbance.
             if (updatingSystemLyricsMetadata) return
-            if (mixStartedAt == 0L && preparedMixSourceId != null) {
+            if (preparedMixSourceId != null) {
                 val active = player
-                val currentId = active?.currentMediaItem?.mediaId
-                val nextId = active?.currentMediaItemIndex
-                    ?.plus(1)
-                    ?.takeIf { it in 0 until active.mediaItemCount }
-                    ?.let(active::getMediaItemAt)
-                    ?.mediaId
-                if (currentId != preparedMixSourceId || nextId != preparedMixTargetId) {
-                    cancelPreparedMix()
+                if (active != null) {
+                    if (mixStartedAt > 0L) {
+                        // Structural queue change mid-mix (setMediaItems is
+                        // cancelled earlier via the transport policy; direct
+                        // edits land here): the incoming deck no longer
+                        // matches the timeline, so cancel the mix rather
+                        // than promote a stale queue over the new one.
+                        val incoming = incomingPlayer
+                        if (incoming != null &&
+                            queueSignature(active) != queueSignature(incoming)
+                        ) {
+                            cancelPreparedMix()
+                            active.volume = mixBaseVolume
+                            active.setPlaybackSpeed(1f)
+                        }
+                    } else {
+                        // Prepared window (up to the 90 s preload lead):
+                        // mirror queue edits into the standby deck so the
+                        // handover lands on the edited queue; cancel only
+                        // when the mix source/target themselves are gone.
+                        mirrorQueueIntoPreparedDeck(active)
+                    }
                 }
             }
             // 队列结构变了（playQueue 全量入队 / moveMediaItem 重排 / 增删）→ 立即持久化，
             // 这样即使进程随后被系统杀掉，冷启动也能恢复整条队列而不是空的。
             requestQueuePersist(force = true)
+        }
+    }
+
+    /** Standby/incoming deck errors must roll the mix back, never promote a dead deck. */
+    private val incomingListener = object : Player.Listener {
+        override fun onPlayerError(error: PlaybackException) {
+            Log.w(TAG, "Incoming deck error: ${error.errorCodeName} ${error.message}")
+            // A dead signed URL on the incoming deck must not be retried
+            // verbatim on the next prepare of that track.
+            if (httpStatusOf(error) in setOf(401, 403, 410)) {
+                invalidateResolvedUrl(incomingPlayer?.currentMediaItem)
+                invalidateCachedBytes(incomingPlayer?.currentMediaItem)
+            }
+            val active = player
+            if (mixStartedAt > 0L && active != null && active.playerError == null) {
+                // Roll back to the healthy outgoing deck at full volume.
+                cancelPreparedMix()
+                active.volume = mixBaseVolume
+                active.setPlaybackSpeed(1f)
+                if (!active.isPlaying && active.playbackState != Player.STATE_ENDED) active.play()
+            } else if (mixStartedAt > 0L && active != null) {
+                // Both decks dead: cancel the mix and re-prepare the
+                // outgoing deck (invalidating its dead URL/cache first)
+                // so playback recovers or skips via the normal error path
+                // instead of sitting silent on two dead decks.
+                val position = active.currentPosition.coerceAtLeast(0L)
+                val wasPlaying = active.playWhenReady && !suppressAutoplayAfterRestore
+                cancelPreparedMix()
+                active.volume = mixBaseVolume
+                active.setPlaybackSpeed(1f)
+                invalidateResolvedUrl(active.currentMediaItem)
+                invalidateCachedBytes(active.currentMediaItem)
+                active.seekTo(active.currentMediaItemIndex, position)
+                active.prepare()
+                if (wasPlaying) active.play() else active.pause()
+            } else if (mixStartedAt == 0L) {
+                cancelPreparedMix()
+            }
         }
     }
 
@@ -490,14 +714,81 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
             controller: MediaSession.ControllerInfo,
         ): MediaSession.ConnectionResult {
             val result = MediaSession.ConnectionResult.AcceptedResultBuilder(session)
-            if (!controller.isTrusted && controller.packageName != packageName) {
-                return result.build()
+            if (controller.packageName != packageName) {
+                // External controllers get transport control only: no queue
+                // mutation, no shuffle/repeat/speed (app owns play mode and
+                // AutoMix owns rate during a fade), no seek-to-item (queue
+                // structure is app-owned), no custom commands beyond
+                // favorite for trusted system panels.
+                val playerCommands = result.build().availablePlayerCommands.buildUpon()
+                    .remove(Player.COMMAND_SET_MEDIA_ITEM)
+                    .remove(Player.COMMAND_CHANGE_MEDIA_ITEMS)
+                    .remove(Player.COMMAND_SET_SHUFFLE_MODE)
+                    .remove(Player.COMMAND_SET_REPEAT_MODE)
+                    .remove(Player.COMMAND_SET_PLAYBACK_SPEED)
+                    .remove(Player.COMMAND_SEEK_TO_MEDIA_ITEM)
+                    .build()
+                result.setAvailablePlayerCommands(playerCommands)
+                if (!controller.isTrusted) return result.build()
             }
             val commands = result.build().availableSessionCommands.buildUpon()
                 .add(SessionCommand(ACTION_NOTIFICATION_LEFT, Bundle.EMPTY))
                 .add(SessionCommand(ACTION_NOTIFICATION_RIGHT, Bundle.EMPTY))
+                .add(SessionCommand(ACTION_CUSTOM_FAVORITE, Bundle.EMPTY))
+                .add(SessionCommand(ACTION_CUSTOM_LIKE, Bundle.EMPTY))
+                .add(SessionCommand(ACTION_CUSTOM_GPM_FAVORITE, Bundle.EMPTY))
+                .add(SessionCommand(ACTION_CUSTOM_VIVO_FAVORITE, Bundle.EMPTY))
                 .build()
             return result.setAvailableSessionCommands(commands).build()
+        }
+
+        override fun onPlaybackResumption(
+            session: MediaSession,
+            controller: MediaSession.ControllerInfo,
+            isForPlayback: Boolean,
+        ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
+            // Media resumption card / voice / headset after process death:
+            // hand back the persisted queue instead of nothing.
+            val active = session.player
+            if (active.mediaItemCount > 0) {
+                val items = (0 until active.mediaItemCount).map(active::getMediaItemAt)
+                return Futures.immediateFuture(
+                    MediaSession.MediaItemsWithStartPosition(
+                        items,
+                        active.currentMediaItemIndex.coerceAtLeast(0),
+                        active.currentPosition.coerceAtLeast(0L),
+                    ),
+                )
+            }
+            if (!MeloXSettingsPreferences.boolean(
+                    this@MeloXPlaybackService, "playback_save_queue", true,
+                )
+            ) {
+                return Futures.immediateFailedFuture(
+                    UnsupportedOperationException("No saved queue"),
+                )
+            }
+            // Archive read/parse off the main thread; resumption is a
+            // future precisely so this need not block the session callback.
+            val future = com.google.common.util.concurrent.SettableFuture
+                .create<MediaSession.MediaItemsWithStartPosition>()
+            serviceScope.launch {
+                val saved = withContext(Dispatchers.IO) {
+                    runCatching {
+                        MeloXPlaybackQueueStore.read(this@MeloXPlaybackService)
+                    }.getOrNull()
+                }
+                if (saved != null && saved.items.isNotEmpty()) {
+                    future.set(
+                        MediaSession.MediaItemsWithStartPosition(
+                            saved.items, saved.index, saved.positionMs,
+                        ),
+                    )
+                } else {
+                    future.setException(UnsupportedOperationException("No saved queue"))
+                }
+            }
+            return future
         }
 
         override fun onPlayerCommandRequest(
@@ -505,6 +796,29 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
             controller: MediaSession.ControllerInfo,
             playerCommand: Int,
         ): Int {
+            if (controller.packageName != packageName) {
+                // Trust narrowing, enforced even if a controller ignores
+                // the advertised command set.
+                when (playerCommand) {
+                    Player.COMMAND_SET_MEDIA_ITEM,
+                    Player.COMMAND_CHANGE_MEDIA_ITEMS,
+                    Player.COMMAND_SET_REPEAT_MODE,
+                    Player.COMMAND_SET_PLAYBACK_SPEED,
+                    Player.COMMAND_SEEK_TO_MEDIA_ITEM,
+                    -> return SessionResult.RESULT_ERROR_NOT_SUPPORTED
+                }
+                // Together barrier owns position; external seeks desync it.
+                if (lanBarrier && playerCommand in setOf(
+                        Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM,
+                        Player.COMMAND_SEEK_TO_NEXT,
+                        Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM,
+                        Player.COMMAND_SEEK_TO_PREVIOUS,
+                        Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM,
+                    )
+                ) {
+                    return SessionResult.RESULT_INFO_SKIPPED
+                }
+            }
             if (com.lladlam.melox.dlna.DlnaSession.active) {
                 when (playerCommand) {
                     Player.COMMAND_PLAY_PAUSE -> com.lladlam.melox.dlna.DlnaSession.toggle()
@@ -513,6 +827,40 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
                     else -> return super.onPlayerCommandRequest(session, controller, playerCommand)
                 }
                 return SessionResult.RESULT_INFO_SKIPPED
+            }
+            if (playerCommand == Player.COMMAND_SET_SHUFFLE_MODE) {
+                // Explicit timeline owns shuffle; Media3 shuffle would desync
+                // displayed order from played order and cannot be undone in-app.
+                session.player.shuffleModeEnabled = false
+                return SessionResult.RESULT_INFO_SKIPPED
+            }
+            if (playerCommand == Player.COMMAND_PLAY_PAUSE) {
+                val p = session.player
+                if (!p.playWhenReady) suppressAutoplayAfterRestore = false
+                if (!p.playWhenReady && p.currentMediaItem != null &&
+                    (p.playerError != null || p.playbackState == Player.STATE_IDLE)
+                ) {
+                    // Toggle from error/idle must re-prepare, not bare play().
+                    suppressAutoplayAfterRestore = false
+                    p.prepare()
+                    p.play()
+                    return SessionResult.RESULT_INFO_SKIPPED
+                }
+            }
+            if (playerCommand == Player.COMMAND_SEEK_TO_NEXT ||
+                playerCommand == Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM
+            ) {
+                val p = session.player
+                if (p.repeatMode == Player.REPEAT_MODE_ONE && p.mediaItemCount > 1) {
+                    // Manual next must move even in repeat-one.
+                    cancelPreparedMix()
+                    val target = if (p.currentMediaItemIndex + 1 < p.mediaItemCount) {
+                        p.currentMediaItemIndex + 1
+                    } else 0
+                    p.seekToDefaultPosition(target)
+                    if (p.playbackState == Player.STATE_IDLE) p.prepare()
+                    return SessionResult.RESULT_INFO_SKIPPED
+                }
             }
             // The in-app previous button and the notification/MediaSession
             // previous button must obey the same "restart after 5 seconds"
@@ -525,6 +873,12 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
                 val restartAfterFiveSeconds = MeloXSettingsRuntime.previousRestartsAfterFiveSeconds
                 if (restartAfterFiveSeconds && player.currentPosition >= 5_000L) {
                     player.seekTo(0L)
+                } else if (player.repeatMode == Player.REPEAT_MODE_ONE && player.mediaItemCount > 1) {
+                    val target = if (player.currentMediaItemIndex > 0) {
+                        player.currentMediaItemIndex - 1
+                    } else player.mediaItemCount - 1
+                    player.seekToDefaultPosition(target)
+                    if (player.playbackState == Player.STATE_IDLE) player.prepare()
                 } else if (player.hasPreviousMediaItem()) {
                     player.seekToPreviousMediaItem()
                 } else {
@@ -594,22 +948,126 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
         }
     }
 
+    /** Queue-occurrence identity; falls back to the UI's `mediaId@index`. */
+    private fun entryIdOf(item: MediaItem, index: Int): String =
+        item.mediaMetadata.extras?.getString(PlaybackCommands.QUEUE_ENTRY_ID_KEY)
+            ?: "${item.mediaId}@$index"
+
+    private fun entryIdOfCurrent(active: Player): String? =
+        active.currentMediaItem?.let { entryIdOf(it, active.currentMediaItemIndex) }
+
+    /**
+     * Structural queue signature (occurrence + media + URI per item).
+     * Metadata-only replacements (lyrics line, favorite star, artwork,
+     * duration fill) keep the same signature and must not trigger persist
+     * or prepared-deck rebuilds.
+     */
+    private fun queueSignature(active: Player, includeIndex: Boolean = false): String =
+        buildString {
+            if (includeIndex) append(active.currentMediaItemIndex).append('#')
+            for (index in 0 until active.mediaItemCount) {
+                val item = active.getMediaItemAt(index)
+                append(entryIdOf(item, index)).append('|')
+                    .append(item.mediaId).append('|')
+                    .append(item.localConfiguration?.uri?.toString().orEmpty())
+                    .append(';')
+            }
+        }
+
+    private val mirrorPreparedDeckRunnable = Runnable {
+        val active = player ?: return@Runnable
+        if (mixStartedAt == 0L && preparedMixSourceId != null) {
+            mirrorQueueIntoPreparedDeckNow(active)
+        }
+    }
+
+    /** Coalesced mirror: smart-queue moves mirror themselves synchronously. */
+    private fun mirrorQueueIntoPreparedDeck(active: ExoPlayer) {
+        handler.removeCallbacks(mirrorPreparedDeckRunnable)
+        handler.postDelayed(mirrorPreparedDeckRunnable, 350L)
+    }
+
+    private fun mirrorQueueIntoPreparedDeckNow(active: ExoPlayer) {
+        val incoming = incomingPlayer ?: return
+        if (active.currentMediaItem?.mediaId != preparedMixSourceId) {
+            cancelPreparedMix()
+            return
+        }
+        if (queueSignature(active) == queueSignature(incoming)) return
+        val nextIndex = when {
+            active.currentMediaItemIndex + 1 < active.mediaItemCount ->
+                active.currentMediaItemIndex + 1
+            active.repeatMode == Player.REPEAT_MODE_ALL && active.mediaItemCount > 1 -> 0
+            else -> {
+                cancelPreparedMix()
+                return
+            }
+        }
+        val items = List(active.mediaItemCount) { active.getMediaItemAt(it) }
+        runCatching {
+            incoming.setMediaItems(
+                items, nextIndex, preparedIncomingSeekMs.coerceAtLeast(0L),
+            )
+            incoming.volume = 0f
+            incoming.prepare()
+            preparedMixTargetId = items[nextIndex].mediaId
+            Log.i(TAG, "AutoMix prepared deck mirrored queue edit: target=$preparedMixTargetId")
+        }.onFailure {
+            Log.w(TAG, "AutoMix prepared-deck mirror failed; cancelling mix", it)
+            cancelPreparedMix()
+        }
+    }
+
     private fun prefetchFollowing(active: ExoPlayer) {
+        // Cold-start restore: no network work until the first user play.
+        if (suppressAutoplayAfterRestore) return
         val current = active.currentMediaItemIndex
         if (current !in 0 until active.mediaItemCount) return
-        // A new track invalidates the previous prefetch; otherwise every skip
-        // leaves an unpausable CacheWriter running in parallel.
+        // Only the real next track in the explicit timeline (shuffle is
+        // already materialised as order). Prefetching current+3 whole tracks
+        // burned metered data and resolver quota for songs never played.
+        val nextIndex = when {
+            current + 1 < active.mediaItemCount -> current + 1
+            active.repeatMode == Player.REPEAT_MODE_ALL && active.mediaItemCount > 1 -> 0
+            else -> return
+        }
+        val item = active.getMediaItemAt(nextIndex)
+        // The prepared AutoMix deck is already buffering this exact track;
+        // a parallel prefetch would download it twice.
+        if (preparedMixTargetId != null && item.mediaId == preparedMixTargetId) {
+            pendingPrefetchEntryId = null
+            return
+        }
+        val scheme = item.localConfiguration?.uri?.scheme
+        if (scheme in setOf("file", "content")) return
+        if (OfflinePlayback.isDownloaded(this, item)) return
+        if (com.lladlam.melox.core.audio.MeloXNetworkQualityPolicy
+                .shouldSkipMeteredOptionalWork(this)
+        ) return
+        if (!MeloXSettingsPreferences.boolean(this, "playback_prefetch_next", true)) return
+        // Buffer-level gate: do not compete with the playing track for
+        // bandwidth until it has a healthy buffer ahead (or is nearly
+        // done). The monitor retries the pending prefetch once gated open.
+        val bufferedAheadMs = active.bufferedPosition - active.currentPosition
+        val remainingMs = active.duration.takeIf { it != C.TIME_UNSET && it > 0L }
+            ?.minus(active.currentPosition)
+        val bufferHealthy = active.playbackState == Player.STATE_READY &&
+            (bufferedAheadMs >= PREFETCH_MIN_BUFFERED_AHEAD_MS ||
+                (remainingMs != null && remainingMs <= PREFETCH_MIN_BUFFERED_AHEAD_MS))
+        if (!bufferHealthy) {
+            pendingPrefetchEntryId = entryIdOf(item, nextIndex)
+            return
+        }
+        pendingPrefetchEntryId = null
         prefetchJob?.cancel()
-        // Cache the active item as well as the next three. The active item is
-        // needed by Smart analysis when it examines the outgoing tail later.
-        val following = (current until minOf(current + PREFETCH_TRACK_COUNT + 1, active.mediaItemCount))
-            .map(active::getMediaItemAt)
+        if (::mediaPrefetcher.isInitialized) mediaPrefetcher.cancelPrefetch()
         prefetchJob = serviceScope.launch(Dispatchers.IO) {
-            following.forEach { item ->
-                runCatching { mediaPrefetcher.cache(item) }
-                    .onSuccess { Log.i(TAG, "Playback cache ready: ${item.mediaId}") }
-                    .onFailure { Log.d(TAG, "Playback cache skipped for ${item.mediaId}: ${it.message}") }
-            }
+            runCatching { mediaPrefetcher.cache(item) }
+                .onSuccess { Log.i(TAG, "Playback cache ready: ${item.mediaId}") }
+                .onFailure {
+                    if (it is kotlinx.coroutines.CancellationException) throw it
+                    Log.d(TAG, "Playback cache skipped for ${item.mediaId}: ${it.message}")
+                }
         }
     }
 
@@ -620,10 +1078,26 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
                 applyAudioFocusPolicy(active)
                 val uiTransitionActive = MeloXPlayerTransitionState.isActive
                 runCatching {
-                    active.currentMediaItem?.let(::ensureBackgroundAnalysisScheduled)
-                    active.currentMediaItem?.mediaId?.let(::scheduleSmartQueueNext)
-                    maybePrepareAutoplay(active)
-                    maybeRunAutoMix(active)
+                    // Local playQueue takeover ends together ownership.
+                    val takeover = localTakeoverGeneration
+                    if (takeover != localTakeoverSeenGeneration) {
+                        localTakeoverSeenGeneration = takeover
+                        if (togetherActive) {
+                            togetherActive = false
+                            savedPreTogetherQueue = null
+                            setTogetherBarrier(false)
+                            applyAudioFocusPolicy(active)
+                        }
+                    }
+                    if (!suppressAutoplayAfterRestore) {
+                        active.currentMediaItem?.let(::ensureBackgroundAnalysisScheduled)
+                        active.currentMediaItem?.mediaId?.let(::scheduleSmartQueueNext)
+                        maybePrepareAutoplay(active)
+                        maybeRunAutoMix(active)
+                        if (pendingPrefetchEntryId != null) prefetchFollowing(active)
+                    }
+                    // Sleep fade needs finer than the 1 s maintenance tick.
+                    enforceSleepTimer(active)
                     syncAudioOffloadPolicy(active)
                     if (!uiTransitionActive && screenInteractive) {
                         maybeUpdateSystemLyrics(active)
@@ -636,14 +1110,123 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
                         lastQueuePositionPersistRealtimeMs = now
                         persistQueuePositionIfEnabled(active)
                     }
+                    // Buffering watchdog, per occurrence and bounded.
+                    // Resolving (no duration/buffer yet, never READY for this
+                    // occurrence) gets a long budget: re-preparing mid-resolve
+                    // restarts the whole fallback chain and can loop forever
+                    // on a slow-but-working resolution. A track that was
+                    // READY and then stalls is genuinely stuck and gets a
+                    // short budget. At most WATCHDOG_MAX_ATTEMPTS re-prepares
+                    // per occurrence, then skip/pause instead of spinning.
+                    val watchdogEntryId = entryIdOfCurrent(active)
+                    if (active.playbackState == Player.STATE_READY) {
+                        watchdogReadyEntryId = watchdogEntryId
+                    }
+                    if (active.playbackState == Player.STATE_BUFFERING &&
+                        active.playWhenReady && watchdogEntryId != null
+                    ) {
+                        if (bufferingWatchdogItemId != watchdogEntryId) {
+                            bufferingWatchdogItemId = watchdogEntryId
+                            bufferingSinceMs = now
+                        } else {
+                            val resolving = watchdogReadyEntryId != watchdogEntryId &&
+                                active.bufferedPosition <= active.currentPosition &&
+                                (active.duration == C.TIME_UNSET || active.duration <= 0L)
+                            val budgetMs = if (resolving) {
+                                WATCHDOG_RESOLVING_BUDGET_MS
+                            } else {
+                                WATCHDOG_STUCK_BUDGET_MS
+                            }
+                            if (now - bufferingSinceMs > budgetMs) {
+                                bufferingSinceMs = now
+                                val attempts = watchdogAttempts[watchdogEntryId] ?: 0
+                                if (attempts < WATCHDOG_MAX_ATTEMPTS) {
+                                    watchdogAttempts[watchdogEntryId] = attempts + 1
+                                    Log.w(
+                                        TAG,
+                                        "Buffering watchdog re-preparing $watchdogEntryId " +
+                                            "(${attempts + 1}/$WATCHDOG_MAX_ATTEMPTS, resolving=$resolving)",
+                                    )
+                                    val pos = active.currentPosition.coerceAtLeast(0L)
+                                    active.seekTo(active.currentMediaItemIndex, pos)
+                                    active.prepare()
+                                    active.play()
+                                } else {
+                                    Log.w(TAG, "Buffering watchdog giving up on $watchdogEntryId")
+                                    watchdogAttempts.remove(watchdogEntryId)
+                                    bufferingWatchdogItemId = null
+                                    if (!skipForwardFromUnavailable(active)) {
+                                        active.pause()
+                                        MeloXPlaybackNotice.show(
+                                            this@MeloXPlaybackService,
+                                            "缓冲超时，播放已暂停",
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        bufferingWatchdogItemId = null
+                    }
+                    // Wi-Fi lock while streaming so screen-off sleep does not stall buffers.
+                    runCatching {
+                        // Hold the lock while BUFFERING too: releasing it
+                        // during a screen-off rebuffer lets Wi-Fi sleep
+                        // exactly when the buffer needs refilling. The
+                        // prepared incoming deck counts as streaming.
+                        val incomingBuffering = incomingPlayer?.let {
+                            it.playbackState == Player.STATE_BUFFERING &&
+                                it.currentMediaItem?.localConfiguration?.uri?.scheme in
+                                setOf("melox", "http", "https", "melox-lan")
+                        } == true
+                        val streaming = incomingBuffering ||
+                            ((active.isPlaying ||
+                                (active.playbackState == Player.STATE_BUFFERING &&
+                                    active.playWhenReady)) &&
+                                active.currentMediaItem?.localConfiguration?.uri?.scheme in
+                                setOf("melox", "http", "https", "melox-lan"))
+                        if (streaming) {
+                            val lock = wifiLock ?: (applicationContext.getSystemService(WifiManager::class.java)
+                                ?.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "melox:playback")
+                                ?.apply { setReferenceCounted(false) }
+                                .also { wifiLock = it })
+                            if (lock != null && !lock.isHeld) lock.acquire()
+                        } else if (wifiLock?.isHeld == true) {
+                            wifiLock?.release()
+                        }
+                    }
                     if (now - lastMaintenanceRealtimeMs >= PLAYBACK_MAINTENANCE_INTERVAL_MS) {
                         lastMaintenanceRealtimeMs = now
+                        refreshNotificationButtons()
                         if (!uiTransitionActive && screenInteractive) {
                             applyLocalArtworkMetadata(active)
                         }
-                        PlaybackCommands.prioritizeManualQueue(active)
-                        enforceSleepTimer(active)
+                        if (mixStartedAt == 0L) {
+                            PlaybackCommands.prioritizeManualQueue(active)
+                        }
                         equalizerController.applySettings()
+                        // Live-apply the cache cap + account-change cache
+                        // invalidation (logout/switch while service alive).
+                        runCatching { MeloXMediaCache.applyLimit(this@MeloXPlaybackService) }
+                        checkAccountFingerprintChanged()
+                        // Jellyfin progress: real position, throttled to
+                        // the server's expected ~30s cadence.
+                        if (jellyfinReportItemId != null &&
+                            PlaybackTrackIdentity.fromMediaItem(active.currentMediaItem)
+                                ?.let { it.sourceId.builtIn == MusicSource.Jellyfin && it.value == jellyfinReportItemId } == true
+                        ) {
+                            jellyfinReportPositionMs = active.currentPosition.coerceAtLeast(0L)
+                            if (active.isPlaying &&
+                                now - jellyfinLastProgressReportMs >= 30_000L
+                            ) {
+                                jellyfinLastProgressReportMs = now
+                                reportJellyfinPlayback(
+                                    active.currentMediaItem,
+                                    active.currentPosition,
+                                    JellyfinReportEvent.Progress,
+                                )
+                            }
+                        }
                     }
                 }.onFailure { error ->
                     Log.e(TAG, "Playback monitor recovered from failure", error)
@@ -652,9 +1235,13 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
             }
             val nextTickMs = when {
                 mixStartedAt > 0L -> ACTIVE_MONITOR_INTERVAL_MS
+                // Smooth sleep fade even with the screen off.
+                active != null && sleepFadeActive(active) -> ACTIVE_MONITOR_INTERVAL_MS
                 !screenInteractive -> IDLE_MONITOR_INTERVAL_MS
                 active?.isPlaying == true -> ACTIVE_MONITOR_INTERVAL_MS
-                active?.currentMediaItem != null -> PAUSED_MONITOR_INTERVAL_MS
+                active?.currentMediaItem != null &&
+                    (MeloXSettingsRuntime.systemLyricsEnabled ||
+                        MeloXSettingsRuntime.lyricNotificationsEnabled) -> PAUSED_MONITOR_INTERVAL_MS
                 else -> IDLE_MONITOR_INTERVAL_MS
             }
             handler.postDelayed(this, nextTickMs)
@@ -669,12 +1256,96 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
         MeloXAudioReactiveRuntime.publish(item.mediaId, active.currentPosition, active.isPlaying)
     }
 
-    /** Keep timers alive across Activity recreation by owning them in playback. */
+    /** Volume captured when a sleep fade starts, restored afterwards. */
+    private var sleepFadeBaseVolume: Float? = null
+
+    private fun restoreSleepFadeVolume(active: ExoPlayer) {
+        sleepFadeBaseVolume?.let { base ->
+            if (mixStartedAt == 0L) active.volume = base
+        }
+        sleepFadeBaseVolume = null
+    }
+
+    private fun applySleepFade(active: ExoPlayer, remainingMs: Long, fadeMs: Long) {
+        if (mixStartedAt != 0L) return // AutoMix envelope owns volume right now.
+        val base = sleepFadeBaseVolume ?: active.volume.also { sleepFadeBaseVolume = it }
+        val fraction = (remainingMs.toFloat() / fadeMs.toFloat()).coerceIn(0f, 1f)
+        active.volume = base * fraction
+    }
+
+    /**
+     * Keep timers alive across Activity recreation by owning them in playback.
+     * Minutes mode is a wall-clock deadline (keeps counting while paused) with
+     * a fade-out over the last seconds; end-of-track mode fades and pauses at
+     * the current track's end. Stale timers from a dead process are cleared in
+     * onCreate, so an expired deadline here means it expired while alive.
+     */
+    /** True while a sleep fade is in its window (monitor ticks at 100 ms). */
+    private fun sleepFadeActive(active: ExoPlayer): Boolean {
+        if (MeloXSleepTimer.isEndOfTrack(this)) {
+            if (!MeloXSleepTimer.isTarget(
+                    this, entryIdOfCurrent(active), active.currentMediaItem?.mediaId,
+                )
+            ) return false
+            val duration = active.duration
+            return duration > 0L &&
+                duration - active.currentPosition <= MeloXSleepTimer.END_OF_TRACK_FADE_MS
+        }
+        val end = MeloXSleepTimer.endEpochMs(this)
+        return end > 0L && end - System.currentTimeMillis() <= MeloXSleepTimer.FADE_MS
+    }
+
     private fun enforceSleepTimer(active: ExoPlayer) {
-        val end = MeloXSettingsPreferences.long(this, SLEEP_TIMER_END_KEY, 0L)
-        if (end <= 0L || System.currentTimeMillis() < end) return
-        active.pause()
-        MeloXSettingsPreferences.setLong(this, SLEEP_TIMER_END_KEY, 0L)
+        if (MeloXSleepTimer.isEndOfTrack(this)) {
+            // Only the armed occurrence fades/stops. (Previously this
+            // assigned sleepEndTrackMediaId = current every tick, making
+            // whichever track was playing the target.)
+            val isTarget = MeloXSleepTimer.isTarget(
+                this, entryIdOfCurrent(active), active.currentMediaItem?.mediaId,
+            )
+            if (!isTarget) return
+            sleepEndTrackMediaId = active.currentMediaItem?.mediaId
+            val duration = active.duration
+            if (duration > 0L && active.currentPosition > 0L) {
+                val remaining = duration - active.currentPosition
+                when {
+                    remaining <= MeloXSleepTimer.STOP_THRESHOLD_MS -> {
+                        if (mixStartedAt > 0L) {
+                            // Do not kill the incoming deck mid-crossfade;
+                            // completeAutoMix stops it at handover.
+                            pendingSleepStopAfterHandover = true
+                        } else {
+                            MeloXSleepTimer.clear(this)
+                            sleepEndTrackMediaId = null
+                            active.pause()
+                            restoreSleepFadeVolume(active)
+                        }
+                    }
+                    remaining <= MeloXSleepTimer.END_OF_TRACK_FADE_MS && active.isPlaying ->
+                        applySleepFade(active, remaining, MeloXSleepTimer.END_OF_TRACK_FADE_MS)
+                }
+            }
+            return
+        }
+        val end = MeloXSleepTimer.endEpochMs(this)
+        if (end <= 0L) {
+            restoreSleepFadeVolume(active)
+            return
+        }
+        val remaining = end - System.currentTimeMillis()
+        when {
+            remaining <= 0L -> {
+                if (mixStartedAt > 0L) {
+                    pendingSleepStopAfterHandover = true
+                } else {
+                    MeloXSleepTimer.clear(this)
+                    if (active.isPlaying) active.pause()
+                    restoreSleepFadeVolume(active)
+                }
+            }
+            remaining <= MeloXSleepTimer.FADE_MS && active.isPlaying ->
+                applySleepFade(active, remaining, MeloXSleepTimer.FADE_MS)
+        }
     }
 
     /**
@@ -701,18 +1372,35 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
 
     override fun onCreate() {
         super.onCreate()
+        // A sleep deadline that passed while the process was dead must not
+        // pause today's first playback; discard it silently.
+        MeloXSleepTimer.clearStaleOnServiceStart(this)
         MeloXPlaybackModePreferences.initialize(this)
+        // LAN-capable media client (Jellyfin / built-in CDNs). No global
+        // Referer: per-source headers come from the resolvers (NetEase CDN
+        // hosts only, Bilibili video page, …); a NetEase Referer on every
+        // stream leaked listening context to unrelated CDNs.
         val httpFactory = OkHttpDataSource.Factory(com.lladlam.melox.core.network.MeloXHttpClient.thirdPartyAndMedia)
             .setDefaultRequestProperties(
                 mapOf(
                     "User-Agent" to "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/124 Mobile Safari/537.36",
-                    "Referer" to "https://music.163.com/",
                 ),
             )
+        // SSRF-safe client for untrusted resolver results
+        // (requiresPublicOnlyClient: third-party / LX / plugin URLs).
+        val publicOnlyHttpFactory = OkHttpDataSource.Factory(
+            com.lladlam.melox.core.network.MeloXHttpClient.publicOnlyMedia,
+        ).setDefaultRequestProperties(
+            mapOf(
+                "User-Agent" to "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/124 Mobile Safari/537.36",
+            ),
+        )
         downloadStore = MeloXDownloadStore.get(this)
         providerDownloadStore = MeloXProviderDownloadStore.get(this)
         equalizerController = MeloXEqualizerController(this)
-        playbackHistoryReporter = MeloXPlaybackHistoryReporter(this)
+        // Process-wide singleton: DLNA session reports through the same
+        // instance, so local/DLNA suppression state is shared.
+        playbackHistoryReporter = MeloXPlaybackHistoryReporter.get(this)
         ProviderPlaybackRuntime.initialize(this)
         val crossProviderFallback = CrossProviderPlaybackFallbackResolver(
             enabledProvider = {
@@ -720,11 +1408,9 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
             },
             registryProvider = ProviderPlaybackRuntime::registryOrNull,
             cacheIdentityProvider = {
-                CrossProviderPlaybackFallbackResolver.EligibleSources
-                    .sortedBy(MusicSource::storageValue)
-                    .joinToString("|") { source ->
-                        "${source.storageValue}:${ProviderPlaybackRuntime.authKey(source)}"
-                    }
+                // Stable account ids only: hashing raw cookies/tokens made
+                // every credential refresh orphan the whole cache.
+                accountCacheFingerprint()
             },
             eventLogger = { message -> Log.i(TAG, "Cross-provider fallback: $message") },
         )
@@ -732,7 +1418,7 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
         val thirdPartyResolver = ThirdPartyPlaybackResolver(
             context = this,
             enabledProvider = {
-                ThirdPartyMusicSourceConsentStore.enabled(this@MeloXPlaybackService) &&
+                PlaybackFallbackModeStore.thirdPartyConsentCurrent(this@MeloXPlaybackService) &&
                     PlaybackFallbackModeStore.enabled(this@MeloXPlaybackService)
             },
             membershipOnlyProvider = {
@@ -746,18 +1432,28 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
                     .orEmpty()
             },
         )
-        val secondaryResolver = PlaybackSecondaryResolver { track, quality ->
-            LxUserPlaybackResolver(this)
-                .resolve(track, quality, crossSources = true)
-                ?.let { resolved ->
-                    ThirdPartyTrack(
-                        url = resolved.url,
-                        requestHeaders = resolved.requestHeaders,
-                        sourceLabel = "lx:${resolved.sourceId}",
-                        sourceQuality = resolved.sourceQuality,
-                        actualQuality = resolved.actualQuality,
-                    )
-                }
+        // Deadline-aware LX secondary: the chain's remaining whole-chain
+        // deadline bounds per-source LX attempts instead of each platform
+        // getting a fresh budget after the chain already gave up.
+        val secondaryResolver = object : PlaybackDeadlineSecondaryResolver {
+            override fun resolve(
+                track: com.lladlam.melox.core.music.model.MusicTrack,
+                quality: com.lladlam.melox.core.music.model.AudioQualityTier,
+                deadlineMs: Long,
+            ): ThirdPartyTrack? =
+                LxUserPlaybackResolver(this@MeloXPlaybackService)
+                    .resolve(track, quality, crossSources = true, deadlineMs = deadlineMs)
+                    ?.let { resolved ->
+                        ThirdPartyTrack(
+                            url = resolved.url,
+                            requestHeaders = resolved.requestHeaders,
+                            sourceLabel = "lx:${resolved.sourceId}",
+                            sourceQuality = resolved.sourceQuality,
+                            actualQuality = resolved.actualQuality,
+                            expiresAtEpochMs = resolved.expiresAtEpochMs,
+                            probed = resolved.probed,
+                        )
+                    }
         }
         playbackResolver = NeteasePlaybackResolver(
             cookieProvider = cookieProvider,
@@ -768,13 +1464,60 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
             thirdPartyResolver = thirdPartyResolver,
             secondaryResolver = secondaryResolver,
             thirdPartySourcesEnabled = {
-                ThirdPartyMusicSourceConsentStore.enabled(this@MeloXPlaybackService) &&
+                PlaybackFallbackModeStore.thirdPartyConsentCurrent(this@MeloXPlaybackService) &&
                     PlaybackFallbackModeStore.enabled(this@MeloXPlaybackService)
+            },
+            // Playback-account slot failed auth: bypass it (session reads
+            // now return the main account), tell the user, and let the
+            // resolver retry this track once with the main account.
+            onAuthFailure = { source ->
+                val bypassed = com.lladlam.melox.core.music.provider.PlaybackAccountStore
+                    .markPlaybackSlotAuthFailure(this@MeloXPlaybackService, source)
+                if (bypassed) {
+                    MeloXPlaybackNotice.show(
+                        this@MeloXPlaybackService,
+                        com.lladlam.melox.core.music.provider.PlaybackAccountStore
+                            .notice(this@MeloXPlaybackService)?.message,
+                    )
+                }
+                bypassed
+            },
+            // Main-account session expired: surface 登录已过期 in account UI
+            // instead of a generic playback failure.
+            onSessionExpired = { source ->
+                com.lladlam.melox.ui.account.SessionExpiry
+                    .markExpired(this@MeloXPlaybackService, source)
+            },
+            // Refresh an expiring Spotify token before resolve (the
+            // provider also refreshes internally; this keeps the stored
+            // session fresh even when librespot connects from credentials).
+            spotifySessionRefresher = {
+                val session = com.lladlam.melox.core.provider.spotify.SpotifySessionStore
+                    .read(this@MeloXPlaybackService)
+                if (session.needsRefresh() && session.refreshToken.isNotBlank()) {
+                    com.lladlam.melox.core.provider.spotify.SpotifyOAuth(
+                        this@MeloXPlaybackService,
+                        com.lladlam.melox.core.provider.spotify.SpotifyClientConfig
+                            .effective(this@MeloXPlaybackService),
+                        com.lladlam.melox.core.network.MeloXHttpClient.shared,
+                    ).refresh(session)
+                }
             },
         )
         autoMixAnalyzer = MeloXAutoMixAudioAnalyzer(this)
         val defaultUpstream = DefaultDataSource.Factory(this, httpFactory)
-        val upstream = androidx.media3.datasource.DataSource.Factory { PluginMediaDataSource(defaultUpstream) }
+        // ResolvedMediaDataSource consumes ResolvedPlaybackInfo:
+        // requiresPublicOnlyClient -> SSRF-safe public-only client,
+        // backupUrls -> mid-stream CDN failover. Plugin policy specs and
+        // LAN/Jellyfin items keep the LAN-capable fallback untouched.
+        val upstream = androidx.media3.datasource.DataSource.Factory {
+            ResolvedMediaDataSource(
+                fallback = androidx.media3.datasource.DataSource.Factory {
+                    PluginMediaDataSource(defaultUpstream)
+                },
+                publicOnly = publicOnlyHttpFactory,
+            )
+        }
         val resolving = ResolvingDataSource.Factory(
             upstream,
             playbackResolver,
@@ -785,21 +1528,141 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
             .setUpstreamDataSourceFactory(lanAware)
             .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
             .setCacheKeyFactory { dataSpec ->
-                // ⚠ 缓存键必须带上"当前解析配置"，不能只用曲目 URI：
-                // 第三方音源/LX 脚本换掉以后，旧缓存（例如 VIP 曲只回 60 秒
-                // 试听片段的条目）仍会命中，导致"明明换了能出完整版的脚本，
-                // 播出来还是那 60 秒"。把跨源身份 + 第三方解析身份拼进 key，
-                // 换音源/换脚本/改会员兜底开关都会自动失效重新解析。
-                dataSpec.uri.toString() +
-                    "|x:" + crossProviderFallback.cacheIdentity() +
-                    "|t:" + thirdPartyResolver.cacheIdentity()
+                // Honor an explicit spec key (set by the routing layer from
+                // the actual resolved source, or by a resolver that already
+                // speaks the canonical v3 format): previously this factory
+                // overrode every setKey, so source identity never reached
+                // the cache and degraded bytes shared the full-track key.
+                dataSpec.key?.takeIf { it.isNotBlank() }
+                    ?: cacheKeyForUri(dataSpec.uri.toString())
             }
         val playbackCache = MeloXMediaCache.get(this)
         cached.setCache(playbackCache)
+        // Cache routing: downloaded/local files and preview/degraded
+        // resolutions bypass the byte cache (a downloaded lossless file
+        // must win over streamed bytes; preview/degraded bytes must never
+        // be pinned under, or Range-spliced into, the full-track entry).
+        // Preview/degraded is only known after resolution, so melox://
+        // specs are pre-resolved here (resolver LRU makes the second
+        // resolve inside the chosen path cheap) unless a complete entry
+        // already exists under the current account/quality/config key.
+        // Offline, resolution is skipped so cache-complete tracks still
+        // play with no network.
+        val cacheRoutingFactory = androidx.media3.datasource.DataSource.Factory {
+            val routing = PluginCacheRoutingDataSource(cached, resolving)
+            object : androidx.media3.datasource.DataSource {
+                private var delegate: androidx.media3.datasource.DataSource? = null
+                private val listeners = mutableListOf<androidx.media3.datasource.TransferListener>()
+                override fun addTransferListener(l: androidx.media3.datasource.TransferListener) {
+                    listeners.add(l); delegate?.addTransferListener(l)
+                }
+                override fun open(dataSpec: androidx.media3.datasource.DataSpec): Long {
+                    val uri = dataSpec.uri
+                    val songId = uri.lastPathSegment?.toLongOrNull()
+                        ?: uri.getQueryParameter("songId")?.toLongOrNull()
+                    val downloaded = (songId != null && downloadStore.localPlaybackUri(songId) != null) ||
+                        uri.scheme in setOf("file", "content")
+                    val previewQuery = uri.getQueryParameter("preview") == "true"
+                    val dynamicPlugin = uri.scheme == "melox" && uri.host == "track" &&
+                        uri.pathSegments.firstOrNull()
+                            ?.let(com.lladlam.melox.core.music.model.SourceId::parse)
+                            ?.builtIn == null
+                    // Complete entry under the *current account* (any
+                    // source variant): serve without resolving. Other
+                    // accounts' entries never count.
+                    val cacheComplete = runCatching {
+                        val accountNeedle = "|a=${accountKeyComponent()}|"
+                        MeloXMediaCache.keysForUri(playbackCache.keys, uri.toString())
+                            .filter { accountNeedle in it }
+                            .any { key ->
+                                val length = playbackCache.getContentLength(key)
+                                length > 0L && playbackCache.isCached(key, 0L, length)
+                            }
+                    }.getOrDefault(false)
+                    val resolvedSpec = if (!downloaded && !previewQuery && !dynamicPlugin &&
+                        uri.scheme == "melox" && !cacheComplete &&
+                        MeloXNetworkAvailability.isOnline(this@MeloXPlaybackService)
+                    ) {
+                        runCatching { playbackResolver.resolveDataSpec(dataSpec) }.getOrNull()
+                    } else {
+                        null
+                    }
+                    val info = resolvedSpec?.customData as? ResolvedPlaybackInfo
+                    val bypassCache = downloaded || previewQuery || dynamicPlugin ||
+                        uri.scheme == "melox-lan" ||
+                        info?.bypassCache == true ||
+                        resolvedSpec?.uri?.scheme in setOf("file", "content")
+                    // Relay bytes bypass the persistent cache entirely
+                    // (bearer token in the URI, host-account audio), but
+                    // must still go through the LAN relay data source,
+                    // not the resolver.
+                    val source = when {
+                        uri.scheme == "melox-lan" -> lanAware.createDataSource()
+                        bypassCache -> resolving.createDataSource()
+                        else -> routing
+                    }
+                    delegate = source
+                    listeners.forEach(source::addTransferListener)
+                    if (bypassCache) return source.open(dataSpec)
+                    // Pin the canonical key (account + URI quality + actual
+                    // resolved source identity) on the spec so the
+                    // CacheDataSource key factory honors it. A resolver key
+                    // already in canonical v3 form wins; legacy resolver
+                    // keys embed signed URLs / raw credentials and would
+                    // orphan on every resolve, so they are superseded.
+                    val sourceIdentity = info?.let {
+                        "${it.sourceLabel}:${it.actualQuality?.name ?: "unknown"}" +
+                            ":${if (it.matchVerified) "verified" else "unverified"}"
+                    } ?: "${uri.scheme}://${uri.host.orEmpty()}"
+                    val key = resolvedSpec?.key?.takeIf { it.startsWith("v3|u=") }
+                        ?: cacheKeyForUri(uri.toString(), sourceIdentity)
+                    return source.open(dataSpec.buildUpon().setKey(key).build())
+                }
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
+                    (delegate ?: error("data source not opened")).read(buffer, offset, length)
+                override fun getUri(): android.net.Uri? = delegate?.uri
+                override fun getResponseHeaders(): Map<String, List<String>> =
+                    delegate?.responseHeaders.orEmpty()
+                override fun close() { try { delegate?.close() } finally { delegate = null } }
+            }
+        }
         mediaPrefetcher = MeloXMediaPrefetcher(
             analysisDirectory = java.io.File(cacheDir, "automix_analysis"),
-            dataSourceFactory = cached,
+            dataSourceFactory = cacheRoutingFactory,
             cache = playbackCache,
+            cacheKeyFactory = { spec ->
+                spec.key?.takeIf { it.isNotBlank() }
+                    ?: cacheKeyForUri(spec.uri.toString())
+            },
+            // Single metered helper for prefetch + analysis (auto-cache
+            // consults the same policy in MeloXDownloadStore).
+            isMetered = {
+                com.lladlam.melox.core.audio.MeloXNetworkQualityPolicy.isMetered(this)
+            },
+            allowMeteredPrefetch = {
+                com.lladlam.melox.core.audio.MeloXNetworkQualityPolicy
+                    .allowMeteredOptionalWork(this)
+            },
+            isDownloaded = { item -> OfflinePlayback.isDownloaded(this, item) },
+            analysisOptedIn = { MeloXAudioAnalysisPreferences.analysisOptedIn(this) },
+            // Prefetch must never pin preview/degraded bytes under the
+            // full-track cache key (CacheWriter writes whatever it reads).
+            previewOrDegradedProvider = { item ->
+                val uri = item.localConfiguration?.uri
+                if (uri?.scheme == "melox-lan") {
+                    // Relay bytes must never be pinned into the cache.
+                    true
+                } else if (uri == null || uri.scheme != "melox") {
+                    false
+                } else {
+                    val spec = androidx.media3.datasource.DataSpec.Builder()
+                        .setUri(uri)
+                        .build()
+                    val info = runCatching { playbackResolver.resolveDataSpec(spec) }
+                        .getOrNull()?.customData as? ResolvedPlaybackInfo
+                    info?.bypassCache == true
+                }
+            },
         )
         // AutoSync aligns lyrics against the same cached bytes the analysis
         // pipeline already materialises. The resolver stays lazy: it only runs
@@ -828,15 +1691,32 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
                 // 16 kHz mono. Downgrade to the standard analysis source exactly
                 // like the auto-mix pipeline does before materialising anything.
                 val analysisItem = item.copyWithStandardAnalysisUri()
-                mediaPrefetcher.materialize(analysisItem).takeIf {
+                runCatching {
+                    mediaPrefetcher.materialize(
+                        analysisItem,
+                        purpose = MeloXMediaPrefetcher.MaterializePurpose.OtherFeature,
+                    )
+                }.getOrNull()?.takeIf {
                     com.lladlam.melox.core.autosync.AutoSyncPlaybackBridge.isCurrentTrack?.invoke(expected) == true
                 }
             }
         }
-        val pluginAwareCache = androidx.media3.datasource.DataSource.Factory {
-            PluginCacheRoutingDataSource(cached, resolving)
+        // Offline judgement must find source-specific cache entries:
+        // hand OfflinePlayback the actual complete key for a URI under
+        // the current account instead of its recomputed legacy identity.
+        OfflinePlayback.registerCacheKeyProvider { _, uri ->
+            val needle = "|a=${accountKeyComponent()}|"
+            MeloXMediaCache.keysForUri(playbackCache.keys, uri)
+                .filter { needle in it }
+                .firstOrNull { key ->
+                    val length = playbackCache.getContentLength(key)
+                    length > 0L && playbackCache.isCached(key, 0L, length)
+                } ?: cacheKeyForUri(uri)
         }
-        mediaSourceFactory = DefaultMediaSourceFactory(this).setDataSourceFactory(pluginAwareCache)
+        mediaSourceFactory = DefaultMediaSourceFactory(this).setDataSourceFactory(cacheRoutingFactory)
+        // Logout/account switch while the service was dead: drop the
+        // previous account's cached bytes before anything can play them.
+        runCatching { checkAccountFingerprintChanged() }
 
         val active = buildPlayer(managesAudioFocus = shouldManageAudioFocus())
             player = active
@@ -919,17 +1799,41 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
                 val nowRealtimeMs = android.os.SystemClock.elapsedRealtime()
                 if (nowRealtimeMs - lastSkipRealtimeMs < 300L) return@let
                 lastSkipRealtimeMs = nowRealtimeMs
-                if (player.hasPreviousMediaItem()) player.seekToPreviousMediaItem() else player.seekTo(0L)
+                when {
+                    player.repeatMode == Player.REPEAT_MODE_ONE && player.mediaItemCount > 1 ->
+                        player.seekToDefaultPosition(
+                            if (player.currentMediaItemIndex > 0) player.currentMediaItemIndex - 1
+                            else player.mediaItemCount - 1,
+                        )
+                    player.hasPreviousMediaItem() -> player.seekToPreviousMediaItem()
+                    else -> player.seekTo(0L)
+                }
             }
             ACTION_NEXT -> player?.let { player ->
                 // Issue #137: 防止高频切歌引发 ExoPlayer 状态混乱
                 val nowRealtimeMs = android.os.SystemClock.elapsedRealtime()
                 if (nowRealtimeMs - lastSkipRealtimeMs < 300L) return@let
                 lastSkipRealtimeMs = nowRealtimeMs
-                player.seekToNextMediaItem()
+                if (player.repeatMode == Player.REPEAT_MODE_ONE && player.mediaItemCount > 1) {
+                    player.seekToDefaultPosition(
+                        if (player.currentMediaItemIndex + 1 < player.mediaItemCount) {
+                            player.currentMediaItemIndex + 1
+                        } else 0,
+                    )
+                } else {
+                    player.seekToNextMediaItem()
+                }
             }
             ACTION_TOGGLE_PLAYBACK -> player?.let { player ->
-                if (player.isPlaying) player.pause() else player.play()
+                if (player.isPlaying) {
+                    player.pause()
+                } else {
+                    suppressAutoplayAfterRestore = false
+                    if (player.playerError != null || player.playbackState == Player.STATE_IDLE) {
+                        player.prepare()
+                    }
+                    player.play()
+                }
             }
             ACTION_ANALYZE_PLAYLIST -> {
                 val source = intent.getStringExtra(EXTRA_ANALYSIS_SOURCE)?.let(com.lladlam.melox.core.music.model.SourceId::parse)?.builtIn
@@ -941,7 +1845,25 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
     }
 
     private fun startPlaylistAnalysis(source: MusicSource, playlistId: String) {
-        if (playlistAnalysisJob?.isActive == true) return
+        if (playlistAnalysisJob?.isActive == true) {
+            // A startForegroundService caller is owed startForeground even
+            // when analysis is already running and playback has paused.
+            if (!analysisForegroundStarted && player?.isPlaying != true) {
+                runCatching {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                        startForeground(
+                            ANALYSIS_NOTIFICATION_ID,
+                            buildPlaylistAnalysisNotification(),
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
+                        )
+                    } else {
+                        startForeground(ANALYSIS_NOTIFICATION_ID, buildPlaylistAnalysisNotification())
+                    }
+                    analysisForegroundStarted = true
+                }.onFailure { Log.w(TAG, "Analysis FGS start failed", it) }
+            }
+            return
+        }
         if (player?.isPlaying != true) {
             val notification = buildPlaylistAnalysisNotification()
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -976,7 +1898,7 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
                     }
                 }
                 val pendingItems = items.filterNot { item ->
-                    autoMixAnalyzer.hasPersistentFullAnalysis(item.analysisSongId())
+                    autoMixAnalyzer.hasPersistentFullAnalysis(item.mediaId)
                 }
                 MeloXAudioAnalysisRuntime.start(items.size, items.size - pendingItems.size)
                 postPlaylistAnalysisNotification()
@@ -987,17 +1909,22 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
                             permits.withPermit {
                                 val failed = runCatching {
                                     val standardItem = item.copyWithStandardAnalysisUri()
-                                    mediaPrefetcher.cache(standardItem)
-                                    val file = mediaPrefetcher.materialize(standardItem)
+                                    // Explicit user request: never metered-blocked,
+                                    // never killed by a prefetch cancel.
+                                    mediaPrefetcher.cache(
+                                        standardItem,
+                                        purpose = MeloXMediaPrefetcher.CachePurpose.ExplicitUserRequest,
+                                    )
+                                    val file = mediaPrefetcher.materialize(standardItem, purpose = MeloXMediaPrefetcher.MaterializePurpose.ExplicitUserRequest)
                                     MeloXAudioAnalysisLoad.begin()
                                     try {
                                         val uri = android.net.Uri.fromFile(file)
-                                        autoMixAnalyzer.analyze(item.analysisSongId(), uri, 0L, Long.MAX_VALUE)
+                                        autoMixAnalyzer.analyze(item.mediaId, uri, 0L, Long.MAX_VALUE, explicitUserRequest = true)
                                     } finally {
                                         MeloXAudioAnalysisLoad.end()
                                         file.delete()
                                     }
-                                }.onFailure { Log.w(TAG, "Playlist analysis failed: ${item.mediaMetadata.title}", it) }.isFailure
+                                }.onFailure { Log.w(TAG, "Playlist analysis failed", it) }.isFailure
                                 MeloXAudioAnalysisRuntime.advance(failed)
                                 val progress = MeloXAudioAnalysisRuntime.progress.value
                                 Log.i(TAG, "Playlist analysis progress: ${progress.completed}/${items.size}")
@@ -1077,19 +2004,21 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
     }
 
     private fun scheduleBackgroundAnalysis(item: MediaItem) {
-        if (!MeloXAudioAnalysisPreferences.persistentEnabled(this)) return
+        if (suppressAutoplayAfterRestore) return
+        if (!MeloXAudioAnalysisPreferences.backgroundAnalysisAllowed(this)) return
         backgroundAnalysisScheduledId = item.mediaId
         Log.i(TAG, "Background audio analysis scheduled: ${item.mediaId}")
         backgroundAnalysisJob?.cancel()
         backgroundAnalysisJob = serviceScope.launch(Dispatchers.IO) {
+            // Whole body wrapped: analysis must never take the service down.
+            runCatching {
             delay(10_000L)
             val currentMediaId = withContext(Dispatchers.Main.immediate) {
                 player?.currentMediaItem?.mediaId
             }
             if (currentMediaId != item.mediaId) return@launch
-            val analysisSongId = item.analysisSongId()
-            if (autoMixAnalyzer.hasPersistentFullAnalysis(analysisSongId) ||
-                autoMixAnalyzer.hasPersistentAnalysis(analysisSongId)
+            if (autoMixAnalyzer.hasPersistentFullAnalysis(item.mediaId) ||
+                autoMixAnalyzer.hasPersistentAnalysis(item.mediaId)
             ) {
                 Log.i(TAG, "Background audio analysis cached: ${item.mediaId}")
                 return@launch
@@ -1097,22 +2026,32 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
             val independent = MeloXAudioAnalysisPreferences.independentLineEnabled(this@MeloXPlaybackService)
             val analysisItem = if (independent) item.copyWithStandardAnalysisUri() else item
             runCatching {
-                mediaPrefetcher.cache(analysisItem)
+                // Analysis fill, not prefetch: a transition's cancelPrefetch
+                // must not kill it (metered gate still applies inside).
+                mediaPrefetcher.cache(
+                    analysisItem,
+                    purpose = MeloXMediaPrefetcher.CachePurpose.Analysis,
+                )
                 val file = mediaPrefetcher.materialize(analysisItem)
                 try {
                     val uri = android.net.Uri.fromFile(file)
-                    autoMixAnalyzer.analyze(item.analysisSongId(), uri, 0L, ANALYSIS_WINDOW_MS)
-                    autoMixAnalyzer.analyze(item.analysisSongId(), uri, -ANALYSIS_WINDOW_MS, ANALYSIS_WINDOW_MS)
+                    autoMixAnalyzer.analyze(item.mediaId, uri, 0L, ANALYSIS_WINDOW_MS)
+                    autoMixAnalyzer.analyze(item.mediaId, uri, -ANALYSIS_WINDOW_MS, ANALYSIS_WINDOW_MS)
                 } finally {
                     file.delete()
                     if (independent) mediaPrefetcher.remove(analysisItem)
                 }
             }.onSuccess { Log.i(TAG, "Background audio analysis ready: ${item.mediaId}") }
                 .onFailure { Log.w(TAG, "Background audio analysis failed: ${item.mediaId}", it) }
+            }.onFailure { error ->
+                if (error is kotlinx.coroutines.CancellationException) throw error
+                Log.w(TAG, "Background audio analysis failed: ${item.mediaId}", error)
+            }
         }
     }
 
     private fun scheduleSmartQueueNext(sourceId: String) {
+        if (suppressAutoplayAfterRestore) return
         if (!MeloXPlaybackModePreferences.smartQueue(this)) return
         if (!MeloXPlaybackModePreferences.autoMix(this)) return
         val active = player ?: return
@@ -1268,11 +2207,11 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
      * 标准音质落盘分析一次。已分析过的曲目重复播放/换歌单不会再产生下载请求。
      */
     private suspend fun analyzeFullTrack(item: MediaItem, songId: Long): MeloXAutoMixTrackAnalysis {
-        autoMixAnalyzer.persistentFullAnalysis(songId)?.let { return it }
+        autoMixAnalyzer.persistentFullAnalysis(item.mediaId)?.let { return it }
         val file = mediaPrefetcher.materialize(item)
         return try {
             autoMixAnalyzer.analyze(
-                songId = songId,
+                identity = item.mediaId,
                 uri = android.net.Uri.fromFile(file),
                 windowStartMs = 0L,
                 windowDurationMs = Long.MAX_VALUE,
@@ -1301,7 +2240,15 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
         return buildUpon().setUri(standard).build()
     }
 
-    private fun MediaItem.analysisSongId(): Long = mediaId.toLongOrNull() ?: mediaId.hashCode().toLong()
+    private fun MediaItem.analysisSongId(): Long = mediaId.toLongOrNull() ?: run {
+        // 32-bit hashCode collisions cross-wire BPM/cut points between
+        // sources; use the first 8 bytes of SHA-256 of the full mediaId.
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(mediaId.toByteArray())
+        var value = 0L
+        for (i in 0 until 8) value = (value shl 8) or (digest[i].toLong() and 0xff)
+        value
+    }
 
     private fun buildPlayer(
         managesAudioFocus: Boolean,
@@ -1349,18 +2296,28 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
                 // decoder is hidden. Android 8.1 and older are the only affected
                 // versions; avoid constructing (and loading the native library for)
                 // this renderer on newer devices.
-                if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.O_MR1) {
-                    out.add(FfmpegAudioRenderer(eventHandler, eventListener, audioSink))
-                }
+                // Software fallback on all versions (ALAC/APE/etc. where the
+                // platform has no decoder); platform renderers stay first.
+                runCatching { out.add(FfmpegAudioRenderer(eventHandler, eventListener, audioSink)) }
             }
         }
+        renderersFactory.setEnableDecoderFallback(true)
         return ExoPlayer.Builder(this, renderersFactory)
             .setMediaSourceFactory(mediaSourceFactory)
-            .setWakeMode(C.WAKE_MODE_LOCAL)
+            .setWakeMode(C.WAKE_MODE_NETWORK)
+            .setLoadControl(
+                DefaultLoadControl.Builder()
+                    .setBufferDurationsMs(15_000, 60_000, 2_500, 5_000)
+                    .setBackBuffer(30_000, true)
+                    .setPrioritizeTimeOverSizeThresholds(true)
+                    .build(),
+            )
             .build()
             .apply {
                 setAudioAttributes(audioAttributes, managesAudioFocus)
-                setHandleAudioBecomingNoisy(managesAudioFocus)
+                setHandleAudioBecomingNoisy(
+                    MeloXSettingsPreferences.boolean(this@MeloXPlaybackService, "playback_pause_on_noisy", true),
+                )
                 // Issue #130: 恢复上次的播放顺序
                 repeatMode = MeloXPlaybackModePreferences.repeatMode(this@MeloXPlaybackService)
                 if (observesSession) {
@@ -1433,6 +2390,8 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
             ended = active.playbackState == Player.STATE_ENDED ||
                 (!active.playWhenReady && active.duration > 0L && active.currentPosition >= active.duration - 100L),
             sampleTimeMs = System.currentTimeMillis(),
+            repeatMode = active.repeatMode,
+            shuffle = MeloXPlaybackModePreferences.shuffle(this),
         )
     }
 
@@ -1516,9 +2475,15 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
         handler.post {
             val active = player ?: return@post
             when (command) {
-                "play" -> if (!active.playWhenReady) active.play()
+                "play" -> if (!active.playWhenReady) {
+                    suppressAutoplayAfterRestore = false
+                    active.play()
+                }
                 "pause" -> active.pause()
-                "toggle" -> if (active.isPlaying) active.pause() else active.play()
+                "toggle" -> if (active.isPlaying) active.pause() else {
+                    suppressAutoplayAfterRestore = false
+                    active.play()
+                }
                 "next" -> if (active.hasNextMediaItem()) active.seekToNextMediaItem()
                 "dlna.previous" -> if (active.hasPreviousMediaItem()) active.seekToPreviousMediaItem()
                 "together.next" -> if (active.hasNextMediaItem()) {
@@ -1598,9 +2563,24 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
             val relayHost = relayUri.host ?: return false
             val base = (if (':' in relayHost) "[$relayHost]" else relayHost) +
                 if (relayUri.port > 0) ":${relayUri.port}" else ""
+            var relayable = 0
             val items = queue.map { track ->
-                val songId = track.id.toLongOrNull()?.takeIf { it > 0L } ?: return false
-                val uri = "melox-lan://$base/audio?token=${java.net.URLEncoder.encode(relay.token, "UTF-8")}&songId=$songId"
+                // Source-aware: only NetEase tracks with a numeric id get
+                // a relay URI. Other tracks keep their queue slot (index
+                // alignment with the host) as explicitly unavailable
+                // instead of failing the whole session or, worse,
+                // resolving a same-id NetEase song.
+                val songId = track.takeIf {
+                    it.source.equals("netease", ignoreCase = true)
+                }?.id?.toLongOrNull()?.takeIf { it > 0L }
+                if (songId != null) relayable++
+                val uri = if (songId != null) {
+                    "melox-lan://$base/audio?token=" +
+                        java.net.URLEncoder.encode(relay.token, "UTF-8") +
+                        "&songId=$songId"
+                } else {
+                    "melox-lan-unavailable://${track.source}/${track.id}"
+                }
                 MediaItem.Builder()
                     .setUri(uri)
                     .setMediaId(track.id)
@@ -1623,9 +2603,17 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
                     )
                     .build()
             }
+            if (relayable == 0) return false
             if (items.isEmpty()) return false
             handler.post {
                 val active = player ?: return@post
+                // Together takeover replaces the timeline: cancel any
+                // prepared/running mix first or its incoming deck would
+                // be promoted over the together queue.
+                cancelPreparedMix()
+                savePreTogetherQueue(active)
+                if (!togetherActive) runCatching { MeloXPlaybackQueueStore.saveTogetherSnapshot(this, active) }
+                togetherActive = true
                 lanTogetherSharesDevice = sameDevice
                 applyAudioFocusPolicy(active)
                 lanTogetherLastSeekAtMs = android.os.SystemClock.elapsedRealtime()
@@ -1639,6 +2627,10 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
         if (songs.isEmpty()) return false
         handler.post {
             val active = player ?: return@post
+            cancelPreparedMix()
+            savePreTogetherQueue(active)
+            if (!togetherActive) runCatching { MeloXPlaybackQueueStore.saveTogetherSnapshot(this, active) }
+            togetherActive = true
             lanTogetherSharesDevice = sameDevice
             applyAudioFocusPolicy(active)
             lanTogetherLastSeekAtMs = android.os.SystemClock.elapsedRealtime()
@@ -1656,10 +2648,35 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
             lanCommit = null
             setTogetherBarrier(false)
             player?.let { active ->
+                cancelPreparedMix()
                 active.pause()
                 active.setPlaybackSpeed(1f)
                 lanTogetherSharesDevice = false
+                togetherActive = false
                 applyAudioFocusPolicy(active)
+                val snapshot = runCatching { MeloXPlaybackQueueStore.readTogetherSnapshot(this) }.getOrNull()
+                if (snapshot?.queue != null && snapshot.queue.items.isNotEmpty()) {
+                    savedPreTogetherQueue = null
+                    MeloXPlaybackModePreferences.restoreSnapshot(this, snapshot.modes)
+                    active.setMediaItems(
+                        snapshot.queue.items,
+                        snapshot.queue.index.coerceIn(0, snapshot.queue.items.lastIndex),
+                        snapshot.queue.positionMs,
+                    )
+                    active.repeatMode = snapshot.modes.repeatMode
+                    active.prepare()
+                    active.pause()
+                } else {
+                    // Empty/missing queue snapshot: modes still restore in
+                    // full (shuffle/autoplay/autoMix/smart/heart/repeat),
+                    // not just the in-memory repeat mode.
+                    restorePreTogetherQueue(active)
+                    if (snapshot != null) {
+                        MeloXPlaybackModePreferences.restoreSnapshot(this, snapshot.modes)
+                        active.repeatMode = snapshot.modes.repeatMode
+                    }
+                }
+                runCatching { MeloXPlaybackQueueStore.clearTogetherSnapshot(this) }
             }
         }
     }
@@ -1668,8 +2685,27 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
         correctTogether(positionMs, playing, index, late = false)
     }
 
+    override fun applyTogetherMode(repeatMode: Int, shuffle: Boolean) {
+        handler.post {
+            if (!togetherActive) return@post
+            val active = player ?: return@post
+            // Guest follows the host's repeat mode. Shuffle is already
+            // materialised in the host queue order the guest received, so
+            // flipping the local shuffle preference would only reshuffle
+            // on wrap and leak into post-together playback; it is
+            // deliberately not applied (host order is authoritative).
+            val mode = repeatMode.coerceIn(
+                Player.REPEAT_MODE_OFF, Player.REPEAT_MODE_ALL,
+            )
+            if (active.repeatMode != mode) active.repeatMode = mode
+        }
+    }
+
     override fun correctTogether(positionMs: Long, playing: Boolean, index: Int, late: Boolean, forceSeek: Boolean) {
         handler.post {
+            // Stale together corrections must never seek/pause local
+            // playback after the session ended or a local queue took over.
+            if (!togetherActive) return@post
             val active = player ?: return@post
             if (lanPreparing) return@post
             val target = positionMs.coerceAtLeast(0L)
@@ -1753,6 +2789,10 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
             lanCommit?.let(handler::removeCallbacks)
             val task = Runnable {
                 lanPreparing = false
+                if (!togetherActive) {
+                    lanCommit = null
+                    return@Runnable
+                }
                 player?.let { active ->
                     if (kotlin.math.abs(active.currentPosition - positionMs) > 100L) active.seekTo(positionMs)
                     active.setPlaybackSpeed(1f)
@@ -1771,13 +2811,18 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
 
     private fun applyAudioFocusPolicy(active: ExoPlayer) {
         val managesAudioFocus = shouldManageAudioFocus()
+        // Becoming-noisy is decoupled from focus mixing: "allow other apps"
+        // only promises not to grab focus; unplugging headphones must still
+        // pause instead of blasting the speaker, unless explicitly opted out.
+        val pauseOnNoisy = MeloXSettingsPreferences.boolean(this, "playback_pause_on_noisy", true)
+        active.setHandleAudioBecomingNoisy(pauseOnNoisy)
         if (appliedAudioFocusPolicy == managesAudioFocus) return
         active.setAudioAttributes(audioAttributes, managesAudioFocus)
-        active.setHandleAudioBecomingNoisy(managesAudioFocus)
         appliedAudioFocusPolicy = managesAudioFocus
     }
 
     private fun maybePrepareAutoplay(active: ExoPlayer) {
+        if (suppressAutoplayAfterRestore) return
         if (lanBarrier) return
         if (MeloXPlaybackModePreferences.smartQueue(this)) return
         if (!MeloXPlaybackModePreferences.autoplay(this)) return
@@ -1791,12 +2836,16 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
         } else {
             AUTOPLAY_PRELOAD_MS
         }
-        if (remaining <= preloadMs && MeloXNetworkAvailability.isOnline(this)) {
+        if (active.isPlaying && remaining <= preloadMs && MeloXNetworkAvailability.isOnline(this)) {
             ensureAutoplayRecommendations()
         }
     }
 
     private fun ensureAutoplayRecommendations() {
+        if (suppressAutoplayAfterRestore) return
+        // Endless must not fight repeat modes or grow the queue without bound.
+        if (player?.repeatMode != Player.REPEAT_MODE_OFF) return
+        if ((player?.mediaItemCount ?: 0) >= 500) return
         if (MeloXPlaybackModePreferences.smartQueue(this)) return
         if (!MeloXNetworkAvailability.isOnline(this)) return
         if (!MeloXPlaybackModePreferences.autoplay(this)) return
@@ -1840,9 +2889,15 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
             }
             var recommendationsCommitted = false
             try {
+                // Recheck at commit: repeat/smart/size may have changed
+                // while recommendations were in flight.
                 if (
                     player !== active ||
                     !MeloXPlaybackModePreferences.autoplay(this@MeloXPlaybackService) ||
+                    MeloXPlaybackModePreferences.smartQueue(this@MeloXPlaybackService) ||
+                    active.repeatMode != Player.REPEAT_MODE_OFF ||
+                    active.mediaItemCount >= 500 ||
+                    suppressAutoplayAfterRestore ||
                     active.currentMediaItem?.mediaId != seedSnapshot.queueIdentity
                 ) return@launch
                 val recommendations = result.getOrElse { error ->
@@ -1851,9 +2906,14 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
                 }
                 val existing = (0 until active.mediaItemCount).map { active.getMediaItemAt(it).mediaId }.toSet()
                 val quality = com.lladlam.melox.core.audio.MeloXNetworkQualityPolicy.effectiveQuality(this@MeloXPlaybackService)
+                PlaybackCommands.trimEndlessHistory(active)
                 val additions = recommendations
                     .filterNot { it.id.toString() in existing }
-                    .take(20)
+                    .take(
+                        MeloXPlaybackModePreferences.endlessAdditionAllowance(
+                            active.mediaItemCount, 20,
+                        ),
+                    )
                 additions.forEach { song ->
                     active.addMediaItem(
                         PlaybackCommands.mediaItemFor(song, quality, PlaybackCommands.QUEUE_ORIGIN_BASE),
@@ -1915,6 +2975,7 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
     )
 
     private fun maybeRunAutoMix(active: ExoPlayer) {
+        if (suppressAutoplayAfterRestore) return
         if (lanBarrier) return
         val enabled = MeloXPlaybackModePreferences.autoMix(this)
         if (MeloXPlaybackModeRuntime.autoMixEnabled != enabled) {
@@ -1926,6 +2987,11 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
         }
         // The standby deck builds without the PCM tap, so an AutoMix crossfade
         // would silence the USB DAC and strand it after promotion.
+        if (MeloXLanRuntime.isCasting()) {
+            // Standby deck has no PCM tap; crossfade would silence the cast.
+            if (hasPreparedMix()) cancelPreparedMix(releaseStandby = true)
+            return
+        }
         if (com.lladlam.melox.usb.MeloXUsbAudioSession.active) {
             if (hasPreparedMix()) {
                 Log.i(TAG, "AutoMix cancelled: USB exclusive output is active")
@@ -1938,7 +3004,9 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
             Log.d(TAG, "AutoMix skipped: playing=${active.isPlaying}, repeat=${active.repeatMode}")
             return
         }
-        if (!active.hasNextMediaItem()) {
+        if (!active.hasNextMediaItem() &&
+            !(active.repeatMode == Player.REPEAT_MODE_ALL && active.mediaItemCount > 1)
+        ) {
             Log.d(TAG, "AutoMix skipped: no next media item")
             if (!MeloXPlaybackModePreferences.smartQueue(this) &&
                 MeloXPlaybackModePreferences.autoplay(this)
@@ -2024,6 +3092,13 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
                 Log.d(TAG, "AutoMix not starting: transition point not reached, remaining=$remaining, duration=${candidate.durationMs}, offset=${candidate.outgoingEndOffsetMs}")
             }
         }
+        if (mixStartedAt == 0L && candidate.incomingStartMs > 0L &&
+            preparedIncomingSeekMs != candidate.incomingStartMs &&
+            incoming.playbackState == Player.STATE_READY
+        ) {
+            incoming.seekTo(candidate.incomingStartMs)
+            preparedIncomingSeekMs = candidate.incomingStartMs
+        }
         if (mixStartedAt == 0L && incoming.playbackState == Player.STATE_READY && reachedTransitionPoint) {
             // Do not start the second live decoder while either full-track
             // analyser still owns a MediaCodec instance. Cancellation is
@@ -2036,9 +3111,11 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
                 Log.d(TAG, "AutoMix cancelling active analysis before start")
                 return
             }
+            val incomingDuration = incoming.duration.takeIf { it != C.TIME_UNSET && it > 0L }
             val actualDuration = minOf(
                 candidate.durationMs,
                 remaining - candidate.outgoingEndOffsetMs,
+                incomingDuration?.minus(candidate.incomingStartMs) ?: Long.MAX_VALUE,
             )
             if (actualDuration < MeloXAutoMixPlanner.MIN_DURATION_MS) {
                 Log.d(TAG, "AutoMix actual duration too small: $actualDuration")
@@ -2051,7 +3128,14 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
                     mixPlan = candidate.copy(durationMs = actualDuration)
                     mixBaseVolume = active.volume.coerceIn(0f, 1f)
                     mixDurationMs = actualDuration
-                    if (candidate.incomingStartMs > 0L) incoming.seekTo(candidate.incomingStartMs)
+                    // Incoming was pre-seeked while preparing (see below);
+                    // seeking here without waiting READY caused jumps.
+                    if (candidate.incomingStartMs > 0L &&
+                        preparedIncomingSeekMs != candidate.incomingStartMs &&
+                        incoming.playbackState == Player.STATE_READY
+                    ) {
+                        incoming.seekTo(candidate.incomingStartMs)
+                    }
                     active.setPlaybackSpeed(candidate.outgoingStartRate)
                     incoming.setPlaybackSpeed(candidate.incomingStartRate)
                     incoming.volume = 0f
@@ -2065,6 +3149,8 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
                     mixOutgoingStartPositionMs = active.currentPosition.coerceAtLeast(0L)
                     mixIncomingStartPositionMs = incoming.currentPosition.coerceAtLeast(0L)
                     mixLastProgress = 0.0
+                    lastSetOutgoingVolume = -1f
+                    lastSetIncomingVolume = -1f
                 }
                 MeloXAutoMixTransitionRuntime.begin(active.currentMediaItem, incoming.currentMediaItem)
                 handler.removeCallbacks(mixEnvelope)
@@ -2124,7 +3210,11 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
         if (systemLyricsMediaId != mediaId) resetSystemLyrics(currentItem)
         if (systemLyricsDocument == null && systemLyricsJob?.isActive != true) loadSystemLyrics(mediaId, currentItem)
         val document = systemLyricsDocument ?: return
-        val advance = MeloXSettingsRuntime.lyricAdvanceMs.toLong()
+        // Global advance + per-song offset, same as in-app/Lyricon/
+        // SuperLyric/ColorOS surfaces.
+        val advance = lyricAdvanceMsForMediaId(
+            this, mediaId, MeloXSettingsRuntime.lyricAdvanceMs,
+        )
         val index = document.highlightedIndex(active.currentPosition + advance) ?: return
         val now = SystemClock.elapsedRealtime()
         val lineChanged = index != systemLyricsLastIndex
@@ -2152,6 +3242,7 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
                     albumName = original.albumTitle?.toString(),
                     packageName = packageName,
                     sessionGeneration = systemLyricsSessionGeneration,
+                    mediaId = mediaId,
                 )
                 colorOsLyricsPublisher?.setLyrics(
                     mediaId = mediaId,
@@ -2341,13 +3432,10 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
             .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
         if (MeloXSettingsRuntime.lyricNotificationShowArtwork) {
             lyricsNotificationArtwork.current()?.let(builder::setLargeIcon)
-            val bytes = metadata.artworkData
-            if (bytes != null && !lyricsNotificationArtwork.isCurrent(bytes)) {
-                lyricsNotificationArtwork.enqueue(bytes) { bitmap ->
-                    notificationArtworkRevision++
-                    handler.removeCallbacks(notificationArtworkRefresh)
-                    handler.postDelayed(notificationArtworkRefresh, 120L)
-                }
+            lyricsNotificationArtwork.enqueueArtwork(this, metadata) {
+                notificationArtworkRevision++
+                handler.removeCallbacks(notificationArtworkRefresh)
+                handler.postDelayed(notificationArtworkRefresh, 120L)
             }
         } else {
             lyricsNotificationArtwork.clear()
@@ -2417,8 +3505,17 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
         )
 
         val gains = MeloXAutoMixEnvelope.gains(progress, mixSettings.fadeCurve)
+        // Respect user volume changes during the fade: deviation from the
+        // last envelope-set value re-bases the whole envelope.
+        if (lastSetOutgoingVolume >= 0f && gains.outgoing > 0.05 &&
+            kotlin.math.abs(active.volume - lastSetOutgoingVolume) > 0.02f
+        ) {
+            mixBaseVolume = (active.volume / gains.outgoing.toFloat()).coerceIn(0f, 1f)
+        }
         active.volume = mixBaseVolume * gains.outgoing
         incoming.volume = mixBaseVolume * gains.incoming
+        lastSetOutgoingVolume = active.volume
+        lastSetIncomingVolume = incoming.volume
         active.setPlaybackSpeed(
             MeloXAutoMixEnvelope.rate(mixPlan.outgoingStartRate, mixPlan.outgoingEndRate, progress),
         )
@@ -2435,15 +3532,23 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
     }
 
     private fun prepareIncoming(active: ExoPlayer, sourceId: String) {
+        if (suppressAutoplayAfterRestore) return
+        // The standby deck buffers the next track itself; a parallel
+        // prefetch of the same track only doubles the download.
+        prefetchJob?.cancel()
+        pendingPrefetchEntryId = null
+        if (::mediaPrefetcher.isInitialized) mediaPrefetcher.cancelPrefetch()
         PlaybackCommands.prioritizeManualQueue(active)
-        val nextIndex = active.currentMediaItemIndex + 1
-        if (nextIndex !in 0 until active.mediaItemCount) {
-            Log.d(TAG, "AutoMix prepareIncoming: nextIndex out of range")
-            return
+        val nextIndex = when {
+            active.currentMediaItemIndex + 1 < active.mediaItemCount -> active.currentMediaItemIndex + 1
+            active.repeatMode == Player.REPEAT_MODE_ALL && active.mediaItemCount > 1 -> 0
+            else -> {
+                Log.d(TAG, "AutoMix prepareIncoming: nextIndex out of range")
+                return
+            }
         }
-        val nextSongId = active.getMediaItemAt(nextIndex).mediaId.toLongOrNull()
         if (!MeloXNetworkAvailability.isOnline(this) &&
-            (nextSongId == null || !downloadStore.contains(nextSongId))
+            !OfflinePlayback.isPlayableOffline(this, active.getMediaItemAt(nextIndex))
         ) {
             Log.d(TAG, "AutoMix prepareIncoming: offline and next not downloaded")
             return
@@ -2454,10 +3559,15 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
             managesAudioFocus = false,
             observesSession = false,
         )
+        incoming.removeListener(incomingListener)
         incoming.stop()
         incoming.clearMediaItems()
         incoming.setAudioAttributes(audioAttributes, false)
         incoming.setHandleAudioBecomingNoisy(false)
+        incoming.repeatMode = active.repeatMode
+        incoming.shuffleModeEnabled = false
+        incoming.addListener(incomingListener)
+        preparedIncomingSeekMs = -1L
         val items = List(active.mediaItemCount) { active.getMediaItemAt(it) }
         incoming.setMediaItems(items, nextIndex, 0L)
         incoming.volume = 0f
@@ -2475,14 +3585,20 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
         settings: MeloXAutoMixSettings,
     ) {
         val currentIndex = active.currentMediaItemIndex
-        val nextIndex = currentIndex + 1
-        if (currentIndex !in 0 until active.mediaItemCount || nextIndex !in 0 until active.mediaItemCount) return
+        val nextIndex = when {
+            currentIndex + 1 < active.mediaItemCount -> currentIndex + 1
+            active.repeatMode == Player.REPEAT_MODE_ALL && active.mediaItemCount > 1 -> 0
+            else -> return
+        }
+        if (currentIndex !in 0 until active.mediaItemCount) return
         val outgoingItem = active.getMediaItemAt(currentIndex)
         val incomingItem = active.getMediaItemAt(nextIndex)
         val outgoingAnalysisItem = outgoingItem.copyWithStandardAnalysisUri()
         val incomingAnalysisItem = incomingItem.copyWithStandardAnalysisUri()
-        val outgoingId = outgoingItem.mediaId.toLongOrNull() ?: return
-        val incomingId = incomingItem.mediaId.toLongOrNull() ?: return
+        // Non-NetEase ids hash to a stable analysis id; requiring a numeric
+        // mediaId silently disabled smart AutoMix for every other source.
+        val outgoingId = outgoingItem.analysisSongId()
+        val incomingId = incomingItem.analysisSongId()
         mixAnalysisSourceId = sourceId
         analyzedMixPlan = null
         mixAnalysisJob = serviceScope.launch {
@@ -2537,14 +3653,48 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
      * forward/backward jump reported at the outgoing song's original endpoint.
      */
     private fun completeAutoMix(old: ExoPlayer, incoming: ExoPlayer) {
+        if (incoming.playerError != null || incoming.playbackState == Player.STATE_IDLE ||
+            incoming.playbackState == Player.STATE_ENDED
+        ) {
+            Log.w(TAG, "Refusing to promote unhealthy incoming deck; rolling back")
+            val oldPosition = old.currentPosition.coerceAtLeast(0L)
+            val oldWasPlaying = old.playWhenReady && !suppressAutoplayAfterRestore
+            cancelPreparedMix()
+            old.volume = mixBaseVolume
+            old.setPlaybackSpeed(1f)
+            when {
+                old.playerError != null || old.playbackState == Player.STATE_IDLE -> {
+                    // Outgoing is dead too: invalidate + re-prepare it.
+                    invalidateResolvedUrl(old.currentMediaItem)
+                    invalidateCachedBytes(old.currentMediaItem)
+                    old.seekTo(old.currentMediaItemIndex, oldPosition)
+                    old.prepare()
+                    if (oldWasPlaying) old.play() else old.pause()
+                }
+                old.playbackState == Player.STATE_ENDED -> {
+                    if (!skipForwardFromError(old)) old.pause()
+                }
+                !old.isPlaying -> old.play()
+            }
+            return
+        }
+        val outgoingItem = old.currentMediaItem
+        val incomingItem = incoming.currentMediaItem
+        val handoverKey = "$mixStartedAt:" +
+            (incomingItem?.let { entryIdOf(it, incoming.currentMediaItemIndex) } ?: "?")
         handler.removeCallbacks(mixEnvelope)
+        incoming.removeListener(incomingListener)
+        incoming.repeatMode = old.repeatMode
+        incoming.shuffleModeEnabled = false
         mixEqualizerEnvelope.release()
         old.volume = 0f
         incoming.volume = mixBaseVolume
         incoming.setPlaybackSpeed(1f)
         val managesAudioFocus = shouldManageAudioFocus()
         incoming.setAudioAttributes(audioAttributes, managesAudioFocus)
-        incoming.setHandleAudioBecomingNoisy(managesAudioFocus)
+        incoming.setHandleAudioBecomingNoisy(
+            MeloXSettingsPreferences.boolean(this, "playback_pause_on_noisy", true),
+        )
         appliedAudioFocusPolicy = managesAudioFocus
         incoming.addListener(playerListener)
         val session = mediaSession ?: error("MediaSession unavailable during AutoMix handoff")
@@ -2572,6 +3722,38 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
         }
         audioOffloadAllowed = null
         syncAudioOffloadPolicy(incoming)
+        // Handover sync: EQ + system-lyrics publisher must follow the deck.
+        runCatching { equalizerController.attach(incoming.audioSessionId) }
+        runCatching { superLyricPublisher?.setPlayer(incoming) }
+        runCatching { superLyricPublisher?.syncPlayback() }
+        // Sleep stop is handover-aware: the outgoing occurrence being the
+        // armed target (by entry id), or a deadline that hit mid-fade,
+        // stops the incoming deck now that the fade has completed —
+        // never mid-crossfade.
+        val outgoingEntryId = outgoingItem?.let {
+            entryIdOf(it, old.currentMediaItemIndex)
+        }
+        if (pendingSleepStopAfterHandover ||
+            MeloXSleepTimer.onAutoMixHandover(
+                this, outgoingEntryId, outgoingItem?.mediaId,
+            ) == MeloXSleepTimer.EndOfTrackAction.StopNow
+        ) {
+            pendingSleepStopAfterHandover = false
+            MeloXSleepTimer.clear(this)
+            sleepEndTrackMediaId = null
+            incoming.pause()
+            incoming.volume = mixBaseVolume
+            sleepFadeBaseVolume = null
+        }
+        // Transition side effects exactly once per handover: the incoming
+        // deck never fires onMediaItemTransition for the track it is
+        // already playing, so without this AutoMix tracks missed history /
+        // stats / recent, Jellyfin Started, preview notice and prefetch.
+        if (lastHandoverSideEffectsKey != handoverKey) {
+            lastHandoverSideEffectsKey = handoverKey
+            runCatching { runHandoverSideEffects(outgoingItem, incoming) }
+                .onFailure { Log.w(TAG, "Handover side effects failed", it) }
+        }
         MeloXAutoMixTransitionRuntime.handoff()
         runCatching { old.removeListener(playerListener) }
         runCatching { old.pause() }
@@ -2582,7 +3764,61 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
         runCatching { old.setPlaybackSpeed(1f) }
         runCatching { old.volume = 0f }
         runCatching { applyLocalArtworkMetadata(incoming) }
-        incoming.currentMediaItem?.mediaId?.let(::scheduleSmartQueueNext)
+    }
+
+    /** The onMediaItemTransition work a crossfade handover must not skip. */
+    private fun runHandoverSideEffects(outgoingItem: MediaItem?, incoming: ExoPlayer) {
+        val item = incoming.currentMediaItem ?: return
+        recommendationSeed = null
+        recommendationRetrySeed = null
+        recommendationRetryAfterRealtimeMs = 0L
+        // Close the outgoing reporter session + Jellyfin Stopped.
+        val reportingJellyfinId = jellyfinReportItemId
+        if (reportingJellyfinId != null &&
+            PlaybackTrackIdentity.fromMediaItem(item)
+                ?.let { it.sourceId.builtIn == MusicSource.Jellyfin && it.value == reportingJellyfinId } != true
+        ) {
+            reportJellyfinPlayback(null, jellyfinReportPositionMs, JellyfinReportEvent.Stopped)
+        }
+        if (historyMediaId != null && historyMediaId != item.mediaId) {
+            playbackHistoryReporter.recordEnd(
+                historyMediaId!!,
+                elapsedMs = listenedTimeTracker.elapsedMs(SystemClock.elapsedRealtime()),
+            )
+        }
+        historySongId = item.mediaId.toLongOrNull()
+        historyMediaId = item.mediaId
+        listenedTimeTracker.reset(SystemClock.elapsedRealtime(), incoming.isPlaying)
+        // Incoming already sounded during the fade; re-arm the started
+        // guard so markSongActuallyPlayed runs for this occurrence even
+        // when it repeats the outgoing mediaId.
+        startedMediaId = null
+        lastKnownEntryId = entryIdOf(item, incoming.currentMediaItemIndex)
+        lastKnownMediaId = item.mediaId
+        MeloXAudioReactiveRuntime.select(item.mediaId)
+        if (item.mediaId != systemLyricsMediaId) {
+            resetSystemLyrics(item)
+        }
+        publishSystemFavoriteCustomActions()
+        applyLocalArtworkMetadata(incoming)
+        // History/stats/recent (threshold-gated), Jellyfin Started and the
+        // preview/degraded notice all hang off this call.
+        if (incoming.isPlaying || incoming.playWhenReady) {
+            markSongActuallyPlayed(incoming)
+        }
+        scheduleBackgroundAnalysis(item)
+        scheduleSmartQueueNext(item.mediaId)
+        prefetchFollowing(incoming)
+        if (MeloXPlaybackModePreferences.autoplay(this) &&
+            incoming.currentMediaItemIndex >= incoming.mediaItemCount - 1 &&
+            MeloXNetworkAvailability.isOnline(this)
+        ) {
+            ensureAutoplayRecommendations()
+        }
+        lanPlayback = buildLanPlayback(incoming)
+        lanQueue = readLanQueue(incoming)
+        MeloXLanRuntime.onPlaybackUpdated()
+        requestQueuePersist(force = true)
     }
 
     private fun applyLocalArtworkMetadata(active: ExoPlayer) {
@@ -2604,7 +3840,8 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
 
     private fun skipToNextDownloaded(active: ExoPlayer): Boolean =
         skipToNextMatching(active) { item ->
-            item.mediaId.toLongOrNull()?.let(downloadStore::contains) == true
+            // Any store / local file / fully cached, not NetEase only.
+            OfflinePlayback.isPlayableOffline(this, item)
         }
 
     /**
@@ -2643,10 +3880,321 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
         if (unavailableSkipStreak >= active.mediaItemCount.coerceAtLeast(1)) {
             Log.w(TAG, "Skipped $unavailableSkipStreak unavailable items in a row; stop to avoid a loop")
             unavailableSkipStreak = 0
+            active.pause()
             return false
         }
         unavailableSkipStreak++
         return skipToNextMatching(active) { true }
+    }
+
+    private fun httpStatusOf(error: PlaybackException): Int? {
+        var cursor: Throwable? = error
+        var depth = 0
+        while (cursor != null && depth++ < 8) {
+            if (cursor is androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException) {
+                return cursor.responseCode
+            }
+            cursor = cursor.cause
+        }
+        return null
+    }
+
+    private fun invalidateCachedBytes(item: MediaItem?) {
+        val uri = item?.localConfiguration?.uri ?: return
+        runCatching {
+            // Every account/quality/config variant of this URI (v2 keys
+            // and legacy), not just the current identity's key.
+            MeloXMediaCache.invalidateForUri(this, uri.toString())
+        }.onFailure { Log.w(TAG, "Cache invalidation failed", it) }
+    }
+
+    /**
+     * Drop the resolver's cached signed URL for [item] so the re-prepare
+     * re-resolves instead of retrying the dead CDN link (403/410).
+     */
+    private fun invalidateResolvedUrl(item: MediaItem?) {
+        val uri = item?.localConfiguration?.uri ?: return
+        if (::playbackResolver.isInitialized) {
+            runCatching { playbackResolver.invalidate(uri.toString()) }
+                .onFailure { Log.w(TAG, "Resolver invalidation failed", it) }
+        }
+    }
+
+    /**
+     * Canonical playback cache key. Quality comes from the URI itself
+     * (the tier the item was queued at), never from the network-policy
+     * effective quality: switching Wi-Fi/mobile presets used to change
+     * every key and orphan the cache. [sourceIdentity] is the actual
+     * resolved source (label + actual tier), so bytes from a degraded or
+     * cross-source resolution never share the native full-track entry.
+     * Resolver-config identity is deliberately absent: the actual source
+     * already captures its effect, and config churn orphaned entries.
+     */
+    private fun cacheKeyForUri(uri: String, sourceIdentity: String? = null): String {
+        val parsed = runCatching { android.net.Uri.parse(uri) }.getOrNull()
+        val quality = parsed?.getQueryParameter("quality")
+            ?: parsed?.getQueryParameter("qualityTier")
+            ?: "default"
+        return MeloXMediaCache.buildKey(
+            uri = uri,
+            accountFingerprint = accountCacheFingerprint(),
+            quality = quality,
+            sourceIdentity = sourceIdentity,
+        ) ?: uri
+    }
+
+    /** The `a=` component of the current account's cache keys. */
+    private fun accountKeyComponent(): String =
+        cacheKeyForUri("melox://account-probe")
+            .substringAfter("|a=", "").substringBefore("|", "")
+
+    /**
+     * Stable per-account identity for cache keys: account ids (uin /
+     * userId / accountId / server+user), never raw cookie/token text.
+     * Credential refresh therefore keeps the same keys; logout or an
+     * account switch changes the fingerprint and [checkAccountFingerprintChanged]
+     * invalidates the previous account's entries. NetEase exposes no user
+     * id in its cookie, so the stable MUSIC_U value (not the rotating
+     * __csrf etc.) stands in for it. The result is hashed again by
+     * [MeloXMediaCache.buildKey] before entering any key.
+     */
+    private fun accountCacheFingerprint(): String {
+        val store = com.lladlam.melox.core.music.provider.PlaybackAccountStore
+        fun cookieValue(cookie: String, name: String): String =
+            cookie.split(';').firstNotNullOfOrNull { part ->
+                val trimmed = part.trim()
+                trimmed.takeIf { it.startsWith("$name=") }
+                    ?.substringAfter('=')?.takeIf(String::isNotBlank)
+            }.orEmpty()
+        val parts = listOf(
+            "netease:" + cookieValue(
+                runCatching { store.neteaseCookie(this) }.getOrDefault(""), "MUSIC_U",
+            ),
+            "qq:" + runCatching { store.qqSession(this).uin }.getOrDefault(""),
+            "kugou:" + runCatching { store.kugouSession(this).userId.toString() }.getOrDefault(""),
+            "kugou_lite:" + runCatching { store.kugouLiteSession(this).userId.toString() }.getOrDefault(""),
+            "kuwo:" + runCatching { store.kuwoSession(this).userId }.getOrDefault(""),
+            "bilibili:" + runCatching {
+                com.lladlam.melox.core.provider.bilibili.BilibiliSessionStore.read(this).userId
+            }.getOrDefault(""),
+            "spotify:" + runCatching {
+                com.lladlam.melox.core.provider.spotify.SpotifySessionStore.read(this).accountId
+            }.getOrDefault(""),
+            "jellyfin:" + runCatching {
+                com.lladlam.melox.core.provider.jellyfin.JellyfinSessionStore.read(this)
+                    .let { "${it.serverUrl}:${it.userId}" }
+            }.getOrDefault(""),
+            "apple:" + runCatching {
+                com.lladlam.melox.core.provider.applemusic.AppleMusicSessionStore.read(this)
+                    .let { if (it.musicUserToken.isNotBlank()) it.storefront else "" }
+            }.getOrDefault(""),
+        )
+        return parts.joinToString("|")
+    }
+
+    /**
+     * Logout / account-switch cache invalidation. Runs at service start
+     * (against the persisted previous fingerprint, covering logout while
+     * the service was dead) and on the maintenance tick (covering logout
+     * while alive). Logout code elsewhere can also call
+     * [invalidateCacheForAccount] directly with the pre-logout fingerprint.
+     */
+    private fun checkAccountFingerprintChanged() {
+        // Only the hashed a= component is persisted/compared, never the
+        // raw account identity (which contains credential-adjacent values).
+        val current = accountKeyComponent()
+        val prefs = getSharedPreferences(CACHE_ACCOUNT_PREFS, Context.MODE_PRIVATE)
+        val previous = lastAccountFingerprint
+            ?: prefs.getString(CACHE_ACCOUNT_FP_KEY, null)
+        if (previous != null && previous != current) {
+            val removed = runCatching {
+                MeloXMediaCache.invalidateForAccountComponent(this, previous)
+            }.getOrDefault(0)
+            Log.i(TAG, "Account changed; invalidated $removed cached entries")
+        }
+        if (previous != current) {
+            prefs.edit().putString(CACHE_ACCOUNT_FP_KEY, current).apply()
+        }
+        lastAccountFingerprint = current
+    }
+
+    /**
+     * Error classification so a dead CDN URL / decode failure / network blip
+     * is never a dead end: 401/403/410 drop cached bytes and re-resolve,
+     * decode errors skip, IO errors back off and retry. Returns true when
+     * handled; false falls through to the unavailable-source path.
+     */
+    /** Removes a corrupt/missing download so resolution falls back online. */
+    private fun invalidateDownloaded(item: MediaItem): Boolean {
+        var removed = false
+        val songId = item.mediaId.toLongOrNull()
+        if (songId != null && ::downloadStore.isInitialized &&
+            runCatching { downloadStore.contains(songId) }.getOrDefault(false)
+        ) {
+            runCatching { downloadStore.remove(songId) }
+            removed = true
+        }
+        val identity = PlaybackTrackIdentity.fromMediaItem(item)
+        if (identity != null && ::providerDownloadStore.isInitialized &&
+            runCatching { providerDownloadStore.isDownloaded(identity) }.getOrDefault(false)
+        ) {
+            runCatching { providerDownloadStore.remove(identity) }
+            removed = true
+        }
+        return removed
+    }
+
+    private fun isDownloadedItem(item: MediaItem): Boolean =
+        OfflinePlayback.isDownloaded(this, item) &&
+            PlaybackTrackIdentity.fromMediaItem(item)?.sourceId?.builtIn != MusicSource.Local
+
+    /**
+     * Forward skip for hard errors. Unlike the unavailable-source skip,
+     * repeat-one does not trap playback on a track that cannot decode /
+     * whose link is dead: it moves to the next occurrence (wrapping).
+     */
+    private fun skipForwardFromError(active: ExoPlayer): Boolean {
+        if (active.mediaItemCount <= 1) return false
+        if (unavailableSkipStreak >= active.mediaItemCount.coerceAtLeast(1)) {
+            unavailableSkipStreak = 0
+            active.pause()
+            return false
+        }
+        unavailableSkipStreak++
+        if (active.repeatMode == Player.REPEAT_MODE_ONE) {
+            cancelPreparedMix()
+            val target = (active.currentMediaItemIndex + 1) % active.mediaItemCount
+            active.seekToDefaultPosition(target)
+            if (active.playbackState == Player.STATE_IDLE) active.prepare()
+            if (suppressAutoplayAfterRestore) active.pause() else active.play()
+            return true
+        }
+        return skipToNextMatching(active) { true }
+    }
+
+    private fun handleClassifiedPlaybackError(active: ExoPlayer, error: PlaybackException): Boolean {
+        if (isUnavailableSourceError(error)) return false
+        // Crossfade: outgoing deck died mid-fade -> finish on incoming if healthy.
+        if (mixStartedAt > 0L && active === player) {
+            val incoming = incomingPlayer
+            if (incoming != null && incoming.playerError == null &&
+                incoming.playbackState != Player.STATE_IDLE &&
+                incoming.playbackState != Player.STATE_ENDED
+            ) {
+                Log.w(TAG, "Outgoing deck error during crossfade; completing on incoming")
+                completeAutoMix(active, incoming)
+                return true
+            }
+            // Both decks dead: cancel the mix and fall through so the
+            // outgoing deck is invalidated + re-prepared / skipped below
+            // instead of leaving two dead decks and silence.
+            cancelPreparedMix()
+            active.volume = mixBaseVolume
+            active.setPlaybackSpeed(1f)
+        }
+        val item = active.currentMediaItem ?: return false
+        val mediaId = item.mediaId
+        val entryId = entryIdOf(item, active.currentMediaItemIndex)
+        val attempts = errorAttempts[mediaId] ?: 0
+        val status = httpStatusOf(error)
+        val decodeError = error.errorCode in setOf(
+            PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
+            PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED,
+            PlaybackException.ERROR_CODE_DECODING_FAILED,
+            PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES,
+            PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
+            PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
+            PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
+            PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED,
+            PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED,
+        )
+        val ioError = error.errorCode in setOf(
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
+            PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS,
+            PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND,
+            PlaybackException.ERROR_CODE_IO_NO_PERMISSION,
+            PlaybackException.ERROR_CODE_IO_CLEARTEXT_NOT_PERMITTED,
+            PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE,
+            PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
+        )
+        val position = active.currentPosition.coerceAtLeast(0L)
+        val wasPlaying = active.playWhenReady && !suppressAutoplayAfterRestore
+        fun reprepare(atPositionMs: Long = position) {
+            active.seekTo(active.currentMediaItemIndex, atPositionMs)
+            active.prepare()
+            if (wasPlaying) active.play() else active.pause()
+        }
+        // Downloaded file missing/corrupt: drop the download and fall back
+        // to online resolution once instead of dead-ending on local bytes.
+        if ((decodeError || ioError) && isDownloadedItem(item) &&
+            MeloXNetworkAvailability.isOnline(this) && attempts < 1
+        ) {
+            errorAttempts[mediaId] = attempts + 1
+            invalidateDownloaded(item)
+            invalidateCachedBytes(item)
+            invalidateResolvedUrl(item)
+            Log.w(TAG, "Downloaded copy of $mediaId unusable; falling back online")
+            reprepare()
+            return true
+        }
+        when {
+            status != null && (status in setOf(401, 403, 404, 410, 416) || status >= 500) -> {
+                // Dead/stale signed URL (404/410), range splice against a
+                // changed resource (416), auth expiry (401/403) or server
+                // failure (5xx): invalidate resolver + cache and re-resolve
+                // once (twice for auth), then skip. Retrying the same URL
+                // verbatim was the dead end.
+                invalidateResolvedUrl(item)
+                invalidateCachedBytes(item)
+                val limit = if (status in setOf(401, 403, 410)) 2 else 1
+                if (attempts < limit) {
+                    errorAttempts[mediaId] = attempts + 1
+                    Log.w(TAG, "HTTP $status for $mediaId; invalidated, re-resolving (${attempts + 1}/$limit)")
+                    reprepare()
+                } else {
+                    errorAttempts.remove(mediaId)
+                    MeloXPlaybackNotice.show(this, "《${item.mediaMetadata.title}》链接已失效，已跳过")
+                    if (!skipForwardFromError(active)) active.pause()
+                }
+                return true
+            }
+            decodeError -> {
+                invalidateCachedBytes(item)
+                if (isDownloadedItem(item)) invalidateDownloaded(item)
+                errorAttempts.remove(mediaId)
+                MeloXPlaybackNotice.show(this, "《${item.mediaMetadata.title}》格式无法解码，已跳过")
+                // Repeat-one must not loop a decode error forever.
+                if (!skipForwardFromError(active)) active.pause()
+                return true
+            }
+            ioError -> {
+                if (!MeloXNetworkAvailability.isOnline(this)) return false
+                if (attempts < 3) {
+                    errorAttempts[mediaId] = attempts + 1
+                    val delayMs = 1_000L shl attempts
+                    Log.w(TAG, "IO error for $mediaId; retry ${attempts + 1}/3 in ${delayMs}ms")
+                    handler.postDelayed({
+                        // Validate before re-playing: same deck, same queue
+                        // occurrence, user has not paused meanwhile. A seek
+                        // meanwhile is honoured by re-preparing at the
+                        // current position, not the error position.
+                        if (player !== active) return@postDelayed
+                        if (entryIdOfCurrent(active) != entryId) return@postDelayed
+                        if (!active.playWhenReady || suppressAutoplayAfterRestore) {
+                            return@postDelayed
+                        }
+                        reprepare(active.currentPosition.coerceAtLeast(0L))
+                    }, delayMs)
+                } else {
+                    errorAttempts.remove(mediaId)
+                    active.pause()
+                    MeloXPlaybackNotice.show(this, "网络异常，播放已暂停，点播放可重试")
+                }
+                return true
+            }
+        }
+        return false
     }
 
     private fun isUnavailableSourceError(error: PlaybackException): Boolean {
@@ -2660,6 +4208,26 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
     }
 
     /**
+     * Feed the reporter a position sample (~1/s from lanStateRunnable,
+     * forced on start/pause). Without samples the threshold is only
+     * judged at track end; with them startplay + stats fire on time.
+     */
+    private fun feedReporterProgress(active: Player, force: Boolean = false) {
+        if (!::playbackHistoryReporter.isInitialized) return
+        val item = active.currentMediaItem ?: return
+        val now = SystemClock.elapsedRealtime()
+        if (!force && now - lastReporterProgressMs < 1_000L) return
+        lastReporterProgressMs = now
+        playbackHistoryReporter.onProgress(
+            mediaKey = item.mediaId,
+            positionMs = active.currentPosition.coerceAtLeast(0L),
+            durationMs = active.duration.takeIf { it != C.TIME_UNSET && it > 0L },
+            isPlaying = active.isPlaying,
+            speed = active.playbackParameters.speed,
+        )
+    }
+
+    /**
      * 这首歌**真的出声了** —— 「播过一首歌」的唯一合法落库点。
      *
      * 播放历史（网易云 weblog）与自动缓存计数都只在这里写，不再写在
@@ -2667,48 +4235,136 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
      * [startedMediaId] 做去重，暂停/恢复、单曲循环重播都不会重复记。
      */
     private fun markSongActuallyPlayed(active: Player) {
+        active.currentMediaItem?.mediaId?.let(errorAttempts::remove)
         unavailableSkipStreak = 0
         offlineErrorSkipStreak = 0
         val item = active.currentMediaItem ?: return
         if (item.mediaId == startedMediaId) return
         startedMediaId = item.mediaId
-        // 最近播放要覆盖所有渠道（网易云/本地/插件音源），所以先按 mediaId 记录，
-        // 再走只认数字 id 的网易云 weblog 与自动缓存。续播位置随记录一起写，
-        // 同步后其它设备能接着本次进度播。
-        MeloXRecentPlayStore.record(this, item, resumePositionMs = active.currentPosition)
-        // 播放统计的身份键与 WebDAV 快照对齐（Lyra stableKey），元数据随记随存，
-        // 快照里 SyncTrackStat.name/artist 等才不是空串。
-        val statsIdentity = PlaybackTrackIdentity.decode(item.mediaId)
-        val statsChannel = statsIdentity?.sourceId?.value?.lowercase()
-        val statsAudio = statsIdentity?.value?.takeIf(String::isNotBlank) ?: item.mediaId
-        val statsKey = MeloXPlaybackStatsStore.statsKeyOf(statsChannel ?: "local", statsAudio)
-        val statsMetadata = item.mediaMetadata
-        val statsExtras = statsMetadata.extras
-        MeloXPlaybackStatsStore.record(
-            this,
-            statsKey,
-            name = statsExtras?.getString(PlaybackTrackIdentity.TitleExtra)
-                ?.takeIf(String::isNotBlank)
-                ?: statsMetadata.title?.toString().orEmpty(),
-            artist = statsExtras?.getString(PlaybackTrackIdentity.ArtistExtra)
-                ?.takeIf(String::isNotBlank)
-                ?: statsMetadata.artist?.toString().orEmpty(),
-            album = statsExtras?.getString(PlaybackTrackIdentity.AlbumExtra)
-                ?.takeIf(String::isNotBlank)
-                ?: statsMetadata.albumTitle?.toString().orEmpty(),
-            coverUrl = statsExtras?.getString(PlaybackTrackIdentity.ArtworkExtra)
-                ?.takeIf(String::isNotBlank)
-                ?: statsMetadata.artworkUri?.toString().orEmpty(),
-            durationMs = statsExtras?.getLong(PlaybackTrackIdentity.DurationMsExtra, 0L) ?: 0L,
-        )
-        val id = item.mediaId.toLongOrNull()
-        if (id != null) {
-            // transition 漏设 / 顺序异常时兜住，保证 recordDuration 记到的是同一首。
-            if (historySongId != id) historySongId = id
-            playbackHistoryReporter.recordStart(id)
-            downloadStore.recordPlayback(item)
-        }
+        historyMediaId = item.mediaId
+        historySongId = item.mediaId.toLongOrNull()
+        val resumePositionMs = active.currentPosition
+        // Local stats / recent-play / auto-cache count only once the play
+        // reaches the reporter's threshold (>=30s or >=50%): a 0.1s skip
+        // must not pollute stats, history or recommendations. The
+        // callback re-arms on repeat-one loops via reporter.onRepeat.
+        playbackHistoryReporter.recordStart(
+            item,
+            // Actual position where this play really started (resume /
+            // together seek), so recent/resume never rewind to 0.
+            startPositionMs = resumePositionMs.coerceAtLeast(0L),
+            onThresholdReached = {
+            // 最近播放覆盖所有渠道；续播位置随记录一起写，同步后其它
+            // 设备能接着本次进度播。
+            // Together guard: peer-driven position/history must not land
+            // in local recent-play while a Together session is live.
+            if (!MeloXLanRuntime.togetherPositionGuardActive) {
+                MeloXRecentPlayStore.record(this, item, resumePositionMs = resumePositionMs)
+            }
+            // 播放统计的身份键与 WebDAV 快照对齐（Lyra stableKey），
+            // 元数据随记随存，SyncTrackStat.name/artist 等才不是空串。
+            val statsIdentity = PlaybackTrackIdentity.decode(item.mediaId)
+            val statsChannel = statsIdentity?.sourceId?.value?.lowercase()
+            val statsAudio = statsIdentity?.value?.takeIf(String::isNotBlank) ?: item.mediaId
+            val statsKey = MeloXPlaybackStatsStore.statsKeyOf(statsChannel ?: "local", statsAudio)
+            val statsMetadata = item.mediaMetadata
+            val statsExtras = statsMetadata.extras
+            MeloXPlaybackStatsStore.record(
+                this,
+                statsKey,
+                name = statsExtras?.getString(PlaybackTrackIdentity.TitleExtra)
+                    ?.takeIf(String::isNotBlank)
+                    ?: statsMetadata.title?.toString().orEmpty(),
+                artist = statsExtras?.getString(PlaybackTrackIdentity.ArtistExtra)
+                    ?.takeIf(String::isNotBlank)
+                    ?: statsMetadata.artist?.toString().orEmpty(),
+                album = statsExtras?.getString(PlaybackTrackIdentity.AlbumExtra)
+                    ?.takeIf(String::isNotBlank)
+                    ?: statsMetadata.albumTitle?.toString().orEmpty(),
+                coverUrl = statsExtras?.getString(PlaybackTrackIdentity.ArtworkExtra)
+                    ?.takeIf(String::isNotBlank)
+                    ?: statsMetadata.artworkUri?.toString().orEmpty(),
+                durationMs = statsExtras?.getLong(PlaybackTrackIdentity.DurationMsExtra, 0L) ?: 0L,
+            )
+            if (item.mediaId.toLongOrNull() != null) {
+                downloadStore.recordPlayback(item)
+            }
+        })
+        // Anchor the accumulator at the real start position.
+        feedReporterProgress(active, force = true)
+        surfaceResolutionNotice(item)
+        reportJellyfinPlayback(item, active.currentPosition, JellyfinReportEvent.Started)
         Log.d(TAG, "Playback actually started for mediaId=${item.mediaId}")
+    }
+
+    /**
+     * Preview / degraded / unverified-match resolutions are never silent:
+     * when the track actually starts sounding, toast the resolver's label.
+     * Unknown actual quality is surfaced via PlaybackResolutionNotice.state
+     * (player UI badge shows 未知) rather than a toast on every such track.
+     */
+    private fun surfaceResolutionNotice(item: MediaItem) {
+        val notice = PlaybackResolutionNotice.latest ?: return
+        val identity = PlaybackTrackIdentity.fromMediaItem(item) ?: return
+        if (notice.trackKey != "${identity.sourceId.value}:${identity.value}") return
+        val message = notice.message ?: return
+        val title = item.mediaMetadata.title?.toString().orEmpty()
+        MeloXPlaybackNotice.show(
+            this,
+            if (title.isBlank()) message else "《$title》$message",
+        )
+    }
+
+    private enum class JellyfinReportEvent { Started, Progress, Stopped }
+
+    /** Item id + last known position of the Jellyfin track being reported. */
+    private var jellyfinReportItemId: String? = null
+    private var jellyfinReportPositionMs = 0L
+    private var jellyfinLastProgressReportMs = 0L
+
+    /**
+     * Jellyfin playback reporting from real player callbacks (start on
+     * actual sound, throttled progress, stop on transition/end), replacing
+     * the provider's wall-clock estimate that also fired for prefetches.
+     */
+    private fun reportJellyfinPlayback(
+        item: MediaItem?,
+        positionMs: Long,
+        event: JellyfinReportEvent,
+        paused: Boolean = false,
+    ) {
+        val identity = item?.let(PlaybackTrackIdentity::fromMediaItem)
+        val itemId = identity?.takeIf { it.sourceId.builtIn == MusicSource.Jellyfin }?.value
+            ?: jellyfinReportItemId
+            ?: return
+        if (event == JellyfinReportEvent.Started) {
+            jellyfinReportItemId = itemId
+            jellyfinLastProgressReportMs = SystemClock.elapsedRealtime()
+        }
+        jellyfinReportPositionMs = positionMs.coerceAtLeast(0L)
+        val provider = ProviderPlaybackRuntime.registryOrNull()
+            ?.get(MusicSource.Jellyfin)
+            as? com.lladlam.melox.core.provider.jellyfin.JellyfinProvider
+            ?: return
+        runCatching {
+            provider.reportPlaybackEvent(
+                itemId = itemId,
+                positionMs = jellyfinReportPositionMs,
+                event = when (event) {
+                    JellyfinReportEvent.Started ->
+                        com.lladlam.melox.core.provider.jellyfin.JellyfinProvider.ReportEvent.Started
+                    JellyfinReportEvent.Progress ->
+                        com.lladlam.melox.core.provider.jellyfin.JellyfinProvider.ReportEvent.Progress
+                    JellyfinReportEvent.Stopped ->
+                        com.lladlam.melox.core.provider.jellyfin.JellyfinProvider.ReportEvent.Stopped
+                },
+                paused = paused,
+            )
+        }.onFailure { Log.w(TAG, "Jellyfin playback report failed", it) }
+        if (event == JellyfinReportEvent.Stopped) {
+            jellyfinReportItemId = null
+            jellyfinReportPositionMs = 0L
+        }
     }
 
     private fun hasPreparedMix(): Boolean = preparedMixSourceId != null || mixStartedAt > 0L
@@ -2740,6 +4396,13 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
     }
 
     private fun cancelPreparedMix(releaseStandby: Boolean = false) {
+        // Only when a mix actually exists (or a standby deck must be
+        // released): unconditional calls used to cancel mix analysis and
+        // churn the standby deck on every monitor tick / transport command.
+        if (!hasPreparedMix() &&
+            !(releaseStandby && (incomingPlayer != null || mixAnalysisJob?.isActive == true))
+        ) return
+        handler.removeCallbacks(mirrorPreparedDeckRunnable)
         synchronized(autoMixStateLock) {
             if (cancellingMix) return
             cancellingMix = true
@@ -2765,6 +4428,7 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
                 }
                 incomingPlayer?.run {
                     runCatching { removeListener(playerListener) }
+                    runCatching { removeListener(incomingListener) }
                     runCatching { pause() }
                     runCatching { stop() }
                     runCatching { clearMediaItems() }
@@ -2829,7 +4493,18 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
         // Remote sinks outlive a cancelled service scope; release them before
         // the local player disappears so their polling cannot target a dead session.
         runCatching { com.lladlam.melox.miplay.MiPlaySession.disconnect() }
-        serviceScope.launch { runCatching { com.lladlam.melox.dlna.DlnaSession.disconnect(resumeLocal = false) } }
+        // Disconnect before cancelling serviceScope, otherwise the coroutine
+        // is cancelled before it can tell the renderer to stop.
+        runCatching {
+            kotlinx.coroutines.runBlocking {
+                kotlinx.coroutines.withTimeoutOrNull(1_500L) {
+                    com.lladlam.melox.dlna.DlnaSession.disconnect(resumeLocal = false)
+                }
+            }
+        }
+        runCatching { if (wifiLock?.isHeld == true) wifiLock?.release() }
+        wifiLock = null
+        getSystemService(NotificationManager::class.java).cancel(ANALYSIS_NOTIFICATION_ID)
         MeloXLanRuntime.detach(this)
         handler.removeCallbacks(lanStateRunnable)
         lanCastReceiver?.stop()
@@ -2837,8 +4512,13 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
         com.lladlam.melox.core.autosync.AutoSyncPlaybackBridge.audioResolver = null
         com.lladlam.melox.core.autosync.AutoSyncPlaybackBridge.isCurrentTrack = { false }
         persistQueueIfEnabled(immediate = true)
-        historySongId?.let { playbackHistoryReporter.recordDuration(it, elapsedMs = listenedTimeTracker.elapsedMs(SystemClock.elapsedRealtime())) }
+        historyMediaId?.let {
+            playbackHistoryReporter.recordEnd(
+                it, elapsedMs = listenedTimeTracker.elapsedMs(SystemClock.elapsedRealtime()),
+            )
+        }
         historySongId = null
+        historyMediaId = null
         playbackHistoryReporter.close()
         handler.removeCallbacks(modeMonitor)
         handler.removeCallbacks(queuePersistRunnable)
@@ -2847,8 +4527,11 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
         backgroundAnalysisJob?.cancel()
         smartQueueJob?.cancel()
         prefetchJob?.cancel()
+        runCatching { mediaPrefetcher.cancel() }
+        runCatching { MeloXAudioAnalysisRuntime.cancel() }
         systemLyricsJob?.cancel()
         VivoAtomicIslandBridge.clear(this)
+        runCatching { lyricsNotificationArtwork.shutdown() }
         getSystemService(NotificationManager::class.java).cancel(LYRICS_NOTIFICATION_ID)
         serviceScope.cancel()
         cancelPreparedMix(releaseStandby = true)
@@ -2873,9 +4556,42 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
         super.onTaskRemoved(rootIntent)
     }
 
+    private fun savePreTogetherQueue(active: ExoPlayer) {
+        if (togetherActive || savedPreTogetherQueue != null) return
+        if (active.mediaItemCount == 0) return
+        savedPreTogetherQueue = Triple(
+            (0 until active.mediaItemCount).map(active::getMediaItemAt),
+            active.currentMediaItemIndex.coerceAtLeast(0),
+            active.currentPosition.coerceAtLeast(0L),
+        )
+        savedPreTogetherRepeatMode = active.repeatMode
+    }
+
+    private fun restorePreTogetherQueue(active: ExoPlayer) {
+        val saved = savedPreTogetherQueue ?: return
+        savedPreTogetherQueue = null
+        if (saved.first.isEmpty()) return
+        active.setMediaItems(saved.first, saved.second.coerceIn(0, saved.first.lastIndex), saved.third)
+        active.repeatMode = savedPreTogetherRepeatMode
+        active.prepare()
+        active.pause()
+    }
+
     private fun persistQueueIfEnabled(immediate: Boolean = false) {
-        if (!MeloXSettingsPreferences.boolean(this, "playback_save_queue", true)) return
+        // Never persist a together/relay queue: its URIs embed peer tokens.
+        // The LAN guard also covers hosting Together, where the local
+        // togetherActive flag (guest takeover) is not set.
+        if (togetherActive || MeloXLanRuntime.togetherPositionGuardActive) return
+        if (!MeloXSettingsPreferences.boolean(this, "playback_save_queue", true)) {
+            // Turning save-queue off clears the archive instead of reviving
+            // an ancient queue when re-enabled.
+            runCatching { MeloXPlaybackQueueStore.clear(this) }
+            return
+        }
+        // System-lyrics title must not be persisted as the track title.
+        player?.let(::restoreSystemLyricsMetadata)
         player?.let { MeloXPlaybackQueueStore.save(this, it, flush = immediate) }
+        runCatching { MeloXSmartQueueBuilder.saveState(this) }
     }
 
     /**
@@ -2902,16 +4618,29 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
         }
     }
 
+    private val queuePersistDebounce = Runnable { persistQueueIfEnabled(immediate = false) }
     private fun requestQueuePersist(force: Boolean) {
+        if (togetherActive || MeloXLanRuntime.togetherPositionGuardActive ||
+            updatingSystemLyricsMetadata
+        ) return
         val active = player ?: return
         if (active.mediaItemCount == 0) return
+        // Metadata-only edits (lyrics line, favorite, artwork, duration)
+        // keep the structural signature: no persist churn.
+        val signature = queueSignature(active, includeIndex = true)
+        if (signature == lastPersistedQueueSignature) return
+        lastPersistedQueueSignature = signature
         val now = SystemClock.elapsedRealtime()
         if (!force && now - lastQueuePersistElapsedMs < QUEUE_PERSIST_INTERVAL_MS) return
         lastQueuePersistElapsedMs = now
-        handler.post { persistQueueIfEnabled(immediate = false) }
+        // Coalesce bursts (smart-queue moves, transitions) into one write.
+        handler.removeCallbacks(queuePersistDebounce)
+        handler.postDelayed(queuePersistDebounce, if (force) 300L else 0L)
     }
 
     private fun persistQueuePositionIfEnabled(active: ExoPlayer) {
+        // Together position/index must never land in the local archive.
+        if (togetherActive || MeloXLanRuntime.togetherPositionGuardActive) return
         if (!MeloXSettingsPreferences.boolean(this, "playback_save_queue", true)) return
         if (active.mediaItemCount == 0) return
         MeloXPlaybackQueueStore.savePosition(
@@ -2923,15 +4652,45 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
 
     private fun restorePersistedQueue(active: ExoPlayer) {
         if (!MeloXSettingsPreferences.boolean(this, "playback_save_queue", true)) return
-        val saved = MeloXPlaybackQueueStore.read(this) ?: return
         if (active.mediaItemCount > 0) return
-        // 先置位再塞队列：setMediaItems 触发的 transition/错误跳歌都不得自发起播。
-        // 队列里没有保存「进程被杀时是否在播」状态，一律恢复为暂停。
+        // Suppress prefetch/analysis/smart/autoplay from the moment restore
+        // starts until the first user play; the archive read + JSON parse
+        // run off the main thread so cold start never blocks on it.
         suppressAutoplayAfterRestore = true
-        active.setMediaItems(saved.items, saved.index, saved.positionMs)
-        active.prepare()
-        active.pause()
-        Log.i(TAG, "Restored persisted playback queue: ${saved.items.size} items, index=${saved.index}")
+        serviceScope.launch {
+            val saved = withContext(Dispatchers.IO) {
+                runCatching { MeloXPlaybackQueueStore.read(this@MeloXPlaybackService) }
+                    .getOrNull()
+            } ?: run {
+                suppressAutoplayAfterRestore = false
+                return@launch
+            }
+            if (player !== active || active.mediaItemCount > 0) {
+                // User already started something else; restore stands down.
+                suppressAutoplayAfterRestore = false
+                return@launch
+            }
+            MeloXPlaybackModeRuntime.heartModeActive = saved.heartMode
+            if (MeloXPlaybackModePreferences.smartQueue(this@MeloXPlaybackService) &&
+                MeloXPlaybackModePreferences.autoMix(this@MeloXPlaybackService)
+            ) {
+                if (!MeloXSmartQueueBuilder.restoreState(
+                        this@MeloXPlaybackService, saved.items, saved.index,
+                    )
+                ) {
+                    MeloXSmartQueueBuilder.restoreFromQueue(saved.items, saved.index)
+                }
+            } else {
+                MeloXSmartQueueBuilder.restoreFromQueue(saved.items, saved.index)
+            }
+            active.setMediaItems(saved.items, saved.index, saved.positionMs)
+            // No prepare: cold start must not hit the network or skip-toast
+            // through an unplayable restored track before the user presses
+            // play. Transition side effects stay suppressed via
+            // suppressAutoplayAfterRestore until that first play.
+            active.pause()
+            Log.i(TAG, "Restored persisted playback queue: ${saved.items.size} items, index=${saved.index}")
+        }
     }
 
     /**
@@ -2947,25 +4706,25 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
     private fun publishSystemFavoriteCustomActions() {
         runCatching {
             val session = mediaSession ?: return
+            val favorite = player?.currentMediaItem?.mediaMetadata?.extras
+                ?.getBoolean(PlaybackTrackIdentity.IsFavoriteExtra, false) == true
+            val starIcon = if (favorite) {
+                android.R.drawable.btn_star_big_on
+            } else {
+                android.R.drawable.btn_star_big_off
+            }
             val buttons = listOf(
                 CommandButton.Builder()
                     .setSessionCommand(SessionCommand(ACTION_CUSTOM_FAVORITE, Bundle()))
                     .setDisplayName("收藏")
-                    .setIconResId(android.R.drawable.ic_menu_gallery)
+                    .setIconResId(starIcon)
                     .build(),
                 CommandButton.Builder()
                     .setSessionCommand(SessionCommand(ACTION_CUSTOM_GPM_FAVORITE, Bundle()))
                     .setDisplayName("收藏")
-                    .setIconResId(android.R.drawable.ic_menu_gallery)
+                    .setIconResId(starIcon)
                     .build(),
-                // HyperOS 4 may only surface shuffle/repeat from the slot-based
-                // custom layout. These are standard player commands, so the
-                // session executes them without a custom handler.
-                CommandButton.Builder()
-                    .setPlayerCommand(Player.COMMAND_SET_SHUFFLE_MODE)
-                    .setDisplayName("随机播放")
-                    .setIconResId(android.R.drawable.ic_menu_sort_by_size)
-                    .build(),
+                // No shuffle button: explicit timeline owns shuffle order.
                 CommandButton.Builder()
                     .setPlayerCommand(Player.COMMAND_SET_REPEAT_MODE)
                     .setDisplayName("循环模式")
@@ -3110,9 +4869,49 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
      *    because external controllers generally can't display a rich error,
      *    and we want to avoid a confusing failure toast from system UI.
      */
+    /**
+     * Applies a favorite-state extra to the exact queue occurrence the
+     * toggle started on. Async toggles must never replace whatever track
+     * happens to be current when they finish with the stale item.
+     */
+    private fun applyFavoriteExtra(
+        active: ExoPlayer,
+        entryId: String,
+        mediaId: String,
+        favorite: Boolean,
+    ): Boolean {
+        if (player !== active) return false
+        val currentIndex = active.currentMediaItemIndex
+        val index = when {
+            currentIndex in 0 until active.mediaItemCount &&
+                entryIdOf(active.getMediaItemAt(currentIndex), currentIndex) == entryId ->
+                currentIndex
+            else -> (0 until active.mediaItemCount).firstOrNull { candidate ->
+                entryIdOf(active.getMediaItemAt(candidate), candidate) == entryId
+            } ?: return false
+        }
+        val current = active.getMediaItemAt(index)
+        if (current.mediaId != mediaId) return false
+        val extras = Bundle(current.mediaMetadata.extras).apply {
+            putBoolean(PlaybackTrackIdentity.IsFavoriteExtra, favorite)
+        }
+        return runCatching {
+            active.replaceMediaItem(
+                index,
+                current.buildUpon()
+                    .setMediaMetadata(current.mediaMetadata.buildUpon().setExtras(extras).build())
+                    .build(),
+            )
+            publishSystemFavoriteCustomActions()
+            true
+        }.getOrDefault(false)
+    }
+
     private suspend fun handleSystemFavoriteToggle(outcome: (String) -> Unit = {}) {
         val active = player ?: return outcome("no player")
         val item = active.currentMediaItem ?: return outcome("no current item")
+        val toggleEntryId = entryIdOf(item, active.currentMediaItemIndex)
+        val toggleMediaId = item.mediaId
         if (MeloXUnifiedFavorites.enabled(this)) {
             val identity = PlaybackTrackIdentity.fromMediaItem(item)
                 ?: item.mediaId.toLongOrNull()?.takeIf { it > 0L }
@@ -3120,17 +4919,7 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
                 ?: return outcome("unresolvable identity")
             val track = buildMusicTrackFromMediaItem(item, identity)
             val targetFavorite = MeloXUnifiedFavorites.toggle(this, track)
-            runCatching {
-                val extras = Bundle(item.mediaMetadata.extras).apply {
-                    putBoolean(PlaybackTrackIdentity.IsFavoriteExtra, targetFavorite)
-                }
-                active.replaceMediaItem(
-                    active.currentMediaItemIndex,
-                    item.buildUpon()
-                        .setMediaMetadata(item.mediaMetadata.buildUpon().setExtras(extras).build())
-                        .build(),
-                )
-            }
+            applyFavoriteExtra(active, toggleEntryId, toggleMediaId, targetFavorite)
             Log.i(TAG, "System favorite toggled in MeloX favorites -> $targetFavorite")
             outcome("favorited=$targetFavorite")
             return
@@ -3160,6 +4949,7 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
                         .setSongLiked(songId, targetFavorite)
                 }
             }.onSuccess {
+                applyFavoriteExtra(active, toggleEntryId, toggleMediaId, targetFavorite)
                 Log.i(TAG, "System favorite toggled for NetEase song $songId -> $targetFavorite")
                 outcome("favorited=$targetFavorite")
             }.onFailure { error ->
@@ -3185,17 +4975,7 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
         runCatching {
             favoriteCapability.setFavorite(actionTrack, targetFavorite)
         }.onSuccess {
-            val updatedExtras = Bundle(currentExtras).apply {
-                putBoolean(PlaybackTrackIdentity.IsFavoriteExtra, targetFavorite)
-            }
-            val updatedItem = item.buildUpon()
-                .setMediaMetadata(item.mediaMetadata.buildUpon().setExtras(updatedExtras).build())
-                .build()
-            runCatching {
-                active.replaceMediaItem(active.currentMediaItemIndex, updatedItem)
-            }.onFailure { metaError ->
-                Log.w(TAG, "Failed to refresh MediaItem extras after favorite toggle", metaError)
-            }
+            applyFavoriteExtra(active, toggleEntryId, toggleMediaId, targetFavorite)
             Log.i(TAG, "System favorite toggled for ${identity.sourceId.displayName}:${identity.value} -> $targetFavorite")
             outcome("favorited=${targetFavorite}")
         }.onFailure { error ->
@@ -3275,6 +5055,33 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
          * (PendingIntent extras are not exposed to them) or guess it.
          */
         internal val internalActionToken: String by lazy { java.util.UUID.randomUUID().toString() }
+
+        /**
+         * Bumped when a local playQueue takes over the timeline. The
+         * service observes it to end together ownership; the together
+         * snapshot is invalidated immediately here so a later stopTogether
+         * cannot resurrect the pre-together queue over the local one.
+         */
+        @Volatile
+        internal var localTakeoverGeneration: Long = 0L
+            private set
+
+        fun onLocalPlayQueue(context: Context) {
+            runCatching { MeloXPlaybackQueueStore.clearTogetherSnapshot(context) }
+            localTakeoverGeneration++
+        }
+
+        /**
+         * Logout hook for account code: invalidate cached bytes stored
+         * under [accountFingerprint] (the pre-logout value of the stable
+         * account identity). The service also detects the change itself
+         * at start/maintenance, so this is belt-and-braces for immediate
+         * invalidation at logout time.
+         */
+        fun invalidateCacheForAccount(context: Context, accountFingerprint: String?): Int =
+            runCatching {
+                MeloXMediaCache.invalidateForAccount(context, accountFingerprint)
+            }.getOrDefault(0)
         const val TAG = "MeloXPlayback"
         // Well-known custom action ids used by system music controllers.
         // android.media.action.FAVORITE is the AOSP convention; com.google
@@ -3311,6 +5118,12 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
         const val LYRICS_NOTIFICATION_ID = 1702
         const val ANALYSIS_NOTIFICATION_CHANNEL = "melox_analysis"
         const val ANALYSIS_NOTIFICATION_ID = 1004
+        const val PREFETCH_MIN_BUFFERED_AHEAD_MS = 15_000L
+        const val WATCHDOG_RESOLVING_BUDGET_MS = 45_000L
+        const val WATCHDOG_STUCK_BUDGET_MS = 15_000L
+        const val WATCHDOG_MAX_ATTEMPTS = 2
+        const val CACHE_ACCOUNT_PREFS = "melox_cache_account"
+        const val CACHE_ACCOUNT_FP_KEY = "account_fingerprint"
     }
 }
 

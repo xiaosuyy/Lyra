@@ -5,6 +5,8 @@ import com.lladlam.melox.core.account.NeteaseSessionStore
 import com.lladlam.melox.core.lyrics.LyricsDocument
 import com.lladlam.melox.core.lyrics.NeteaseLyricParser
 import com.lladlam.melox.core.lyrics.withoutPlaceholderLyrics
+import com.lladlam.melox.core.lyrics.MAX_LYRIC_RESPONSE_BYTES
+import com.lladlam.melox.core.lyrics.readLyricText
 import com.lladlam.melox.core.lyrics.LrcLyricsParser
 import com.lladlam.melox.core.lyrics.LyricSource
 import com.lladlam.melox.core.model.SearchSong
@@ -213,6 +215,7 @@ class NeteaseSearchClient(
                         .put("yv", 0)
                         .put("ytv", 0)
                         .put("yrv", 0),
+                    maxResponseBytes = MAX_LYRIC_RESPONSE_BYTES,
                 ),
             ).withoutPlaceholderLyrics()
         } catch (error: CancellationException) {
@@ -242,7 +245,7 @@ class NeteaseSearchClient(
                 .build()
             httpClient.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) throw IOException("网易云公开歌词请求失败：HTTP ${response.code}")
-                val body = JSONObject(response.body.string())
+                val body = JSONObject(response.body.readLyricText())
                 if (body.optInt("code") != 200) throw IOException("网易云公开歌词错误码 ${body.optInt("code")}")
                 parseLyrics(body).withoutPlaceholderLyrics()
             }
@@ -336,6 +339,7 @@ class NeteaseSearchClient(
         data: JSONObject,
         authenticated: Boolean? = null,
         cookieHeaderOverride: String? = null,
+        maxResponseBytes: Int? = null,
     ): JSONObject {
         val timestampMillis = System.currentTimeMillis()
         val cookieHeader = cookieHeaderOverride ?: cookieProvider()
@@ -392,7 +396,13 @@ class NeteaseSearchClient(
             .build()
 
         httpClient.newCall(request).execute().use { response ->
-            val body = response.body.string()
+            // Lyric responses are hard-capped while streaming; other eapi
+            // payloads (search/account) keep the plain read.
+            val body = if (maxResponseBytes != null) {
+                response.body.readLyricText(maxResponseBytes)
+            } else {
+                response.body.string()
+            }
             if (!response.isSuccessful) {
                 throw IOException("网易云请求失败：HTTP ${response.code}")
             }

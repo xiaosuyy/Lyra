@@ -24,6 +24,10 @@ class LocalMusicRepository(context: Context) {
     )
 
     companion object {
+        const val DEFAULT_SCAN_GUIDANCE =
+            "本地音乐权限可能已失效：请在系统设置中重新允许 Lyra 访问音频/文件，" +
+                "或重新选择本地音乐文件夹后再扫描。曲库记录已保留，不会丢失收藏。"
+
         /**
          * 进程级共享锁：仓库实例在十余处新建（UI remember、扫描器、下载导出…），
          * 实例锁挡不住跨实例的读整串→改→写整串互相覆盖。所有公开方法统一
@@ -53,8 +57,19 @@ class LocalMusicRepository(context: Context) {
         synchronized(SharedLock) {
             val existing = tracks()
             val oldByKey = existing.associateBy { it.fileKey }
+            // Same file seen through another channel (MediaStore vs SAF vs
+            // download export) gets a different fileKey; match enrichment by
+            // logical identity so favorites/recognition are not lost. Only
+            // unambiguous matches count: same-name different files (or CUE
+            // windows) must not inherit each other's enrichment.
+            val oldByLogical = existing
+                .filter { it.sizeBytes > 0L }
+                .groupBy { logicalFileKey(it) }
+                .filterValues { it.size == 1 }
+                .mapValues { it.value.single() }
             val incoming = value.distinctBy(LocalTrackRecord::fileKey).map { track ->
                 val old = oldByKey[track.fileKey]
+                    ?: track.takeIf { it.sizeBytes > 0L }?.let { oldByLogical[logicalFileKey(it)] }
                 if (!mergeWithExisting || old == null) {
                     track
                 } else {
@@ -67,6 +82,10 @@ class LocalMusicRepository(context: Context) {
                         recognizedAlbum = track.recognizedAlbum ?: old.recognizedAlbum,
                         recognizedArtworkUrl = track.recognizedArtworkUrl ?: old.recognizedArtworkUrl,
                         cachedLyrics = track.cachedLyrics ?: old.cachedLyrics,
+                        bitrateBps = track.bitrateBps ?: old.bitrateBps,
+                        sampleRateHz = track.sampleRateHz ?: old.sampleRateHz,
+                        codec = track.codec ?: old.codec,
+                        folderArtworkUri = track.folderArtworkUri ?: old.folderArtworkUri,
                     )
                 }
             }
@@ -81,6 +100,16 @@ class LocalMusicRepository(context: Context) {
             preferences.edit().putString("tracks", array.toString()).apply()
         }
     }
+
+    private fun logicalFileKey(record: LocalTrackRecord): String = listOf(
+        record.displayName.trim().lowercase(),
+        record.sizeBytes.toString(),
+        (record.durationMs / 1000L).toString(),
+        record.title.trim().lowercase(),
+        record.artist.trim().lowercase(),
+        record.album.trim().lowercase(),
+        record.cueStartMs?.toString().orEmpty(),
+    ).joinToString("|")
 
     fun track(fileKey: String): LocalTrackRecord? = synchronized(SharedLock) {
         tracks().firstOrNull { it.fileKey == fileKey }
@@ -174,6 +203,9 @@ class LocalMusicRepository(context: Context) {
             val current = tracks().firstOrNull { it.fileKey == fileKey } ?: return false
             replaceTracks(tracks().map {
                 if (it.fileKey != fileKey) it else it.copy(
+                    // Re-recognition to a different song must not keep the
+                    // previous song's cached lyrics forever.
+                    cachedLyrics = if (it.recognizedNeteaseId == song.id) it.cachedLyrics else null,
                     recognizedNeteaseId = song.id,
                     recognizedTitle = song.name,
                     recognizedArtist = song.artists,
@@ -244,14 +276,112 @@ class LocalMusicRepository(context: Context) {
         preferences.edit().putString("deleted_playlists", value.toString()).apply()
     }
 
-    fun savePlaylist(playlist: LocalPlaylist) {
+    /**
+     * 保存歌单。已删除（有墓碑）且当前不存在的歌单拒绝保存：删除后迟到的
+     * 旧快照保存（重命名/删歌/重排的在飞写）不能把歌单复活、更不能清墓碑。
+     * 新建歌单用新 id，不受影响；显式恢复走 [restorePlaylist]。
+     * 返回是否真的写入。
+     */
+    fun savePlaylist(playlist: LocalPlaylist): Boolean {
         synchronized(SharedLock) {
-            val tombstones = playlistTombstones()
-            if (playlist.id in tombstones) writePlaylistTombstones(tombstones - playlist.id)
-            val updated = playlists().filterNot { it.id == playlist.id } + playlist
+            val current = playlists()
+            if (playlist.id in playlistTombstones() &&
+                current.none { it.id == playlist.id }
+            ) {
+                return false
+            }
+            // Edit in place: renaming/adding a track must not move the
+            // playlist to the end of the list.
+            val index = current.indexOfFirst { it.id == playlist.id }
+            val updated = if (index >= 0) {
+                current.toMutableList().also { it[index] = playlist }
+            } else {
+                current + playlist
+            }
             val array = JSONArray()
             updated.forEach { value -> array.put(encodePlaylist(value)) }
             preferences.edit().putString("playlists", array.toString()).apply()
+            return true
+        }
+    }
+
+    /**
+     * 显式恢复一个已删除歌单（用户主动恢复/导入）：清墓碑后保存。
+     * 普通保存路径不许走这里，迟到的旧快照更不许。
+     */
+    fun restorePlaylist(playlist: LocalPlaylist): Boolean {
+        synchronized(SharedLock) {
+            val tombstones = playlistTombstones()
+            if (playlist.id in tombstones) {
+                writePlaylistTombstones(tombstones - playlist.id)
+            }
+            return savePlaylist(playlist)
+        }
+    }
+
+    /**
+     * Add a track to an existing playlist. Returns false (cleanly, without
+     * resurrecting a partial playlist) when the playlist does not exist or
+     * was deleted. Re-adding refreshes the snapshot and addedAt.
+     */
+    fun addTrackToPlaylist(
+        playlistId: String,
+        track: com.lladlam.melox.core.music.model.MusicTrack,
+    ): Boolean = synchronized(SharedLock) {
+        if (playlistId in playlistTombstones()) return@synchronized false
+        val current = playlists().firstOrNull { it.id == playlistId }
+            ?: return@synchronized false
+        val trackKey = localPlaylistTrackKey(track.id)
+        val bareSnapshotKeys = current.trackSnapshots
+            .filterValues { it.id == track.id }
+            .keys
+        savePlaylist(
+            current.copy(
+                trackKeys = current.trackKeys.filterNot {
+                    localPlaylistKeyMatches(it, track.id) || it in bareSnapshotKeys
+                } + trackKey,
+                trackAddedAt = current.trackAddedAt.filterKeys {
+                    !localPlaylistKeyMatches(it, track.id) && it !in bareSnapshotKeys
+                } + (trackKey to System.currentTimeMillis()),
+                trackSnapshots = current.trackSnapshots.filterKeys {
+                    !localPlaylistKeyMatches(it, track.id) && it !in bareSnapshotKeys
+                } + (trackKey to track),
+            ),
+        )
+        clearPlaylistSongTombstone(playlistId, trackKey)
+        true
+    }
+
+    /**
+     * Reorder to [orderedKeys]; unknown keys are ignored (never inserted as
+     * ghost tracks) and existing keys missing from the list keep their
+     * relative order at the end.
+     */
+    fun reorderPlaylist(playlistId: String, orderedKeys: List<String>): Boolean =
+        synchronized(SharedLock) {
+            val current = playlists().firstOrNull { it.id == playlistId }
+                ?: return@synchronized false
+            val existing = current.trackKeys.toSet()
+            val reordered = orderedKeys.filter { it in existing }.distinct() +
+                current.trackKeys.filter { it !in orderedKeys.toSet() }
+            savePlaylist(current.copy(trackKeys = reordered))
+            true
+        }
+
+    /** Tracks that actually resolve (local record or snapshot), for counts. */
+    fun resolvableTrackCount(playlist: LocalPlaylist): Int = synchronized(SharedLock) {
+        val localKeys = tracks().mapTo(HashSet()) { it.fileKey }
+        playlist.trackKeys.count { key ->
+            val parsed = parseLocalPlaylistTrackKey(key)
+            when {
+                playlist.trackSnapshots[key] != null -> true
+                parsed == null -> key in localKeys
+                parsed.sourceId.builtIn ==
+                    com.lladlam.melox.core.music.model.MusicSource.Local ->
+                    parsed.value in localKeys
+                else -> playlist.trackSnapshots[parsed.value]
+                    ?.let { it.id == parsed } == true
+            }
         }
     }
 
@@ -282,6 +412,41 @@ class LocalMusicRepository(context: Context) {
             val array = JSONArray()
             playlists().filterNot { it.id == id }.forEach { value -> array.put(encodePlaylist(value)) }
             preferences.edit().putString("playlists", array.toString()).apply()
+        }
+    }
+
+    /**
+     * Permission-loss recovery state: set when a scan fails (MediaStore
+     * permission revoked / SAF tree unreadable) so the UI can show guidance
+     * instead of an silently empty library; cleared by the next good scan.
+     */
+    data class ScanGuidance(val failedAtMs: Long, val message: String)
+
+    fun scanGuidance(): ScanGuidance? = synchronized(SharedLock) {
+        val at = preferences.getLong("scan_failed_at", 0L)
+        if (at <= 0L) {
+            null
+        } else {
+            ScanGuidance(
+                at,
+                preferences.getString("scan_failed_message", null)
+                    ?: DEFAULT_SCAN_GUIDANCE,
+            )
+        }
+    }
+
+    fun recordScanFailure(message: String = DEFAULT_SCAN_GUIDANCE) {
+        synchronized(SharedLock) {
+            preferences.edit()
+                .putLong("scan_failed_at", System.currentTimeMillis())
+                .putString("scan_failed_message", message)
+                .apply()
+        }
+    }
+
+    fun clearScanFailure() {
+        synchronized(SharedLock) {
+            preferences.edit().remove("scan_failed_at").remove("scan_failed_message").apply()
         }
     }
 
@@ -320,16 +485,17 @@ class LocalMusicRepository(context: Context) {
             backupCorruptValue(key, raw)
             return emptyList()
         }
-        return buildList { for (index in 0 until array.length()) add(array.opt(index)) }
+        val entries = buildList { for (index in 0 until array.length()) add(array.opt(index)) }
+        // Entry-level corruption: array parses but some entries are not
+        // objects; back the raw payload up before a later save drops them.
+        if (entries.any { it !is JSONObject }) backupCorruptValue(key, raw)
+        return entries
     }
 
     private fun backupCorruptValue(key: String, raw: String) {
         if (raw.isBlank()) return
-        val backupKey = "$key.corrupt_backup"
-        val existing = preferences.getString(backupKey, null)
-        if (existing == null) {
-            preferences.edit().putString(backupKey, raw).apply()
-        }
+        // Always keep the latest corrupt payload, not only the first.
+        preferences.edit().putString("$key.corrupt_backup", raw).apply()
     }
 
     private fun readTombstoneMap(key: String): Map<String, Long> {
@@ -361,6 +527,12 @@ class LocalMusicRepository(context: Context) {
         .put("recognizedAlbum", track.recognizedAlbum)
         .put("recognizedArtworkUrl", track.recognizedArtworkUrl)
         .put("cachedLyrics", track.cachedLyrics?.let(LocalLyricsCodec::encodeLyrics))
+        .put("bitrateBps", track.bitrateBps)
+        .put("sampleRateHz", track.sampleRateHz)
+        .put("codec", track.codec)
+        .put("folderArtworkUri", track.folderArtworkUri)
+        .put("cueStartMs", track.cueStartMs)
+        .put("cueEndMs", track.cueEndMs)
 
     private fun decodeTrack(value: Any): LocalTrackRecord? {
         val item = value as? JSONObject ?: return null
@@ -385,6 +557,12 @@ class LocalMusicRepository(context: Context) {
             recognizedAlbum = item.optJsonString("recognizedAlbum"),
             recognizedArtworkUrl = item.optJsonString("recognizedArtworkUrl"),
             cachedLyrics = item.optJSONObject("cachedLyrics")?.let(LocalLyricsCodec::decodeLyrics),
+            bitrateBps = item.optInt("bitrateBps", 0).takeIf { it > 0 },
+            sampleRateHz = item.optInt("sampleRateHz", 0).takeIf { it > 0 },
+            codec = item.optJsonString("codec"),
+            folderArtworkUri = item.optJsonString("folderArtworkUri"),
+            cueStartMs = item.optLong("cueStartMs", -1L).takeIf { it >= 0L },
+            cueEndMs = item.optLong("cueEndMs", -1L).takeIf { it > 0L },
         )
     }
 

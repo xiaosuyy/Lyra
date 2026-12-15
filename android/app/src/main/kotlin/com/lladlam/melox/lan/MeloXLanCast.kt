@@ -133,49 +133,166 @@ internal class MeloXCastAudioProcessor(private val tapAudio: Boolean = true) : B
 
 internal class MeloXLanCastReceiver(
     private val scope: CoroutineScope,
+    /**
+     * Surfaced to the owner/UI: "cast_bad_token",
+     * "cast_receiver_error:…", "cast_receiver_stopped". Defaults to the
+     * LAN runtime registry so the server monitor can report receiver
+     * death to the sender and resume local playback even when the
+     * constructing host passes no callback.
+     */
+    private val onEvent: (String) -> Unit = { event ->
+        MeloXLanRuntime.onCastReceiverEvent(event)
+    },
 ) {
     private var serverSocket: ServerSocket? = null
     private var job: Job? = null
     @Volatile private var clientSocket: Socket? = null
     @Volatile private var audioTrack: AudioTrack? = null
+    @Volatile var lastError: String? = null
+        private set
+    val isActive: Boolean get() = serverSocket != null && !serverSocket!!.isClosed
 
     fun start(format: MeloXLanCastFormat): MeloXLanCastHandshake? {
         stop()
-        if (format.codec != "pcm_s16le") return null
-        val token = java.security.SecureRandom().let { random ->
-            ByteArray(16).also(random::nextBytes).joinToString("") { "%02x".format(it) }
+        lastError = null
+        if (format.codec != "pcm_s16le") {
+            lastError = "unsupported_codec"
+            onEvent("cast_receiver_error:unsupported_codec")
+            return null
         }
-        val preparedTrack = buildTrack(format) ?: return null
+        val token = java.security.SecureRandom().let { random ->
+            ByteArray(32).also(random::nextBytes).joinToString("") { "%02x".format(it) }
+        }
+        val preparedTrack = buildTrack(format) ?: run {
+            lastError = "audio_track_unavailable"
+            onEvent("cast_receiver_error:audio_track_unavailable")
+            return null
+        }
         val socket = runCatching { ServerSocket(0) }.getOrElse {
             preparedTrack.release()
             Log.w(TAG, "Unable to open cast receiver port", it)
+            lastError = "bind_failed"
+            onEvent("cast_receiver_error:bind_failed")
             return null
         }
         serverSocket = socket
         audioTrack = preparedTrack
         job = scope.launch(Dispatchers.IO) {
+            // Resilient accept loop: a bad-token (or silent) connection is
+            // dropped and the loop keeps waiting for the real sender, so
+            // anyone on the LAN cannot DoS the cast by connecting first.
+            val claimed = java.util.concurrent.atomic.AtomicBoolean(false)
+            val pendingAuth = java.util.concurrent.atomic.AtomicInteger(0)
+            val badAttemptsByIp = java.util.concurrent.ConcurrentHashMap<String, Int>()
+            val streamDone = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val deadlineMs = System.currentTimeMillis() + CAST_ACCEPT_WINDOW_MS
             try {
-                val client = socket.accept()
-                clientSocket = client
-                client.soTimeout = 5_000
-                val input = DataInputStream(BufferedInputStream(client.getInputStream()))
-                val presented = runCatching {
-                    val length = input.readInt()
-                    if (length !in 1..4096) return@runCatching null
-                    ByteArray(length).also(input::readFully).toString(Charsets.UTF_8)
-                }.getOrNull()
-                if (presented != token) {
-                    Log.w(TAG, "Cast audio connection rejected: bad token")
-                    client.close()
-                    return@launch
+                socket.soTimeout = 1_000
+                while (!claimed.get() && serverSocket === socket && !socket.isClosed) {
+                    if (System.currentTimeMillis() > deadlineMs) {
+                        lastError = "cast_sender_timeout"
+                        onEvent("cast_receiver_error:cast_sender_timeout")
+                        break
+                    }
+                    val client = try {
+                        socket.accept()
+                    } catch (_: java.net.SocketTimeoutException) {
+                        continue
+                    } catch (error: Exception) {
+                        if (serverSocket === socket && !socket.isClosed) {
+                            Log.w(TAG, "Cast accept failed", error)
+                        }
+                        break
+                    }
+                    val remoteIp = runCatching { client.inetAddress.hostAddress.orEmpty() }
+                        .getOrDefault("")
+                    if ((badAttemptsByIp[remoteIp] ?: 0) >= MAX_BAD_CAST_ATTEMPTS_PER_IP) {
+                        runCatching { client.close() }
+                        continue
+                    }
+                    if (pendingAuth.incrementAndGet() > MAX_PENDING_CAST_AUTH) {
+                        pendingAuth.decrementAndGet()
+                        runCatching { client.close() }
+                        continue
+                    }
+                    // Authenticate off the accept loop so a silent peer
+                    // cannot block the real sender.
+                    launch {
+                        try {
+                            client.soTimeout = 3_000
+                            val input = DataInputStream(BufferedInputStream(client.getInputStream()))
+                            val presented = runCatching {
+                                val length = input.readInt()
+                                if (length !in 1..4096) return@runCatching null
+                                ByteArray(length).also(input::readFully).toString(Charsets.UTF_8)
+                            }.getOrNull()
+                            val tokenOk = presented != null && java.security.MessageDigest.isEqual(
+                                presented.toByteArray(Charsets.UTF_8),
+                                token.toByteArray(Charsets.UTF_8),
+                            )
+                            if (!tokenOk) {
+                                badAttemptsByIp.merge(remoteIp, 1, Int::plus)
+                                Log.w(TAG, "Cast audio connection rejected: bad token")
+                                onEvent("cast_bad_token")
+                                runCatching { client.close() }
+                                return@launch
+                            }
+                            if (!claimed.compareAndSet(false, true)) {
+                                runCatching { client.close() }
+                                return@launch
+                            }
+                            clientSocket = client
+                            client.soTimeout = 0
+                            Log.i(TAG, "Cast audio connection accepted")
+                            onEvent("cast_receiver_connected")
+                            // Heartbeat back to the sender so it can tell
+                            // receiver death from a paused stream. Old
+                            // senders never read it; harmless.
+                            val heartbeat = launch(Dispatchers.IO) {
+                                runCatching {
+                                    val out = client.getOutputStream()
+                                    while (isActive && !client.isClosed) {
+                                        out.write(CAST_HEARTBEAT_BYTE)
+                                        out.flush()
+                                        kotlinx.coroutines.delay(CAST_HEARTBEAT_MS)
+                                    }
+                                }
+                            }
+                            try {
+                                client.use { receive(it, format, input) }
+                            } finally {
+                                heartbeat.cancel()
+                            }
+                        } catch (error: Exception) {
+                            if (claimed.get() && serverSocket === socket) {
+                                Log.w(TAG, "Cast receiver stream ended", error)
+                                lastError = error.message ?: "cast_stream_failed"
+                                onEvent("cast_receiver_error:${lastError}")
+                            }
+                        } finally {
+                            pendingAuth.decrementAndGet()
+                            if (claimed.get()) {
+                                // Stream over: receiver session is finished.
+                                runCatching { socket.close() }
+                                streamDone.complete(Unit)
+                            }
+                        }
+                    }
                 }
-                client.soTimeout = 0
-                Log.i(TAG, "Cast audio connection accepted: ${client.inetAddress.hostAddress}")
-                client.use { receive(it, format, input) }
+                // A claimed sender owns the stream until it ends; do not
+                // release the AudioTrack from under it.
+                if (claimed.get()) streamDone.await()
             } catch (error: Exception) {
-                if (serverSocket != null) Log.w(TAG, "Cast receiver stopped", error)
+                if (serverSocket === socket && !socket.isClosed) {
+                    Log.w(TAG, "Cast receiver stopped", error)
+                    lastError = error.message ?: "cast_receiver_failed"
+                    onEvent("cast_receiver_error:${lastError}")
+                }
             } finally {
+                if (serverSocket === socket) serverSocket = null
+                runCatching { socket.close() }
                 releaseTrack()
+                onEvent("cast_receiver_stopped")
             }
         }
         return MeloXLanCastHandshake(socket.localPort, format, token)
@@ -248,6 +365,12 @@ internal class MeloXLanCastReceiver(
         runCatching { track.stop() }
         runCatching { track.release() }
     }
+
+    private companion object {
+        const val CAST_ACCEPT_WINDOW_MS = 60_000L
+        const val MAX_PENDING_CAST_AUTH = 4
+        const val MAX_BAD_CAST_ATTEMPTS_PER_IP = 5
+    }
 }
 
 internal class MeloXLanCastSender(
@@ -275,6 +398,24 @@ internal class MeloXLanCastSender(
         socket = target
         MeloXCastAudioTap.attach(tapListener)
         MeloXCastAudioTap.setFormatListener(formatListener)
+        if (handshake.heartbeat) {
+            // Receiver-death detection independent of PCM flow: without
+            // heartbeats (or on EOF) the receiver is gone, so stop and
+            // let the runtime restore local output instead of muting
+            // forever into a dead socket.
+            scope.launch(Dispatchers.IO) {
+                try {
+                    target.soTimeout = (CAST_HEARTBEAT_MS * 4).toInt()
+                    val input = target.getInputStream()
+                    while (!stopped.get()) {
+                        if (input.read() < 0) break
+                    }
+                    if (!stopped.get()) stop("cast_receiver_lost")
+                } catch (_: Exception) {
+                    if (!stopped.get()) stop("cast_receiver_lost")
+                }
+            }
+        }
         job = scope.launch(Dispatchers.IO) {
             try {
                 val output = DataOutputStream(target.getOutputStream())
@@ -302,7 +443,7 @@ internal class MeloXLanCastSender(
                     output.writeInt(packet.size)
                     output.write(packet)
                     output.flush()
-                    if (sent == 0L) Log.i(TAG, "First cast PCM sent: ${packet.size} bytes to ${device.address}:${handshake.port}")
+                    if (sent == 0L) Log.i(TAG, "First cast PCM sent: ${packet.size} bytes")
                     sent += packet.size
                 }
             } catch (error: Exception) {
@@ -346,3 +487,6 @@ internal class MeloXLanCastSender(
         queue.clear()
     }
 }
+
+private const val CAST_HEARTBEAT_BYTE = 0x2A
+private const val CAST_HEARTBEAT_MS = 1_000L

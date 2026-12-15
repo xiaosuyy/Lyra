@@ -127,6 +127,9 @@ class KuwoPlaylistClient(
             artworkUrl = artwork,
             durationMs = firstLong(item, "duration", "song_duration").takeIf { it > 0 }?.times(1_000L),
             providerMetadata = ProviderTrackMetadata.Kuwo(mid),
+            // Same honest cap as search: playback only delivers ~128 kbps.
+            bestQuality = KUWO_MAX_TIER,
+            bestBitrate = null,
         )
     }
 

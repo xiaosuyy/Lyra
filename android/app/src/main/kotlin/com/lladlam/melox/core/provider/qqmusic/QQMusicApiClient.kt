@@ -147,7 +147,7 @@ class QQMusicApiClient(
                     .put("Size", playlistLimit.coerceIn(1, 30)),
             )
             parseRecommendedPlaylists(data, playlistLimit)
-        }.getOrDefault(emptyList())
+        }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrDefault(emptyList())
 
         val newSongs = runCatching {
             val data = postMusicu(
@@ -163,7 +163,7 @@ class QQMusicApiClient(
                     list.optJSONObject(index)?.let(::parseSearchTrack)?.let(::add)
                 }
             }
-        }.getOrDefault(emptyList())
+        }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrDefault(emptyList())
 
         val rankings = runCatching {
             val data = postMusicu(
@@ -172,7 +172,7 @@ class QQMusicApiClient(
                 param = JSONObject(),
             )
             parseRankings(data, rankingLimit)
-        }.getOrDefault(emptyList())
+        }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrDefault(emptyList())
 
         MusicHomeFeed(
             recommendedPlaylists = playlists,
@@ -653,10 +653,11 @@ class QQMusicApiClient(
     }.getOrDefault("")
 
     private fun albumArtwork(albumMid: String): String =
-        "https://y.qq.com/music/photo_new/T002R300x300M000${albumMid}.jpg?max_age=2592000"
+        "https://y.qq.com/music/photo_new/T002R800x800M000${albumMid}.jpg?max_age=2592000"
 
-    private fun secureUrl(value: String): String =
-        if (value.startsWith("http://", ignoreCase = true)) "https://${value.substringAfter("://")}" else value
+    private fun secureUrl(value: String): String = qqUpgradeArtworkUrl(
+        if (value.startsWith("http://", ignoreCase = true)) "https://${value.substringAfter("://")}" else value,
+    )
 
     private fun hash33(value: String, seed: Long = 5381L): Long {
         var hash = seed

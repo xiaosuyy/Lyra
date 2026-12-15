@@ -35,7 +35,12 @@ object MeloXLogExporter {
 
     /**
      * In-app preview: recent crash reports plus the tail of this process's
-     * logcat, truncated so a phone can show it inside a dialog without OOM.
+     * logcat. The returned text is exactly what the export flow saves, fully
+     * redacted via [MeloXLogRedactor]; the first lines state the total size
+     * so a UI that only renders the head of the string (the settings dialog
+     * historically showed the first 6,000 chars) is a clearly labelled
+     * partial preview, never a blind confirm of an unseen remainder.
+     * Callers should still render the whole text scrollably when possible.
      */
     fun previewRecentLogs(
         context: Context,
@@ -46,7 +51,7 @@ object MeloXLogExporter {
         val crashReports = runCatching {
             MeloXCrashRecorder.readRecentReports(context, limit = 3)
         }.getOrDefault("")
-        return buildString {
+        val body = MeloXLogRedactor.redact(buildString {
             appendLine("Lyra Android 日志预览")
             appendLine("应用版本：${runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }.getOrDefault("未知")}")
             appendLine("Android 版本：${deviceInfo.androidVersion}")
@@ -85,9 +90,15 @@ object MeloXLogExporter {
                 appendLine(lines.takeLast(maxLogLines).joinToString(separator = "\n"))
                 if (lines.size > maxLogLines) {
                     appendLine()
-                    appendLine("（仅显示最近 $maxLogLines 行，完整日志请用“导出全部日志”）")
+                    appendLine("（仅包含最近 $maxLogLines 行进程日志）")
                 }
             }
+        })
+        val totalLines = body.count { it == '\n' } + 1
+        return buildString {
+            appendLine("【导出内容已脱敏：以下全文共 ${body.length} 字符 / $totalLines 行（不含本说明）。")
+            appendLine("若预览界面只显示了开头部分，保存的仍是以下全文；请确认后再保存。】")
+            append(body)
         }
     }
 
@@ -98,7 +109,9 @@ object MeloXLogExporter {
     ): MeloXLogExportResult {
         val logcat = readProcessLogs()
         val packageInfo = context.packageManager.getPackageInfo(context.packageName, 0)
-        val content = buildString {
+        // Same redaction as the preview path; this entry point previously
+        // wrote crash reports + logcat verbatim.
+        val content = MeloXLogRedactor.redact(buildString {
             appendLine("Lyra Android 日志")
             appendLine("日志范围：当前 Lyra 进程可读取的全部日志")
             appendLine("导出时间：${System.currentTimeMillis()}")
@@ -156,7 +169,7 @@ object MeloXLogExporter {
             appendLine("以下为当前 Lyra 进程日志，不包含其他应用进程日志：")
             appendLine()
             append(logcat.text.ifBlank { "（当前没有可读取的应用日志）\n" })
-        }
+        })
 
         context.contentResolver.openOutputStream(uri)?.use { output ->
             output.write(content.toByteArray(Charsets.UTF_8))

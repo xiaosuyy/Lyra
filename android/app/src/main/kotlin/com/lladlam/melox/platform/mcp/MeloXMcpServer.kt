@@ -3,6 +3,7 @@ package com.lladlam.melox.platform.mcp
 import android.content.Context
 import android.util.Log
 import com.lladlam.melox.BuildConfig
+import com.lladlam.melox.core.account.SecureSessionPreferences
 import com.lladlam.melox.platform.cli.MeloCliCommands
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
@@ -32,7 +33,18 @@ private const val DEFAULT_PORT = 8765
 private const val MAX_BODY_BYTES = 1_048_576
 private const val MAX_CLIENT_WORKERS = 8
 
-/** Process-local lifecycle for the opt-in loopback MCP endpoint. */
+/**
+ * Process-local lifecycle for the opt-in loopback MCP endpoint.
+ *
+ * The bearer token is stored in encrypted preferences (see [preferences]);
+ * a legacy plaintext token is migrated in place, keeping its value so
+ * existing clients keep working until the user rotates it via [resetToken].
+ *
+ * Clients should send the token as an `Authorization: Bearer <token>` header.
+ * The `?token=` query parameter is still accepted for compatibility (and
+ * [endpoint] still embeds it), but query strings are routinely captured in
+ * client/proxy logs and shell history, so the header is preferred.
+ */
 object MeloXMcpRuntime {
     private var server: MeloXMcpServer? = null
 
@@ -40,14 +52,55 @@ object MeloXMcpRuntime {
 
     fun port(): Int = server?.port ?: DEFAULT_PORT
 
+    /** Current bearer token, generating and persisting one on first use. */
+    @Synchronized
     fun token(context: Context): String {
         val preferences = preferences(context)
         preferences.getString(KEY_TOKEN, null)?.takeIf { it.length >= 32 }?.let { return it }
-        val generated = ByteArray(24).also(SecureRandom()::nextBytes)
-            .joinToString("") { "%02x".format(it.toInt() and 0xff) }
-        preferences.edit().putString(KEY_TOKEN, generated).apply()
+        val generated = generateToken()
+        // Commit, not apply: the token is shown/copied immediately, so it must
+        // not silently change if the process dies before an async flush.
+        if (!preferences.edit().putString(KEY_TOKEN, generated).commit()) {
+            Log.w(TAG, "MCP token could not be persisted")
+        }
         return generated
     }
+
+    /**
+     * Rotates the bearer token: persists a fresh token and, if the server is
+     * running, swaps its accepted token in place so the old token stops
+     * working immediately without an app or server restart. Returns the new
+     * token (for the settings UI to copy/display); never log it.
+     */
+    @Synchronized
+    fun resetToken(context: Context): String {
+        val generated = generateToken()
+        if (!preferences(context).edit().putString(KEY_TOKEN, generated).commit()) {
+            Log.w(TAG, "Rotated MCP token could not be persisted")
+        }
+        server?.updateToken(generated)
+        return generated
+    }
+
+    /** Token masked for display, e.g. `abcd••••wxyz`; never reveals the middle. */
+    fun maskedToken(context: Context): String {
+        val token = token(context)
+        return if (token.length <= 8) "••••"
+        else token.take(4) + "••••" + token.takeLast(4)
+    }
+
+    private fun generateToken(): String =
+        ByteArray(24).also(SecureRandom()::nextBytes)
+            .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+
+    /**
+     * Loopback endpoint with the token embedded as `?token=` for clients that
+     * cannot set headers. Prefer the `Authorization: Bearer` header where the
+     * client supports it: query-string tokens may land in client logs.
+     */
+    /** Endpoint safe for display/screenshots: no token embedded. */
+    fun displayEndpoint(context: Context): String =
+        "http://127.0.0.1:${port()}/mcp"
 
     fun endpoint(context: Context): String =
         "http://127.0.0.1:${port()}/mcp?token=${token(context)}"
@@ -101,14 +154,30 @@ object MeloXMcpRuntime {
         return null
     }
 
+    /**
+     * Encrypted store for the enabled flag and token. [SecureSessionPreferences.open]
+     * migrates the legacy plaintext `melox_mcp` preferences (same keys, same
+     * token value) into `melox_mcp_encrypted_v1` and clears the plaintext copy;
+     * if the keystore is unavailable it degrades to memory and preserves the
+     * legacy file instead of losing the token.
+     */
     private fun preferences(context: Context) =
-        context.applicationContext.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
+        SecureSessionPreferences.open(context, PREFERENCES)
 }
 
 internal class MeloXMcpServer(
     private val context: Context,
-    private val token: String,
+    initialToken: String,
 ) {
+    // Volatile so a token rotation (MeloXMcpRuntime.resetToken) is visible to
+    // worker threads immediately; each request reads it once via authorized().
+    @Volatile
+    private var token: String = initialToken
+
+    /** Swaps the accepted bearer token without restarting the listener. */
+    fun updateToken(newToken: String) {
+        token = newToken
+    }
     private val running = AtomicBoolean(false)
     private val clients = ConcurrentHashMap.newKeySet<Socket>()
     private var socket: ServerSocket? = null
@@ -231,7 +300,8 @@ internal class MeloXMcpServer(
             .getOrElse { error ->
                 Log.w(TAG, "MCP JSON-RPC failure", error)
                 JSONObject().put("jsonrpc", "2.0").put("id", JSONObject.NULL)
-                    .put("error", JSONObject().put("code", -32603).put("message", error.message ?: "internal error"))
+                    // Do not echo raw exception messages (paths/class names) to clients.
+                    .put("error", JSONObject().put("code", -32603).put("message", "internal error"))
                     .toString()
             }
         if (reply == null) {
@@ -241,11 +311,16 @@ internal class MeloXMcpServer(
         }
     }
 
+    /**
+     * The `Authorization: Bearer` header is authoritative when present; the
+     * `?token=` query parameter is only a compatibility fallback for clients
+     * that cannot set headers (query tokens may be captured in client logs).
+     */
     private fun authorized(headers: Map<String, String>, queryToken: String?): Boolean {
+        val current = token
         val header = headers["authorization"].orEmpty()
-        val headerOk = constantTimeEquals(header, "Bearer $token")
-        val queryOk = queryToken != null && constantTimeEquals(queryToken, token)
-        return headerOk || queryOk
+        if (header.isNotBlank()) return constantTimeEquals(header, "Bearer $current")
+        return queryToken != null && constantTimeEquals(queryToken, current)
     }
 
     /** Constant-time comparison so a rejected token leaks no timing signal. */
@@ -369,7 +444,7 @@ internal class MeloXMcpServer(
         }
         return runCatching {
             val payload = runBlocking {
-                kotlinx.coroutines.withTimeout(15_000L) {
+                kotlinx.coroutines.withTimeout(MeloCliCommands.COMMAND_TIMEOUT_MS) {
                     MeloCliCommands.execute(context, command, args)
                 }
             }
@@ -380,7 +455,7 @@ internal class MeloXMcpServer(
                 .put("structuredContent", payload)
                 .put("isError", false)
         }.getOrElse { error ->
-            errorContent(error.message ?: error.javaClass.simpleName)
+            errorContent(MeloCliCommands.sanitizedErrorMessage(error))
         }
     }
 
@@ -509,6 +584,3 @@ internal class MeloXMcpServer(
     }
 }
 
-@Suppress("unused")
-private fun Context.mcpPreferences() =
-    applicationContext.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)

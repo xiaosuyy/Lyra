@@ -13,6 +13,8 @@ package com.lladlam.melox.ui.sonify.library
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -24,11 +26,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -46,6 +46,8 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.res.stringResource
+import com.lladlam.melox.R
 import com.lladlam.melox.core.model.SearchSong
 import com.lladlam.melox.core.music.provider.MeloXUnifiedFavorites
 import com.lladlam.melox.playback.PlaybackCommands
@@ -100,7 +102,21 @@ internal fun SonifyNormalMusicPage(
     var pendingDelete by remember(title) { mutableStateOf<SearchSong?>(null) }
     var searchText by rememberSaveable(title) { mutableStateOf("") }
     var sortOrdinal by rememberSaveable(title) {
-        mutableIntStateOf(if (defaultCallerOrder) NoSortOrdinal else SonifySongSort.Name.ordinal)
+        mutableIntStateOf(
+            if (defaultCallerOrder || preserveOrder) NoSortOrdinal else SonifySongSort.Name.ordinal,
+        )
+    }
+    // 菜单文案与 SonifySongSort 一一对应；「默认排序」= 调用方顺序
+    // （我喜欢即加入时间倒序，可从其它排序切回）。
+    val songSortOptions = if (preserveOrder) {
+        listOf(NoSortOrdinal to "按播放时间")
+    } else {
+        listOf(
+            NoSortOrdinal to "默认排序",
+            SonifySongSort.Name.ordinal to "按名称排序",
+            SonifySongSort.Artist.ordinal to "按歌手排序",
+            SonifySongSort.Duration.ordinal to "按时长排序",
+        )
     }
     var descending by rememberSaveable(title) { mutableStateOf(false) }
     var swipeRevealedKey by remember(title) { mutableStateOf<String?>(null) }
@@ -185,6 +201,7 @@ internal fun SonifyNormalMusicPage(
                     descending = { descending },
                     onSelectDescending = { descending = it },
                     supportsSongCount = false,
+                    sortOptions = songSortOptions,
                     leadingAction = SonifyMenuAction("导入本地歌曲") { onScan() },
                 )
             }
@@ -209,6 +226,7 @@ internal fun SonifyNormalMusicPage(
                     descending = { descending },
                     onSelectDescending = { descending = it },
                     supportsSongCount = false,
+                    sortOptions = songSortOptions,
                     leadingAction = if (onScan != null) SonifyMenuAction("导入本地歌曲") { onScan() } else null,
                 )
             },
@@ -259,6 +277,16 @@ internal fun SonifyNormalMusicPage(
                 }
             }
         }
+        if (currentItems.isEmpty()) {
+            item("SearchEmpty") {
+                Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 24.dp)) {
+                    SonifyEmptyStatus(
+                        if (searchText.isNotBlank()) "没有匹配的歌曲" else emptyText,
+                        horizontalPadding = 0.dp,
+                    )
+                }
+            }
+        }
         itemsIndexed(
             currentItems,
             key = { index, song -> "sonify-normal-$index-${song.id}" },
@@ -266,8 +294,11 @@ internal fun SonifyNormalMusicPage(
         ) { index, song ->
             SonifySwipableSongRow(
                 song = song,
-                swipeExpanded = swipeRevealedKey == song.id.toString(),
-                onSwipeExpandedChange = { expanded -> swipeRevealedKey = if (expanded) song.id.toString() else null },
+                index = index,
+                swipeExpanded = swipeRevealedKey == "$index-${song.id}",
+                onSwipeExpandedChange = { expanded ->
+                    swipeRevealedKey = if (expanded) "$index-${song.id}" else null
+                },
                 onClick = { onPlay(currentItems, index) },
                 onMore = { onMore(song, currentItems) },
                 onAddToPlaylist = onAddToPlaylist?.let { { it(song, currentItems) } },
@@ -289,7 +320,7 @@ internal fun SonifyNormalMusicPage(
         MeloXGlassAlert(
             visible = true,
             title = "删除歌曲",
-            message = "确定要从本地曲库移除「${song.name.ifBlank { "未知歌曲" }}」吗？设备上的音频文件不会被删除。",
+            message = "确定要从本地曲库移除「${song.name.ifBlank { stringResource(R.string.player_unknown_song) }}」吗？设备上的音频文件不会被删除。",
             confirmTitle = "删除",
             onConfirm = {
                 pendingDelete = null
@@ -304,9 +335,11 @@ internal fun SonifyNormalMusicPage(
  * 左滑露出「更多」的歌曲行：点更多弹出 Lyra 风格的小菜单
  * （下一首播放 / 加入队列 / 喜欢 / 更多操作），不再是播放详情的整屏弹窗。
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun SonifySwipableSongRow(
     song: SearchSong,
+    index: Int = 0,
     swipeExpanded: Boolean,
     onSwipeExpandedChange: (Boolean) -> Unit,
     onClick: () -> Unit,
@@ -315,13 +348,14 @@ private fun SonifySwipableSongRow(
     onDelete: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
-    var showMenu by remember(song.id) { mutableStateOf(false) }
-    var shareData by remember(song.id) { mutableStateOf<MusicShareData?>(null) }
+    var showMenu by remember(index, song.id) { mutableStateOf(false) }
+    var shareData by remember(index, song.id) { mutableStateOf<MusicShareData?>(null) }
     LaunchedEffect(swipeExpanded) { if (!swipeExpanded) showMenu = false }
     val favTrack = song.providerTrack ?: MeloXUnifiedFavorites.fromNetease(song)
-    var favorite by remember(song.id, MeloXUnifiedFavorites.revision) {
+    var favorite by remember(index, song.id, MeloXUnifiedFavorites.revision) {
         mutableStateOf(MeloXUnifiedFavorites.contains(context, favTrack))
     }
+    var favoriteBusy by remember(index, song.id) { mutableStateOf(false) }
     MeloXSwipeRevealMoreRow(
         expanded = swipeExpanded,
         onExpandedChange = onSwipeExpandedChange,
@@ -331,14 +365,14 @@ private fun SonifySwipableSongRow(
         rowModifier = Modifier
             .fillMaxWidth()
             .height(64.dp)
-            .clickable(onClick = onClick)
+            .combinedClickable(onClick = onClick, onLongClick = { showMenu = true })
             .padding(horizontal = 22.dp),
         onMoreClick = { showMenu = true },
         leading = {
             SonifyArtwork(
                 url = song.artworkUrl,
                 modifier = Modifier.size(52.dp),
-                cornerRadius = 3.5.dp,
+                cornerRadius = com.lladlam.melox.ui.glass.MeloXRowCover.radius,
                 contentDescription = null,
             )
         },
@@ -346,30 +380,47 @@ private fun SonifySwipableSongRow(
             MeloXSongActionsMenu(
                 expanded = showMenu,
                 actions = listOfNotNull(
-                    MeloXSongActionMenuItem("下一首播放", MeloXSymbol.Next) {
+                    MeloXSongActionMenuItem(stringResource(R.string.player_play_next), MeloXSymbol.Next) {
                         PlaybackCommands.playNext(context, song)
                     },
-                    MeloXSongActionMenuItem("加入队列", MeloXSymbol.Queue) {
+                    MeloXSongActionMenuItem(stringResource(R.string.player_add_to_queue), MeloXSymbol.Queue) {
                         PlaybackCommands.addToQueue(context, song)
                     },
-                    MeloXSongActionMenuItem(if (favorite) "取消喜欢" else "喜欢", MeloXSymbol.Heart) {
-                        favorite = MeloXUnifiedFavorites.toggle(context, favTrack)
+                    MeloXSongActionMenuItem(stringResource(if (favorite) R.string.player_unlike else R.string.player_like), MeloXSymbol.Heart) {
+                        if (!favoriteBusy) {
+                            favoriteBusy = true
+                            try {
+                                // desired 现读统一收藏，不用可能陈旧的 UI 状态推导；
+                                // 走 setFavorite 门面（本地 + 网易镜像 outbox）。
+                                val desired = !MeloXUnifiedFavorites.contains(context, favTrack)
+                                favorite = MeloXUnifiedFavorites.setFavorite(
+                                    context = context,
+                                    track = favTrack,
+                                    favorite = desired,
+                                    neteaseAccountId = MeloXUnifiedFavorites
+                                        .currentNeteaseAccount(context)
+                                        .takeIf { it > 0L },
+                                )
+                            } finally {
+                                favoriteBusy = false
+                            }
+                        }
                     },
                     onAddToPlaylist?.let {
-                        MeloXSongActionMenuItem("添加到歌单", MeloXSymbol.AddToPlaylist) { it() }
+                        MeloXSongActionMenuItem(stringResource(R.string.player_add_to_playlist), MeloXSymbol.AddToPlaylist) { it() }
                     },
-                    MeloXSongActionMenuItem("分享", MeloXSymbol.Share) {
+                    MeloXSongActionMenuItem(stringResource(R.string.action_share), MeloXSymbol.Share) {
                         showMenu = false
                         shareData = MusicShareManager.dataFor(song)
                     },
                     onDelete?.let {
                         MeloXSongActionMenuItem(
-                            "删除",
+                            stringResource(R.string.provider_delete),
                             MeloXSymbol.Trash,
-                            tint = MaterialTheme.colorScheme.error,
+                            tint = com.lladlam.melox.ui.glass.MeloXDestructiveRed,
                         ) { it() }
                     },
-                    MeloXSongActionMenuItem("更多操作", MeloXSymbol.MoreVertical) {
+                    MeloXSongActionMenuItem(stringResource(R.string.action_more), MeloXSymbol.MoreVertical) {
                         onMore()
                     },
                 ),

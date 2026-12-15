@@ -32,13 +32,18 @@ class MeloXSmartQueueBuilderTest {
         val generation = generation()
         MeloXSmartQueueBuilder.setAnalysisTargets(generation, setOf("1", "2"))
 
+        // Window holds the two seeded targets; "3" is outside it for now.
+        assertFalse(MeloXSmartQueueBuilder.needsAnalysis(generation, "3"))
+
         MeloXSmartQueueBuilder.recordAnalysis(generation, "1", analysis(120.0))
         assertFalse(MeloXSmartQueueBuilder.needsAnalysis(generation, "1"))
 
         MeloXSmartQueueBuilder.recordFailure(generation, "2")
         assertFalse(MeloXSmartQueueBuilder.needsAnalysis(generation, "2"))
 
-        assertFalse(MeloXSmartQueueBuilder.needsAnalysis(generation, "3"))
+        // Rolling window: once the seeded targets resolve (recorded/failed,
+        // neither requeued), the next candidate rolls into the window.
+        assertTrue(MeloXSmartQueueBuilder.needsAnalysis(generation, "3"))
     }
 
     @Test

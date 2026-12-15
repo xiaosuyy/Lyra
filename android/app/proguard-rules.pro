@@ -71,3 +71,17 @@
 -dontwarn javax.script.ScriptException
 -dontwarn javax.script.SimpleBindings
 -dontwarn jdk.dynalink.**
+
+# Release (and minified debugPerf) builds strip verbose/debug/info/warn
+# logging. Call sites include track titles, device names, LAN addresses
+# and endpoint shapes; they must not ship in release logcat. Log.e stays
+# for crash-adjacent diagnostics (export payloads pass the redactor).
+# R8 removes the calls (and, where it can prove purity, their argument
+# construction) in minified variants only; plain debug builds keep
+# full logging.
+-assumenosideeffects class android.util.Log {
+    public static *** v(...);
+    public static *** d(...);
+    public static *** i(...);
+    public static *** w(...);
+}

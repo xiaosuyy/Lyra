@@ -28,14 +28,28 @@ class QishuiProvider(
     }
 
     override suspend fun resolvePlayback(track: MusicTrack, quality: AudioQualityTier): PlaybackResolution {
-        val body = api.playbackBody(track, quality)
+        val playback = api.playbackBody(track, quality)
+        val body = playback.body
         val fullDuration = body.optJSONObject("seo_track")?.optJSONObject("track")?.optLong("duration", 0)?.takeIf { it > 0 } ?: track.durationMs
-        val audio = QishuiParsing.audio(body, fullDuration, quality)
-            ?: return PlaybackResolution.Unavailable("汽水音乐未返回可播放的明文音频，或当前账号没有对应权限")
+        val audio = when (val result = QishuiParsing.audioResult(body, fullDuration, quality)) {
+            is QishuiParsing.AudioResult.Resolved -> result.audio
+            is QishuiParsing.AudioResult.Failed -> return PlaybackResolution.Unavailable(
+                when {
+                    result.failure == QishuiParsing.AudioFailure.Encrypted || playback.sawEncrypted ->
+                        "汽水音乐返回的是加密音频（spade），当前无法直接播放；登录也不能保证拿到明文音源"
+                    else -> "汽水音乐未返回可播放的明文音频，或当前账号没有对应权限"
+                },
+            )
+        }
+        // Preview is labelled as Preview (fallback-eligible), never Playable.
         if (audio.preview) return PlaybackResolution.Preview(audio.url, audio.durationMs)
         return PlaybackResolution.Playable(
             audio.url, mapOf("User-Agent" to QishuiApiClient.WebAgent), quality,
-            actualQuality = if (audio.bitrate >= 256_000) AudioQualityTier.High else AudioQualityTier.Standard,
+            actualQuality = when {
+                audio.bitrate >= 256_000 -> AudioQualityTier.High
+                audio.bitrate > 0 -> AudioQualityTier.Standard
+                else -> null
+            },
             bitrate = audio.bitrate.takeIf { it > 0 }, format = audio.format, expiresAtEpochMs = audio.expiresAtMs,
         )
     }

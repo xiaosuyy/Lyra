@@ -1,5 +1,9 @@
 package com.lladlam.melox.core.provider.bilibili
 
+import com.lladlam.melox.core.lyrics.LyricLine
+import com.lladlam.melox.core.lyrics.LyricQuality
+import com.lladlam.melox.core.lyrics.LyricTimingKind
+import com.lladlam.melox.core.lyrics.LyricsDocument
 import com.lladlam.melox.core.music.model.*
 import com.lladlam.melox.core.music.provider.*
 import com.lladlam.melox.core.network.readBoundedBytes
@@ -10,6 +14,11 @@ import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
 
 private const val MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 private const val MAX_JSON_DEPTH = 48
@@ -27,10 +36,20 @@ class BilibiliProvider(
      * 不会改写 WBI 请求的平台身份，也不会动 Cookie / Referer / User-Agent。
      */
     private val directedTrafficProvider: () -> Boolean = { false },
-) : MusicProvider, SearchCapability, PlaybackCapability, UserLibraryCapability, PlaylistCapability, CatalogVerification {
+    /** Removes a persisted lyric-alignment association (revert / dead replacement). */
+    private val associationRemover: ((String, Long) -> Unit)? = null,
+    /** Sticky per-track opt-out on user revert; defaults to [associationRemover]. */
+    private val associationOptOut: ((String, Long) -> Unit)? = null,
+    /** Non-sticky removal for a dead replacement; defaults to [associationRemover]. */
+    private val associationClearer: ((String, Long) -> Unit)? = null,
+) : MusicProvider, SearchCapability, PlaybackCapability, DownloadCapability, LyricsCapability,
+    UserLibraryCapability, PlaylistCapability, CatalogVerification {
     override val source = MusicSource.Bilibili
     override val displayName = source.displayName
-    override val capabilities = setOf(MusicCapability.Search, MusicCapability.Playback, MusicCapability.Library, MusicCapability.Playlists)
+    override val capabilities = setOf(
+        MusicCapability.Search, MusicCapability.Playback, MusicCapability.Download,
+        MusicCapability.Lyrics, MusicCapability.Library, MusicCapability.Playlists,
+    )
 
     override suspend fun accountSummary(): MusicAccountSummary? {
         val session = sessionProvider()
@@ -169,8 +188,10 @@ class BilibiliProvider(
                 throw cancelled
             } catch (_: IOException) {
                 // A deleted/private video must not discard every other item in the folder.
+                // Multi-part fallback: media duration is the whole video,
+                // not part 1 — unknown is honest, total is a lie.
                 if (cid == null) emptyList() else listOf(mapTrack(media, bvid, cid, media.optLong("id"), 1,
-                    durationMs = media.optLong("duration").takeIf { it > 0 }?.times(1_000), owner = owner))
+                    durationMs = null, owner = owner, allowDurationFallback = false))
             }
         }
     }
@@ -196,10 +217,39 @@ class BilibiliProvider(
         )
         val data = cachedWbiGet("search", "/x/web-interface/wbi/search/type", params, BilibiliApiCache.Search).data()
         val results = data.optJSONArray("result") ?: JSONArray()
-        val tracks = results.objects().mapNotNull { item ->
-            val bvid = item.optString("bvid").takeIf(String::isNotBlank) ?: return@mapNotNull null
-            val cid = item.optLong("cid").takeIf { it > 0 } ?: runCatching { view(bvid).optLong("cid") }.getOrNull()
-            cid?.takeIf { it > 0 }?.let { mapTrack(item, bvid, it, item.optLong("aid"), 1) }
+        // Expand multi-part results in parallel (one cached `view` per
+        // video): serial expansion made a 20-result page 20 round-trips.
+        // Cancellation is respected, not swallowed into empty results.
+        val tracks = coroutineScope {
+            results.objects().map { item ->
+                async(Dispatchers.IO) {
+                    ensureActive()
+                    val bvid = item.optString("bvid").takeIf(String::isNotBlank)
+                        ?: return@async emptyList()
+                    // The search payload's duration is the whole multi-part
+                    // video and it carries no per-part cid, so expand via
+                    // `view` (cached): each part becomes its own track with
+                    // its own duration instead of a P1-only track labelled
+                    // with the total runtime.
+                    val expanded = try {
+                        videoTracks(bvid, item)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        null
+                    }
+                    ensureActive()
+                    if (!expanded.isNullOrEmpty()) return@async expanded
+                    val cid = item.optLong("cid").takeIf { it > 0 }
+                    if (cid == null) emptyList()
+                    else listOf(
+                        mapTrack(
+                            item, bvid, cid, item.optLong("aid"), 1,
+                            allowDurationFallback = false,
+                        ),
+                    )
+                }
+            }.awaitAll().flatten()
         }
         return MusicPage(tracks, page, pageSize, data.optLong("numResults").takeIf { it > 0 })
     }
@@ -212,25 +262,222 @@ class BilibiliProvider(
             ?: parseIdentity(track.id.value)?.let { ProviderTrackMetadata.Bilibili(it.first, it.second) }
             ?: return PlaybackResolution.Unavailable("Bilibili 资源身份缺少 bvid+cid")
         val association = associationProvider(metadata.bvid, metadata.cid)
-        val physicalBvid = association?.replacementBvid ?: metadata.bvid
-        val physicalCid = association?.replacementCid ?: metadata.cid
+        if (association == null) return resolvePhysical(metadata.bvid, metadata.cid, quality)
+        val replaced = resolvePhysical(association.replacementBvid, association.replacementCid, quality)
+        if (replaced is PlaybackResolution.Playable) return replaced
+        // Any replacement failure falls back to the original video for this
+        // play: a risk-control/login/network hiccup on the replacement
+        // must not brick a track whose original is playable. Only a
+        // deletion-class failure drops the association; other failures
+        // keep it (they say nothing about the replacement's existence).
+        if (bilibiliReplacementGone(replaced)) {
+            android.util.Log.i(
+                "MeloXBilibiliPlayback",
+                "replacement gone, reverting to original bvid=${metadata.bvid} cid=${metadata.cid}",
+            )
+            (associationClearer ?: associationRemover)?.invoke(metadata.bvid, metadata.cid)
+        }
+        val original = resolvePhysical(metadata.bvid, metadata.cid, quality)
+        return if (original is PlaybackResolution.Playable) original else replaced
+    }
+
+    /** True when a lyric-alignment replacement is active for [track]. */
+    fun hasLyricAlignment(track: MusicTrack): Boolean {
+        val metadata = track.providerMetadata as? ProviderTrackMetadata.Bilibili
+            ?: parseIdentity(track.id.value)?.let { ProviderTrackMetadata.Bilibili(it.first, it.second) }
+            ?: return false
+        return associationProvider(metadata.bvid, metadata.cid) != null
+    }
+
+    /**
+     * Reverts the lyric-alignment source switch for [track]: the original
+     * video becomes the playback/download source again. Returns false when
+     * no association existed (or no remover was wired).
+     */
+    fun revertLyricAlignment(track: MusicTrack): Boolean {
+        val metadata = track.providerMetadata as? ProviderTrackMetadata.Bilibili
+            ?: parseIdentity(track.id.value)?.let { ProviderTrackMetadata.Bilibili(it.first, it.second) }
+            ?: return false
+        if (associationProvider(metadata.bvid, metadata.cid) == null) return false
+        // Sticky opt-out, not a plain delete: the lyrics loader would
+        // otherwise re-create the switch on the next play.
+        val optOut = associationOptOut ?: associationRemover ?: return false
+        optOut(metadata.bvid, metadata.cid)
+        return true
+    }
+
+    /** Metadata of the video whose audio will actually be heard/downloaded. */
+    data class ActualSource(
+        val title: String,
+        val artist: String,
+        val artworkUrl: String?,
+        val album: String = "",
+        val durationMs: Long? = null,
+    )
+
+    /**
+     * When lyric alignment swapped the source, download tags must describe
+     * the replacement video, not the original track. Null when no swap is
+     * active (tags then come from the track itself).
+     */
+    fun actualSourceMetadata(track: MusicTrack): ActualSource? {
+        val metadata = track.providerMetadata as? ProviderTrackMetadata.Bilibili
+            ?: parseIdentity(track.id.value)?.let { ProviderTrackMetadata.Bilibili(it.first, it.second) }
+            ?: return null
+        val association = associationProvider(metadata.bvid, metadata.cid) ?: return null
+        val view = runCatching { view(association.replacementBvid) }.getOrNull()
+        if (view == null) {
+            // View lookup failed: tags must still describe the replacement
+            // (association title), not silently revert to the original
+            // track's title/artist/cover. The download tagger embeds
+            // text tags even without artwork and uses ActualSource.album.
+            return ActualSource(
+                title = association.title.ifBlank { track.title },
+                artist = track.artists.joinToString(" / ") { it.name }
+                    .ifBlank { "未知 UP 主" },
+                artworkUrl = track.artworkUrl,
+                album = track.album?.name.orEmpty(),
+                durationMs = association.replacementCatalogDurationMs,
+            )
+        }
+        val page = view.optJSONArray("pages")?.objects()
+            ?.firstOrNull { it.optLong("cid") == association.replacementCid }
+        val part = page?.optString("part")?.takeIf(String::isNotBlank)
+        val baseTitle = cleanTitle(view.optString("title")).ifBlank { association.title }
+        return ActualSource(
+            title = part?.takeIf { it != baseTitle }?.let { "$baseTitle - $it" } ?: baseTitle,
+            artist = cleanTitle(view.optJSONObject("owner")?.optString("name").orEmpty())
+                .ifBlank { "未知 UP 主" },
+            artworkUrl = secure(view.optString("pic")) ?: track.artworkUrl,
+            album = baseTitle,
+            durationMs = page?.optLong("duration")?.takeIf { it > 0L }?.times(1_000L)
+                ?: association.replacementCatalogDurationMs,
+        )
+    }
+
+    override suspend fun resolveDownload(track: MusicTrack, quality: AudioQualityTier): PlaybackResolution {
+        val resolution = resolvePlayback(track, quality)
+        if (resolution !is PlaybackResolution.Playable || resolution.backupUrls.isEmpty()) return resolution
+        // Downloads have no mid-stream failover, so probe the primary CDN
+        // (one Range byte) and promote a working backup before handing the
+        // URL to the downloader.
+        if (probeMediaUrl(resolution.url, resolution.requestHeaders)) return resolution
+        val working = resolution.backupUrls.firstOrNull { probeMediaUrl(it, resolution.requestHeaders) }
+            ?: return resolution
+        return resolution.copy(
+            url = working,
+            backupUrls = (listOf(resolution.url) + resolution.backupUrls).filter { it != working },
+        )
+    }
+
+    /**
+     * One-byte Range probe for download failover. A backup only counts as
+     * working when it actually serves bytes: 206 with a Content-Range
+     * starting at 0, or 200 (Range ignored — usable for a fresh download
+     * from byte 0, but the body must not be an immediate EOF). An
+     * error page / empty body / truncated EOF is not a working backup.
+     * Mid-stream download failover likewise treats Range-ignored 200
+     * and truncated EOF as failover triggers, not successful resumes.
+     */
+    private fun probeMediaUrl(url: String, headers: Map<String, String>): Boolean = runCatching {
+        val request = Request.Builder().url(url)
+            .header("Range", "bytes=0-0")
+            .apply { headers.forEach { (key, value) -> header(key, value) } }
+            .build()
+        httpClient.newBuilder()
+            .callTimeout(5, java.util.concurrent.TimeUnit.SECONDS)
+            .build()
+            .newCall(request).execute().use { response ->
+                when (response.code) {
+                    206 -> {
+                        val range = response.header("Content-Range").orEmpty()
+                        val startsAtZero = range.startsWith("bytes 0-")
+                        startsAtZero && response.body.byteStream().read() >= 0
+                    }
+                    200 -> response.body.byteStream().read() >= 0
+                    else -> false
+                }
+            }
+    }.getOrDefault(false)
+
+    /**
+     * CC subtitles as lyrics, from the video whose audio actually plays
+     * (replacement when lyric alignment swapped the source). Empty when the
+     * video has no subtitles or they require login.
+     */
+    override suspend fun lyrics(track: MusicTrack): LyricsDocument {
+        val metadata = track.providerMetadata as? ProviderTrackMetadata.Bilibili
+            ?: parseIdentity(track.id.value)?.let { ProviderTrackMetadata.Bilibili(it.first, it.second) }
+            ?: return LyricsDocument(emptyList())
+        val association = associationProvider(metadata.bvid, metadata.cid)
+        val bvid = association?.replacementBvid ?: metadata.bvid
+        val cid = association?.replacementCid ?: metadata.cid
+        val data = runCatching {
+            get("/x/player/v2", mapOf("bvid" to bvid, "cid" to cid.toString())).data()
+        }.getOrNull() ?: return LyricsDocument(emptyList())
+        val subtitles = data.optJSONObject("subtitle")?.optJSONArray("subtitles")?.objects()
+            .orEmpty()
+            .filter { it.optString("subtitle_url").isNotBlank() }
+        if (subtitles.isEmpty()) return LyricsDocument(emptyList())
+        val preferred = listOf("zh-CN", "zh-Hans", "ai-zh", "zh", "zh-TW", "zh-Hant")
+        val chosen = preferred.firstNotNullOfOrNull { lan ->
+            subtitles.firstOrNull { it.optString("lan").equals(lan, ignoreCase = true) }
+        } ?: subtitles.first()
+        val subtitleUrl = secure(chosen.optString("subtitle_url")) ?: return LyricsDocument(emptyList())
+        val body = runCatching {
+            val request = Request.Builder().url(subtitleUrl)
+                .header("User-Agent", UserAgent)
+                .header("Referer", "https://www.bilibili.com/video/$bvid")
+                .build()
+            httpClient.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) return@use null
+                val text = response.body.byteStream()
+                    .readBoundedBytes(MAX_RESPONSE_BYTES)
+                    .toString(Charsets.UTF_8)
+                requireBoundedJsonDepth(text)
+                JSONObject(text).optJSONArray("body")
+            }
+        }.getOrNull() ?: return LyricsDocument(emptyList())
+        val lines = body.objects().mapNotNull { line ->
+            val text = line.optString("content").trim()
+            if (text.isBlank()) return@mapNotNull null
+            val fromMs = (line.optDouble("from", -1.0) * 1_000).toLong()
+            if (fromMs < 0L) return@mapNotNull null
+            val toMs = (line.optDouble("to", -1.0) * 1_000).toLong()
+            LyricLine(
+                timeMs = fromMs,
+                durationMs = (toMs - fromMs).takeIf { it > 0L },
+                text = text,
+                timingKind = LyricTimingKind.LineSynchronized,
+            )
+        }.sortedBy(LyricLine::timeMs)
+        return LyricsDocument(lines, quality = LyricQuality.LineSynchronized)
+    }
+
+    private fun resolvePhysical(bvid: String, cid: Long, quality: AudioQualityTier): PlaybackResolution {
+        val loggedIn = sessionProvider().isLoggedIn
         val params = mapOf(
-            "bvid" to physicalBvid, "cid" to physicalCid.toString(), "qn" to "127", "fnval" to "4048",
+            "bvid" to bvid, "cid" to cid.toString(), "qn" to "127", "fnval" to "4048",
             "fnver" to "0", "fourk" to "1",
         )
-        var response = wbiGet("/x/player/wbi/playurl", params, retry403 = false)
-        if (response.optInt("code") == -403) {
-            apiCache?.invalidateMixin(sessionScope())
-            response = wbiGet("/x/player/wbi/playurl", params, retry403 = false)
+        val response = try {
+            var result = wbiGet("/x/player/wbi/playurl", params, retry403 = false)
+            if (result.optInt("code") == -403) {
+                apiCache?.invalidateMixin(sessionScope())
+                result = wbiGet("/x/player/wbi/playurl", params, retry403 = false)
+            }
+            result
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: IOException) {
+            // HTTP-level failures (412 risk control, 429, 404...) used to
+            // escape as exceptions and stall the queue; classify them so the
+            // resolver can skip/fall back instead.
+            return bilibiliHttpFailure(error.message, loggedIn)
         }
         val responseCode = response.optInt("code")
         if (responseCode != 0) {
-            return when (responseCode) {
-                -101, -403 -> PlaybackResolution.LoginRequired
-                else -> PlaybackResolution.Unavailable(
-                    response.optString("message").ifBlank { "Bilibili API $responseCode" },
-                )
-            }
+            return bilibiliApiFailure(responseCode, response.optString("message"), loggedIn)
         }
         val data = response.optJSONObject("data") ?: JSONObject()
         val directedTrafficActive = directedTrafficProvider()
@@ -240,6 +487,14 @@ class BilibiliProvider(
             addAudio(data.optJSONObject("dash")?.optJSONObject("dolby")?.optJSONArray("audio"))
         }.distinctBy { it.id to it.urls }
             .filter { it.id in SafeAndroidAudioIds }
+        // The signed media URL is already authorized by the playurl response;
+        // the CDN only needs Referer/User-Agent. Never send the full login
+        // Cookie to media CDN hosts (playback and downloads share these
+        // headers, and redirects would carry it cross-host).
+        val requestHeaders = mapOf(
+            "Referer" to "https://www.bilibili.com/video/$bvid",
+            "User-Agent" to UserAgent,
+        )
         val selected = quality.bilibiliAudioPreference()
             .firstNotNullOfOrNull { preferredId ->
                 val group = candidates.filter { it.id == preferredId }
@@ -251,32 +506,61 @@ class BilibiliProvider(
                     group.firstOrNull()
                 }
             }
-            ?: candidates.firstOrNull()
-            ?: return PlaybackResolution.LoginRequired
+            ?: candidates.maxByOrNull { it.bandwidth ?: 0 }
+        if (selected == null) {
+            // No DASH audio: some videos only expose progressive `durl`
+            // (muxed mp4). Playing that beats a blanket LoginRequired.
+            val durl = data.optJSONArray("durl")?.optJSONObject(0)
+            val durlUrls = buildList {
+                durl?.optString("url")?.takeIf(String::isNotBlank)?.let(::add)
+                val backups = durl?.optJSONArray("backup_url")
+                if (backups != null) {
+                    for (index in 0 until backups.length()) {
+                        backups.optString(index).takeIf(String::isNotBlank)?.let(::add)
+                    }
+                }
+            }.distinct()
+            val mediaUrl = BilibiliDirectedTrafficPolicy.selectMediaUrl(durlUrls, directedTrafficActive)
+            if (mediaUrl != null) {
+                return PlaybackResolution.Playable(
+                    url = mediaUrl,
+                    requestHeaders = requestHeaders,
+                    requestedQuality = quality,
+                    // Muxed durl bitrate is unknown; do not claim a tier.
+                    actualQuality = null,
+                    format = "mp4",
+                    expiresAtEpochMs = BilibiliApiCache.playbackExpiry(mediaUrl),
+                    backupUrls = durlUrls.filter { it != mediaUrl },
+                )
+            }
+            return if (loggedIn) {
+                PlaybackResolution.Unavailable("$BILIBILI_NO_AUDIO: 该视频没有可播放的音频流")
+            } else {
+                PlaybackResolution.LoginRequired
+            }
+        }
         val mediaUrl = BilibiliDirectedTrafficPolicy.selectMediaUrl(selected.urls, directedTrafficActive)
-            ?: return PlaybackResolution.LoginRequired
+            ?: return PlaybackResolution.Unavailable("$BILIBILI_NO_AUDIO: 音频流地址为空")
+        // Backup CDN URLs for the same audio id, exposed for player/resolver
+        // failover when the primary errors mid-stream.
+        val backupUrls = (selected.urls + candidates.filter { it.id == selected.id }.flatMap { it.urls })
+            .distinct()
+            .filter { it != mediaUrl }
         android.util.Log.i(
             "MeloXBilibiliPlayback",
-            "selected bvid=$physicalBvid cid=$physicalCid requested=$quality " +
+            "selected bvid=$bvid cid=$cid requested=$quality " +
                 "audioId=${selected.id} mime=${selected.mime} bandwidth=${selected.bandwidth} " +
-                "directedTraffic=$directedTrafficActive",
-        )
-        // The signed media URL is already authorized by the playurl response;
-        // the CDN only needs Referer/User-Agent. Never send the full login
-        // Cookie to media CDN hosts (playback and downloads share these
-        // headers, and redirects would carry it cross-host).
-        val requestHeaders = mapOf(
-            "Referer" to "https://www.bilibili.com/video/$physicalBvid",
-            "User-Agent" to UserAgent,
+                "backups=${backupUrls.size} directedTraffic=$directedTrafficActive",
         )
         return PlaybackResolution.Playable(
             url = mediaUrl,
             requestHeaders = requestHeaders,
             requestedQuality = quality,
-            actualQuality = selected.id.bilibiliTier(),
+            actualQuality = bilibiliAudioTier(selected.id, selected.bandwidth, selected.mime),
             bitrate = selected.bandwidth,
             format = selected.mime,
             expiresAtEpochMs = BilibiliApiCache.playbackExpiry(mediaUrl),
+            backupUrls = backupUrls,
         )
     }
 
@@ -289,6 +573,9 @@ class BilibiliProvider(
                 fallback, bvid, cid, view.optLong("aid"), page.optInt("page", index + 1),
                 page.optString("part").takeIf(String::isNotBlank), page.optLong("duration").takeIf { it > 0 }?.times(1000),
                 view.optJSONObject("owner")?.optString("name"), view.optString("pic"),
+                // Per-part track: the fallback item's duration is the whole
+                // video total and must never label a single part.
+                allowDurationFallback = false,
             )
         }
     }
@@ -316,17 +603,29 @@ class BilibiliProvider(
         val actual = TrackAggregation.normalize(actualTitle)
         if (expected.isBlank()) return null
         val titleOk = actual.contains(expected) || expected.contains(actual)
-        val actualSeconds = data.optLong("duration", 0L)
-        val durationOk = if (expectedDurationMs != null && expectedDurationMs > 0L && actualSeconds > 0L) {
-            kotlin.math.abs(actualSeconds * 1000L - expectedDurationMs) <= 2_000L
+        // Per-part duration: the top-level `duration` is the whole
+        // multi-part video, which would reject every part of a compilation.
+        val pages = data.optJSONArray("pages")?.objects().orEmpty()
+        val actualSeconds = if (pages.isNotEmpty()) {
+            // Multi-part: only this part's duration counts; a missing part
+            // is unknown, not the whole-video total.
+            pages.firstOrNull { it.optLong("cid") == metadata.cid }
+                ?.optLong("duration", 0L)?.takeIf { it > 0L }
         } else {
-            true
+            data.optLong("duration", 0L).takeIf { it > 0L }
         }
-        return titleOk && durationOk
+        if (expectedDurationMs != null && expectedDurationMs > 0L) {
+            // Duration check is mandatory when an expectation exists:
+            // unknown actual duration cannot verify identity.
+            val actualMs = actualSeconds?.times(1_000L) ?: return null
+            if (kotlin.math.abs(actualMs - expectedDurationMs) > 2_000L) return false
+        }
+        return titleOk
     }
 
     private fun mapTrack(item: JSONObject, bvid: String, cid: Long, aid: Long, page: Int, part: String? = null,
-                         durationMs: Long? = null, owner: String? = null, pic: String? = null): MusicTrack {
+                         durationMs: Long? = null, owner: String? = null, pic: String? = null,
+                         allowDurationFallback: Boolean = true): MusicTrack {
         val baseTitle = cleanTitle(item.optString("title").ifBlank { "Bilibili 视频" })
         val title = part?.takeIf { it != baseTitle }?.let { "$baseTitle - $it" } ?: baseTitle
         val artist = cleanTitle(
@@ -337,10 +636,14 @@ class BilibiliProvider(
         return MusicTrack(
             MusicResourceId(source, "$bvid:$cid"), title, listOf(MusicArtistRef(name = artist)),
             artworkUrl = secure(pic.orEmpty().ifBlank { item.optString("pic").ifBlank { item.optString("cover") } }),
-            durationMs = durationMs ?: parseDuration(item.optString("duration")), availability = TrackAvailability.Playable,
+            durationMs = durationMs
+                ?: parseDuration(item.optString("duration")).takeIf { allowDurationFallback },
+            availability = TrackAvailability.Playable,
             providerMetadata = ProviderTrackMetadata.Bilibili(bvid, cid, aid.takeIf { it > 0 }, page),
-            bestQuality = AudioQualityTier.High,
-            bestBitrate = 192_000,
+            // Deliverable tier is known only from playurl (64k..FLAC);
+            // claiming High/192k for every video was恒 High dishonesty.
+            bestQuality = null,
+            bestBitrate = null,
         )
     }
 
@@ -468,7 +771,7 @@ class BilibiliProvider(
 
     companion object {
         const val UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36"
-        private val SafeAndroidAudioIds = setOf(30216, 30232, 30280, 30250)
+        private val SafeAndroidAudioIds = setOf(30216, 30232, 30280, 30250, 30251)
         fun cleanTitle(value: String) = value.replace(Regex("</?em[^>]*>", RegexOption.IGNORE_CASE), "").trim()
         fun parseDuration(value: String): Long? {
             val parts = value.trim().split(':').mapNotNull(String::toLongOrNull)
@@ -491,18 +794,77 @@ private fun secure(value: String): String? = when {
 }
     .takeIf(String::isNotBlank)
 private fun AudioQualityTier.bilibiliAudioPreference() = when (this) {
-    AudioQualityTier.Standard -> listOf(30216)
-    AudioQualityTier.High -> listOf(30232, 30216)
-    AudioQualityTier.Lossless -> listOf(30280, 30232, 30216)
-    // Android's platform FLAC decoder can expose only a 32 KiB input buffer.
-    // Bilibili 96 kHz 30251 frames exceed it and put Media3 in a fatal state.
-    AudioQualityTier.HiResolution, AudioQualityTier.Master -> listOf(30280, 30232, 30216)
-    AudioQualityTier.Immersive -> listOf(30250, 30280, 30232, 30216)
+    AudioQualityTier.Standard -> listOf(30216, 30232)
+    AudioQualityTier.High -> listOf(30280, 30232, 30216)
+    // 30251 is the FLAC (Hi-Res) track: only chosen when the user actually
+    // asked for lossless-or-above, since some platform FLAC decoders have
+    // small input buffers. 30280 is 192 kbps AAC — High, never Lossless.
+    AudioQualityTier.Lossless,
+    AudioQualityTier.HiResolution,
+    AudioQualityTier.Master -> listOf(30251, 30280, 30232, 30216)
+    AudioQualityTier.Immersive -> listOf(30250, 30251, 30280, 30232, 30216)
 }
-private fun Int.bilibiliTier() = when (this) {
-    30250 -> AudioQualityTier.Immersive
-    30251 -> AudioQualityTier.HiResolution
-    30280 -> AudioQualityTier.Lossless
-    30232 -> AudioQualityTier.High
+
+/** Honest tier for a DASH audio id: only FLAC/Dolby claim above High. */
+internal fun bilibiliAudioTier(id: Int, bandwidth: Int?, mime: String?): AudioQualityTier = when {
+    id == 30250 -> AudioQualityTier.Immersive
+    id == 30251 || mime.orEmpty().contains("flac", ignoreCase = true) ->
+        if ((bandwidth ?: 0) > 1_500_000) AudioQualityTier.HiResolution else AudioQualityTier.Lossless
+    id == 30280 -> AudioQualityTier.High
+    (bandwidth ?: 0) >= 160_000 -> AudioQualityTier.High
     else -> AudioQualityTier.Standard
 }
+
+internal const val BILIBILI_RISK_CONTROL = "BILIBILI_RISK_CONTROL"
+internal const val BILIBILI_VIDEO_UNAVAILABLE = "BILIBILI_VIDEO_UNAVAILABLE"
+internal const val BILIBILI_NO_AUDIO = "BILIBILI_NO_AUDIO_STREAM"
+internal const val BILIBILI_FORBIDDEN = "BILIBILI_FORBIDDEN"
+
+/**
+ * Failure classification. Previously every non-zero code (and no-DASH)
+ * became LoginRequired, which stalls the whole queue even when logged in.
+ * Only a genuine not-logged-in state is LoginRequired; risk control,
+ * deleted/private videos and missing audio are distinct skip-able
+ * [PlaybackResolution.Unavailable] reasons the resolver can fall back from.
+ */
+internal fun bilibiliApiFailure(code: Int, message: String, loggedIn: Boolean): PlaybackResolution {
+    val detail = message.ifBlank { "Bilibili API $code" }
+    return when {
+        code == -101 -> PlaybackResolution.LoginRequired
+        code == -352 || code == -412 || bilibiliRiskMessage(message) ->
+            PlaybackResolution.Unavailable("$BILIBILI_RISK_CONTROL: $detail")
+        message.contains("地区") -> PlaybackResolution.RegionRestricted
+        code == -404 || code == 62002 || code == 62004 ->
+            PlaybackResolution.Unavailable("$BILIBILI_VIDEO_UNAVAILABLE: $detail")
+        code == -403 ->
+            if (loggedIn) PlaybackResolution.Unavailable("$BILIBILI_FORBIDDEN: $detail")
+            else PlaybackResolution.LoginRequired
+        else -> PlaybackResolution.Unavailable(detail)
+    }
+}
+
+internal fun bilibiliHttpFailure(message: String?, loggedIn: Boolean): PlaybackResolution {
+    val httpCode = message?.let { Regex("HTTP (\\d{3})").find(it)?.groupValues?.get(1)?.toIntOrNull() }
+    return when (httpCode) {
+        412, 429 -> PlaybackResolution.Unavailable("$BILIBILI_RISK_CONTROL: Bilibili HTTP $httpCode")
+        404 -> PlaybackResolution.Unavailable("$BILIBILI_VIDEO_UNAVAILABLE: Bilibili HTTP 404")
+        401 -> PlaybackResolution.LoginRequired
+        403 -> if (loggedIn) {
+            PlaybackResolution.Unavailable("$BILIBILI_FORBIDDEN: Bilibili HTTP 403")
+        } else {
+            PlaybackResolution.LoginRequired
+        }
+        else -> PlaybackResolution.Unavailable(message ?: "Bilibili 请求失败")
+    }
+}
+
+private fun bilibiliRiskMessage(message: String): Boolean =
+    listOf("风控", "验证码", "captcha", "risk", "拦截", "请求被").any {
+        message.contains(it, ignoreCase = true)
+    }
+
+/** Replacement-dead signals that justify reverting to the original video. */
+internal fun bilibiliReplacementGone(resolution: PlaybackResolution): Boolean =
+    resolution is PlaybackResolution.Unavailable && resolution.reason?.let { reason ->
+        reason.startsWith(BILIBILI_VIDEO_UNAVAILABLE) || reason.startsWith(BILIBILI_NO_AUDIO)
+    } == true

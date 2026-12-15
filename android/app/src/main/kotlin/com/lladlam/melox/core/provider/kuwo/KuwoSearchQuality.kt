@@ -1,7 +1,6 @@
 package com.lladlam.melox.core.provider.kuwo
 
 import com.lladlam.melox.core.music.model.AudioQualityTier
-import com.lladlam.melox.core.music.model.rank
 import org.json.JSONObject
 
 internal data class KuwoQualityHint(
@@ -10,58 +9,44 @@ internal data class KuwoQualityHint(
 )
 
 /**
- * Kuwo encodes its available formats in `N_MINFO`, for example:
+ * The only Kuwo playback endpoint this provider can actually resolve
+ * (`antiserver.kuwo.cn/anti.s?type=convert_url3`) serves ~128 kbps MP3/AAC
+ * regardless of login state or requested tier. Search metadata (`N_MINFO`)
+ * advertises the catalogue's FLAC/320k formats, but claiming them made Kuwo
+ * win cross-source dedupe/ranking as a "lossless" source and then deliver
+ * 128k. Every quality signal leaving this provider is therefore capped at
+ * Standard / 128 kbps — the tier that can honestly be delivered.
+ */
+internal const val KUWO_MAX_BITRATE_BPS = 128_000
+internal val KUWO_MAX_TIER = AudioQualityTier.Standard
+
+/** Clamp any Kuwo quality claim (incl. legacy persisted tracks) to the cap. */
+internal fun kuwoCappedQuality(tier: AudioQualityTier?, bitrate: Int?): KuwoQualityHint? {
+    if (tier == null && bitrate == null) return null
+    return KuwoQualityHint(
+        tier = KUWO_MAX_TIER,
+        bitrate = bitrate?.takeIf { it > 0 }?.coerceAtMost(KUWO_MAX_BITRATE_BPS)
+            ?: KUWO_MAX_BITRATE_BPS,
+    )
+}
+
+/**
+ * Kuwo encodes its catalogue formats in `N_MINFO`, for example:
  * `level:ff,bitrate:1000,format:flac;level:p,bitrate:320,format:mp3`.
- * Search cards do not expose a separate lossless flag, so this is the only
- * cross-source quality signal before playback resolution.
+ * Presence of any entry only proves the track exists in the catalogue; the
+ * deliverable quality is capped (see [KUWO_MAX_TIER]), so this returns the
+ * cap whenever a format is advertised and null when nothing is known.
  */
 internal fun kuwoSearchQuality(item: JSONObject): KuwoQualityHint? {
     val info = item.optString("N_MINFO")
         .ifBlank { item.optString("MINFO") }
         .ifBlank { item.optString("n_minfo") }
-    var best: KuwoQualityHint? = null
-
-    fun consider(tier: AudioQualityTier, bitrateKbps: Int?) {
-        val bitrate = bitrateKbps?.takeIf { it > 0 }?.let { if (it < 10_000) it * 1_000 else it }
-        val current = best
-        if (current == null || tier.rank() > current.tier.rank() ||
-            (tier.rank() == current.tier.rank() && (bitrate ?: 0) > (current.bitrate ?: 0))
-        ) {
-            best = KuwoQualityHint(tier, bitrate)
-        }
-    }
-
-    for (entry in info.split(';')) {
-        val fields = entry.split(',').mapNotNull { part ->
+    val advertised = info.split(';').any { entry ->
+        entry.split(',').any { part ->
             val index = part.indexOf(':')
-            if (index <= 0) null else part.substring(0, index).trim().lowercase() to part.substring(index + 1).trim()
-        }.toMap()
-        val format = fields["format"].orEmpty().lowercase()
-        val bitrate = fields["bitrate"]?.toIntOrNull()
-            ?: fields["br"]?.toIntOrNull()
-        val tier = when {
-            format.contains("flac") || format.contains("lossless") || (bitrate ?: 0) >= 900 ->
-                AudioQualityTier.Lossless
-            (bitrate ?: 0) >= 256 -> AudioQualityTier.High
-            bitrate != null -> AudioQualityTier.Standard
-            else -> null
-        } ?: continue
-        consider(tier, bitrate)
-    }
-
-    if (best == null) {
-        val format = item.optString("FORMAT").lowercase()
-        val bitrate = item.optInt("BITRATE", 0)
-            .takeIf { it > 0 }
-            ?: item.optInt("bitrate", 0).takeIf { it > 0 }
-        if (format.isNotBlank() || bitrate != null) {
-            val tier = when {
-                format.contains("flac") || (bitrate ?: 0) >= 900 -> AudioQualityTier.Lossless
-                (bitrate ?: 0) >= 256 -> AudioQualityTier.High
-                else -> AudioQualityTier.Standard
-            }
-            consider(tier, bitrate)
+            index > 0 && part.substring(0, index).trim().lowercase() in setOf("format", "bitrate", "br")
         }
-    }
-    return best
+    } || item.optString("FORMAT").isNotBlank() ||
+        item.optInt("BITRATE", 0) > 0 || item.optInt("bitrate", 0) > 0
+    return if (advertised) KuwoQualityHint(KUWO_MAX_TIER, KUWO_MAX_BITRATE_BPS) else null
 }

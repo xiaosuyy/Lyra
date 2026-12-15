@@ -43,7 +43,7 @@ class KugouPlaylistClient(
                     .put("token", session.token),
                 headers = mapOf("x-router" to "pubsongs.kugou.com"),
             )
-        }.getOrNull()
+        }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrNull()
 
         // The wire endpoint accepts at most 50 tracks. Translate the logical page to
         // its exact wire range; do not re-read from page 1 or mistake a partial wire

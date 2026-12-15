@@ -232,7 +232,7 @@ internal fun MeloXPlayPauseMorphGlyph(
             symbol = if (showing) MeloXSymbol.Pause else MeloXSymbol.Play,
             modifier = Modifier.size(boxSize),
             color = color,
-            variant = MeloXSymbolVariant.Fill,
+            variant = MeloXSymbolVariant.Emphasized,
             iconSize = fontSize,
         )
     }

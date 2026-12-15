@@ -1,5 +1,7 @@
 package com.lladlam.melox.ui.settings
 
+import com.lladlam.melox.ui.meloXUserMessage
+
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.foundation.background
@@ -153,7 +155,7 @@ private fun DailyHistoryPage(
             dateKeys = runCatching {
                 withContext(Dispatchers.IO) { DailyHistoryStore.listDateKeys(app, key) }
             }.onFailure {
-                error = it.message ?: "历史日推读取失败"
+                error = it.meloXUserMessage("历史日推读取失败")
             }.getOrDefault(emptyList())
             loading = false
         }
@@ -180,7 +182,7 @@ private fun DailyHistoryPage(
             runCatching {
                 withContext(Dispatchers.IO) { DailyHistoryStore.read(app, key, requestedKey) }
             }.onFailure {
-                error = it.message ?: "历史日推读取失败"
+                error = it.meloXUserMessage("历史日推读取失败")
             }.getOrNull()
         }
         entryLoading = false

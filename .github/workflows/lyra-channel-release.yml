@@ -4,26 +4,163 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version (semver, e.g. 0.7.6)'
+        description: 'Release version (semver, e.g. 1.0.4) — no default on purpose'
         required: true
-        default: '0.7.6'
       version_code:
-        description: 'Android versionCode (yyMMddHH)'
+        description: 'Android versionCode (yyMMddHH, must exceed the previous release)'
         required: true
-        default: '26112917'
 
 permissions:
   contents: write
 
+concurrency:
+  group: lyra-channel-release
+  cancel-in-progress: false
+
 jobs:
   release:
     runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      # Inputs go through env, never interpolated into shell scripts.
+      VERSION: ${{ inputs.version }}
+      VERSION_CODE: ${{ inputs.version_code }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Validate inputs and monotonicity
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # Normalize: accept an optional leading v, publish the bare
+          # semver as the tag/versionName (existing tags have no v).
+          RELEASE_VERSION="${VERSION#[vV]}"
+          if ! printf '%s' "$RELEASE_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$'; then
+            echo "::error::version '$VERSION' is not semver (expected e.g. 1.0.4, 1.0.4-beta.1, 1.0.4-security)"
+            exit 1
+          fi
+          # True semver precedence (sort -V gets this wrong: it ranks
+          # 1.0.4-beta ABOVE 1.0.4). Prerelease < release; a -security
+          # suffix is a stable security respin and ranks above the plain
+          # release of the same core version (matches the in-app updater).
+          cat > "$RUNNER_TEMP/semver.py" <<'PY'
+          import sys
+          def parse(v):
+              v = v.strip()
+              for prefix in ("android-", "v", "V"):
+                  if v.startswith(prefix):
+                      v = v[len(prefix):]; break
+              core, _, suffix = v.partition("-")
+              nums = tuple(int(x) for x in core.split("."))
+              if not suffix:
+                  rank = 1
+              elif suffix == "security" or suffix.startswith("security."):
+                  rank = 2
+              else:
+                  rank = 0
+              return nums, rank, suffix
+          def cmp(a, b):
+              na, ra, sa = parse(a); nb, rb, sb = parse(b)
+              if na != nb: return 1 if na > nb else -1
+              if ra != rb: return 1 if ra > rb else -1
+              if ra != 0: return 0
+              ia, ib = sa.split("."), sb.split(".")
+              for x, y in zip(ia, ib):
+                  if x == y: continue
+                  if x.isdigit() and y.isdigit():
+                      return 1 if int(x) > int(y) else -1
+                  if x.isdigit(): return -1
+                  if y.isdigit(): return 1
+                  return 1 if x > y else -1
+              return (len(ia) > len(ib)) - (len(ia) < len(ib))
+          cmd, args = sys.argv[1], sys.argv[2:]
+          if cmd == "gt":
+              sys.exit(0 if cmp(args[0], args[1]) > 0 else 1)
+          if cmd == "prerelease":
+              sys.exit(0 if parse(args[0])[1] == 0 else 1)
+          sys.exit(2)
+          PY
+          IS_PRERELEASE=false
+          if python3 "$RUNNER_TEMP/semver.py" prerelease "$RELEASE_VERSION"; then
+            IS_PRERELEASE=true
+          fi
+          echo "RELEASE_VERSION=$RELEASE_VERSION" >> "$GITHUB_ENV"
+          echo "IS_PRERELEASE=$IS_PRERELEASE" >> "$GITHUB_ENV"
+          echo "publishing $RELEASE_VERSION (prerelease=$IS_PRERELEASE)"
+          # version_code sanity: real yyMMddHH fields, and not absurdly in
+          # the future. A typo like 99999999 would otherwise poison the
+          # release line forever (no later code could exceed it). Two days
+          # of slack covers timezone-ahead inputs (UTC runner vs UTC+8).
+          if ! printf '%s' "$VERSION_CODE" | grep -Eq '^[0-9]{8}$'; then
+            echo "::error::version_code '$VERSION_CODE' must be 8 digits (yyMMddHH)"
+            exit 1
+          fi
+          YY=$((10#${VERSION_CODE:0:2})); MM=$((10#${VERSION_CODE:2:2}))
+          DD=$((10#${VERSION_CODE:4:2})); HH=$((10#${VERSION_CODE:6:2}))
+          MAX_CODE="$(date -u -d '+2 days' +%y%m%d%H)"
+          if [ "$YY" -lt 24 ] || [ "$MM" -lt 1 ] || [ "$MM" -gt 12 ] || \
+             [ "$DD" -lt 1 ] || [ "$DD" -gt 31 ] || [ "$HH" -gt 23 ] || \
+             [ "$VERSION_CODE" -gt "$MAX_CODE" ]; then
+            echo "::error::version_code '$VERSION_CODE' is not a plausible yyMMddHH (max sane value today: $MAX_CODE); refusing to poison the release line"
+            exit 1
+          fi
+          # Refuse to overwrite an existing release OR bare tag, in either
+          # the bare or v-prefixed spelling.
+          for TAG in "$RELEASE_VERSION" "v$RELEASE_VERSION"; do
+            if gh release view "$TAG" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+              echo "::error::release $TAG already exists; refusing to clobber its assets. Bump the version."
+              exit 1
+            fi
+            if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/$TAG" >/dev/null 2>&1; then
+              echo "::error::tag $TAG already exists; refusing to reuse it. Bump the version."
+              exit 1
+            fi
+          done
+          # Version monotonicity vs the latest stable release (semver, so
+          # 1.0.4-beta does not outrank 1.0.4 and cannot become latest).
+          LATEST_TAG="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq '.tag_name // empty' 2>/dev/null || true)"
+          echo "latest published release: ${LATEST_TAG:-<none>}"
+          if [ -n "$LATEST_TAG" ] && [ "$LATEST_TAG" != "dev-latest" ]; then
+            if ! python3 "$RUNNER_TEMP/semver.py" gt "$RELEASE_VERSION" "$LATEST_TAG"; then
+              echo "::error::version $RELEASE_VERSION is not greater than latest release $LATEST_TAG (semver precedence: prerelease < release < -security respin)"
+              exit 1
+            fi
+          fi
+          # version_code monotonicity vs the highest marker recorded in ANY
+          # release's notes (prereleases included, so beta users are never
+          # downgraded). The marker is anchored to the exact HTML comment
+          # this workflow appends, so quoted text in notes cannot forge it.
+          PREV_CODE="$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --jq '.[] | .body // ""' 2>/dev/null \
+            | grep -oE '<!-- versionCode: [0-9]+ -->' | grep -oE '[0-9]+' | sort -n | tail -n1 || true)"
+          if [ -n "$PREV_CODE" ]; then
+            if [ "$VERSION_CODE" -le "$PREV_CODE" ]; then
+              echo "::error::version_code $VERSION_CODE must exceed the highest previous release versionCode $PREV_CODE (otherwise users get INSTALL_FAILED_VERSION_DOWNGRADE)"
+              exit 1
+            fi
+          else
+            echo "::warning::no previous release notes carry a versionCode marker; version_code monotonicity could not be verified automatically"
+          fi
+
+      - name: Check signing secrets are present
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          missing=""
+          [ -n "${KEYSTORE_B64:-}" ] || missing="$missing KEYSTORE_B64"
+          [ -n "${KEYSTORE_PASSWORD:-}" ] || missing="$missing KEYSTORE_PASSWORD"
+          [ -n "${KEY_PASSWORD:-}" ] || missing="$missing KEY_PASSWORD"
+          if [ -n "$missing" ]; then
+            echo "::error::missing required repository secrets:$missing"
+            exit 1
+          fi
 
       - name: Set up JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00 # v4.7.1
         with:
           distribution: temurin
           java-version: 21
@@ -39,59 +176,87 @@ jobs:
           yes | "$SDKMANAGER" --licenses >/dev/null || true
           "$SDKMANAGER" "platforms;android-37.0" "build-tools;37.0.0" "platform-tools" "cmake;3.22.1" "ndk;29.0.14206865"
 
-      - name: Decode keystore
-        run: |
-          mkdir -p android/app
-          echo "$KEYSTORE_B64" | base64 -d > android/app/neri.jks
+      - name: Decode keystore (outside the workspace)
         env:
           KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/neri.jks"
+          chmod 600 "$RUNNER_TEMP/neri.jks"
 
-      - name: Build signed release APKs (Lyra identity)
-        env:
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+      - name: Unit tests
         run: |
           set -euo pipefail
           cd android
           sed -i 's/\r$//' gradlew
           chmod +x gradlew
+          ./gradlew :app:testDebugUnitTest --no-daemon --max-workers=2 --stacktrace
+
+      # Same lint gate as CI, on the release variant with the shipped
+      # identity (lint packages nothing, so no signing material needed).
+      - name: Lint release variant
+        run: |
+          set -euo pipefail
+          cd android
+          ./gradlew :app:lintRelease --no-daemon --max-workers=2 --stacktrace \
+            -PmeloxApplicationId=com.lyra.player \
+            -PmeloxAppLabel=Lyra \
+            -PmeloxVersionName="$RELEASE_VERSION" \
+            -PmeloxVersionCode="$VERSION_CODE" \
+            -PmeloxUpdateRepo=xiaosuyy/Lyra \
+            -PmeloxUpdateCheckIntervalMs=0
+
+      # Signing passwords travel via environment variables (read by
+      # app/build.gradle.kts), never as -P arguments on the command line.
+      - name: Build signed release APKs (Lyra identity)
+        env:
+          MELOX_RELEASE_STORE_FILE: ${{ runner.temp }}/neri.jks
+          MELOX_RELEASE_STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          MELOX_RELEASE_KEY_ALIAS: key0
+          MELOX_RELEASE_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          cd android
           ./gradlew :app:assembleRelease --no-daemon --max-workers=2 --stacktrace \
             -PmeloxApplicationId=com.lyra.player \
             -PmeloxAppLabel=Lyra \
-            -PmeloxVersionName="${{ inputs.version }}" \
-            -PmeloxVersionCode="${{ inputs.version_code }}" \
+            -PmeloxVersionName="$RELEASE_VERSION" \
+            -PmeloxVersionCode="$VERSION_CODE" \
             -PmeloxUpdateRepo=xiaosuyy/Lyra \
-            -PmeloxUpdateCheckIntervalMs=0 \
-            -PmeloxReleaseStoreFile=app/neri.jks \
-            -PmeloxReleaseStorePassword="$KEYSTORE_PASSWORD" \
-            -PmeloxReleaseKeyAlias=key0 \
-            -PmeloxReleaseKeyPassword="$KEY_PASSWORD"
+            -PmeloxUpdateCheckIntervalMs=0
 
       - name: Collect release assets
         run: |
           set -euo pipefail
           mkdir -p /tmp/assets
           cp android/app/build/outputs/apk/release/app-arm64-v8a-release.apk \
-             "/tmp/assets/Lyra-${{ inputs.version }}-arm64-v8a.apk"
+             "/tmp/assets/Lyra-${RELEASE_VERSION}-arm64-v8a.apk"
           cp android/app/build/outputs/apk/release/app-armeabi-v7a-release.apk \
-             "/tmp/assets/Lyra-${{ inputs.version }}-armeabi-v7a.apk"
-          cp "/tmp/assets/Lyra-${{ inputs.version }}-arm64-v8a.apk" \
-             "/tmp/assets/Lyra-${{ inputs.version }}.apk"
+             "/tmp/assets/Lyra-${RELEASE_VERSION}-armeabi-v7a.apk"
+          cp "/tmp/assets/Lyra-${RELEASE_VERSION}-arm64-v8a.apk" \
+             "/tmp/assets/Lyra-${RELEASE_VERSION}.apk"
           ls -l /tmp/assets
 
       - name: Create GitHub release
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           cp LYRA_RELEASE_NOTES.md /tmp/notes.md
-          if gh release view "${{ inputs.version }}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            gh release edit "${{ inputs.version }}" --repo "${GITHUB_REPOSITORY}" \
-              --title "Lyra ${{ inputs.version }}" --notes-file /tmp/notes.md
-            gh release upload "${{ inputs.version }}" --repo "${GITHUB_REPOSITORY}" \
-              /tmp/assets/*.apk --clobber
-          else
-            gh release create "${{ inputs.version }}" --repo "${GITHUB_REPOSITORY}" \
-              --title "Lyra ${{ inputs.version }}" --notes-file /tmp/notes.md \
-              /tmp/assets/*.apk
+          # Record versionCode so the next run can enforce monotonicity.
+          printf '\n\n<!-- versionCode: %s -->\n' "$VERSION_CODE" >> /tmp/notes.md
+          # A prerelease version (-beta/-rc/...) is published as a GitHub
+          # prerelease so it never becomes "latest" or reaches the stable
+          # update channel; -security respins stay stable (see validator).
+          RELEASE_FLAGS=(--latest)
+          if [ "${IS_PRERELEASE:-false}" = "true" ]; then
+            RELEASE_FLAGS=(--prerelease)
           fi
+          gh release create "$RELEASE_VERSION" --repo "${GITHUB_REPOSITORY}" \
+            "${RELEASE_FLAGS[@]}" \
+            --title "Lyra ${RELEASE_VERSION}" --notes-file /tmp/notes.md \
+            /tmp/assets/*.apk
+
+      - name: Remove keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/neri.jks"

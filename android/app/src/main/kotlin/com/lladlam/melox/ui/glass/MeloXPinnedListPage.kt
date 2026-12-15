@@ -177,10 +177,10 @@ fun MeloXPinnedListPage(
                         Text(
                             it,
                             modifier = Modifier.graphicsLayer { alpha = collapseProgress },
-                            fontSize = 11.sp,
+                            fontSize = 12.sp,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
-                            color = MaterialTheme.colorScheme.onBackground.copy(alpha = .56f),
+                            color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.68f),
                         )
                     }
                 }

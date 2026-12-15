@@ -317,7 +317,42 @@ fun MeloXQueuePanel(
                         }
                     }
 
-                    item(key = "continue-title") { QueueSectionTitle("继续播放") }
+                    item(key = "continue-title") {
+                        var confirmClear by remember { mutableStateOf(false) }
+                        LaunchedEffect(confirmClear) {
+                            if (confirmClear) {
+                                kotlinx.coroutines.delay(4_000L)
+                                confirmClear = false
+                            }
+                        }
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            QueueSectionTitle("继续播放")
+                            if (interactive && state.queue.size > 1) {
+                                Text(
+                                    if (confirmClear) "确认清空（保留当前）？" else "清空队列",
+                                    color = Color.White.copy(alpha = if (confirmClear) .95f else .62f),
+                                    fontSize = 14.sp,
+                                    fontWeight = if (confirmClear) FontWeight.SemiBold else FontWeight.Normal,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable {
+                                            onInteract()
+                                            if (confirmClear) {
+                                                state.clearQueue()
+                                                confirmClear = false
+                                            } else {
+                                                confirmClear = true
+                                            }
+                                        }
+                                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                                )
+                            }
+                        }
+                    }
                     if (continuing.isEmpty()) {
                         item(key = "continue-empty") {
                             Box(Modifier.fillMaxWidth().height(96.dp), contentAlignment = Alignment.Center) {
@@ -588,11 +623,27 @@ private fun QueueRow(
             Text(entry.title, color = Color.White, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(entry.artist, color = Color.White.copy(alpha = .58f), fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 2.dp))
         }
+        if (interactive) {
+            MeloXSymbolIcon(
+                symbol = MeloXSymbol.Xmark,
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(RoundedCornerShape(18.dp))
+                    .clickable {
+                        onInteract()
+                        state.removeQueueEntry(entry)
+                    }
+                    .padding(7.dp),
+                color = Color.White.copy(alpha = 0.62f),
+                iconSize = 16.sp,
+                contentDescription = "从队列删除",
+            )
+        }
         if (entry.index > state.currentIndex) {
             MeloXSymbolIcon(
                 symbol = MeloXSymbol.List,
                 modifier = Modifier.size(22.dp),
-                color = Color.White.copy(alpha = .48f),
+                color = Color.White.copy(alpha = 0.62f),
                 iconSize = 20.sp,
                 contentDescription = "调整播放顺序",
             )

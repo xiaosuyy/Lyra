@@ -7,7 +7,6 @@ import com.lladlam.melox.core.music.model.MusicSource
 import com.lladlam.melox.core.music.model.MusicTrack
 import com.lladlam.melox.core.music.model.PlaybackResolution
 import com.lladlam.melox.core.music.provider.MusicCapability
-import com.lladlam.melox.core.music.provider.ThirdPartyMusicSourceConsentStore
 import com.lladlam.melox.core.plugin.PluginMusicProvider
 
 /**
@@ -48,7 +47,9 @@ object PlaybackFallbackShop {
             val thirdPartyResolver = ThirdPartyPlaybackResolver(
                 context = app,
                 enabledProvider = {
-                    ThirdPartyMusicSourceConsentStore.enabled(app) && PlaybackFallbackModeStore.enabled(app)
+                    // Consent must be under the current agreement version.
+                    PlaybackFallbackModeStore.thirdPartyConsentCurrent(app) &&
+                        PlaybackFallbackModeStore.enabled(app)
                 },
                 membershipOnlyProvider = { PlaybackFallbackModeStore.membershipOnly(app) },
                 pluginResolvers = {
@@ -60,18 +61,71 @@ object PlaybackFallbackShop {
                 },
             )
             val chain = PlaybackFallbackChain(crossProvider, thirdPartyResolver, preferCrossProvider = true)
-            val result = chain.resolve(track, quality, membershipFailure) ?: return@runCatching null
+            val outcome = chain.resolveOutcome(track, quality, membershipFailure)
+            val result = outcome.resolution ?: return@runCatching null
+            // Expired URL discarded, never revived for a download.
+            val expiry = result.expiresAtEpochMs
+            if (expiry != null && expiry <= System.currentTimeMillis()) {
+                Log.w(TAG, "download fallback rejected expired url")
+                return@runCatching null
+            }
+            // Downloads must never take a preview clip or an unverified
+            // title/artist match: both are playback-only last resorts.
+            if (result.isPreview || !result.matchVerified) {
+                Log.w(
+                    TAG,
+                    "download fallback rejected preview=${result.isPreview} " +
+                        "verified=${result.matchVerified} reason=${outcome.reason}",
+                )
+                return@runCatching null
+            }
             PlaybackResolution.Playable(
                 url = result.url,
                 requestHeaders = result.requestHeaders,
                 requestedQuality = quality,
-                actualQuality = result.thirdParty?.actualQuality
-                    ?: result.crossProvider?.actualQuality
-                    ?: quality,
+                // Honest actual quality: unknown stays null, never echo the
+                // requested tier as if it were measured.
+                actualQuality = result.actualQuality,
                 expiresAtEpochMs = result.expiresAtEpochMs,
             )
         }.onFailure {
             Log.w(TAG, "download fallback failed: ${it.javaClass.simpleName} ${it.message}")
         }.getOrNull()
+    }
+
+    /**
+     * Download fallback judged from the native resolution itself, so
+     * MembershipOnly semantics cover region and preview/degraded too —
+     * callers previously passed only Subscription/Copyright, so a
+     * region-restricted or preview-only track never entered fallback
+     * under MembershipOnly, and a degraded native stream was downloaded
+     * at the low tier without trying for better.
+     */
+    fun resolveForNative(
+        context: Context,
+        track: MusicTrack,
+        quality: AudioQualityTier,
+        native: PlaybackResolution,
+    ): PlaybackResolution.Playable? {
+        val membershipFailure = when (native) {
+            PlaybackResolution.SubscriptionRequired,
+            PlaybackResolution.RegionRestricted,
+            PlaybackResolution.CopyrightRestricted,
+            is PlaybackResolution.Preview,
+            -> true
+            is PlaybackResolution.Playable -> PlaybackQualityHonesty.isDegraded(
+                track.id.sourceId.builtIn,
+                quality,
+                PlaybackQualityHonesty.honestActualQuality(
+                    track.id.sourceId.builtIn,
+                    native.actualQuality,
+                    native.bitrate,
+                    native.format,
+                    track.bestBitrate,
+                ),
+            )
+            else -> false
+        }
+        return resolve(context, track, quality, membershipFailure)
     }
 }

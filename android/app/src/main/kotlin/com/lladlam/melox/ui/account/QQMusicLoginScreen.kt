@@ -1,5 +1,7 @@
 package com.lladlam.melox.ui.account
 
+import com.lladlam.melox.ui.meloXUserMessage
+
 import android.Manifest
 import android.content.ContentValues
 import android.content.Context
@@ -40,7 +42,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.CircularProgressIndicator
+import com.lladlam.melox.ui.glass.MeloXLoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -83,7 +85,6 @@ import com.lladlam.melox.core.provider.qqmusic.QQMusicSessionStore
 import com.lladlam.melox.ui.glass.MeloXShapes
 import com.lladlam.melox.ui.glass.MeloXSymbol
 import com.lladlam.melox.ui.glass.MeloXSymbolIcon
-import com.lladlam.melox.ui.glass.MeloXIosTopBar
 import com.lladlam.melox.ui.glass.meloXLiquidButton
 import com.lladlam.melox.ui.legal.MeloXLegalLinks
 import com.lladlam.melox.ui.theme.isMeloXDarkTheme
@@ -129,7 +130,7 @@ fun QQMusicLoginScreen(
                 actionMessage = activityContext.getString(R.string.account_qr_saved, location)
             }.onFailure { failure ->
                 actionFailed = true
-                actionMessage = failure.message ?: activityContext.getString(R.string.account_qr_save_failed)
+                actionMessage = failure.meloXUserMessage(activityContext.getString(R.string.account_qr_save_failed))
             }
             saving = false
         }
@@ -192,7 +193,7 @@ fun QQMusicLoginScreen(
                         val verified = runCatchingCancellable {
                             QQMusicApiClient(sessionProvider = { session }).accountProfile(session)
                         }.onFailure {
-                            error = it.message ?: activityContext.getString(R.string.account_qq_verify_failed)
+                            error = it.meloXUserMessage(activityContext.getString(R.string.account_qq_verify_failed))
                         }.isSuccess
                         if (!verified) return@LaunchedEffect
                         QQMusicSessionStore.write(
@@ -222,20 +223,9 @@ fun QQMusicLoginScreen(
             .background(MaterialTheme.colorScheme.background)
             .statusBarsPadding(),
     ) {
-        MeloXIosTopBar(
+        MeloXLoginHeader(
             title = stringResource(R.string.account_login_qq),
-            contentPadding = PaddingValues(horizontal = 10.dp),
-            navigation = {
-                MeloXSymbolIcon(
-                    symbol = MeloXSymbol.ChevronLeft,
-                    modifier = Modifier
-                        .size(44.dp)
-                        .clickable(onClick = onDismiss),
-                    color = MaterialTheme.colorScheme.onBackground,
-                    iconSize = 24.sp,
-                    contentDescription = stringResource(R.string.player_back),
-                )
-            },
+            onBack = onDismiss,
         )
 
         QQMusicLoginMethodSelector(
@@ -268,7 +258,7 @@ fun QQMusicLoginScreen(
                             .background(MaterialTheme.colorScheme.surfaceVariant),
                         contentAlignment = Alignment.Center,
                     ) {
-                        CircularProgressIndicator()
+                        MeloXLoadingIndicator()
                     }
                 } else {
                     val bitmap = remember(currentSession) {

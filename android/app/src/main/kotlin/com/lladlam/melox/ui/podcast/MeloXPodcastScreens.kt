@@ -1,10 +1,16 @@
 package com.lladlam.melox.ui.podcast
 
+import com.lladlam.melox.ui.meloXUserMessage
+
 import androidx.compose.runtime.saveable.rememberSaveable
 import com.lladlam.melox.ui.state.rememberRetainedPageState
 
 import com.lladlam.melox.ui.layout.LocalMeloXListDetail
 import com.lladlam.melox.ui.layout.rememberMeloXDetailSelection
+import com.lladlam.melox.core.music.model.MusicSource
+import com.lladlam.melox.ui.library.providerAccountKey
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
@@ -20,6 +26,7 @@ import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.animation.core.Animatable
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -38,7 +45,10 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.CircularProgressIndicator
+import com.lladlam.melox.ui.glass.MeloXEmptyState
+import com.lladlam.melox.ui.glass.MeloXLoadingIndicator
+import com.lladlam.melox.ui.glass.MeloXLoadingState
+import com.lladlam.melox.ui.glass.MeloXRowCover
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
@@ -62,7 +72,6 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
-import coil3.compose.AsyncImage
 import com.lladlam.melox.core.account.NeteaseSessionStore
 import com.lladlam.melox.core.network.MeloXPodcast
 import com.lladlam.melox.core.network.MeloXPodcastCategory
@@ -78,6 +87,7 @@ import com.lladlam.melox.ui.layout.rememberMeloXStableStatusBarHeight
 import com.lladlam.melox.ui.glass.MeloXShapes
 import com.lladlam.melox.ui.glass.MeloXSymbol
 import com.lladlam.melox.ui.glass.MeloXSymbolIcon
+import com.lladlam.melox.ui.glass.MeloXAsyncImage
 import com.lladlam.melox.ui.animation.meloXCategoryEnter
 import com.lladlam.melox.ui.animation.meloXCategoryExit
 import com.lladlam.melox.ui.animation.MeloXPageBoundsTransform
@@ -159,17 +169,22 @@ fun MeloXPodcastScreen(
     // visible=false（已退出过渡），返回时不会重新 enter —— 详情 hero 的 exit
     // 找不到配对对象，morph 回卡片就没了。搜索页用 selectedDetail?.key 驱动卡片
     // visible，selectedDetail 返回时清零，所以卡片会重新 enter 配上。
-    var selectedPodcastId by rememberSaveable(initialPodcastId) {
+    var resumeTick by remember { mutableIntStateOf(0) }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { resumeTick++ }
+    val accountKey = remember(context, resumeTick) {
+        providerAccountKey(context, MusicSource.Netease)
+    }
+    var selectedPodcastId by rememberSaveable(initialPodcastId, accountKey) {
         mutableStateOf(initialPodcastId)
     }
-    var selectedCardKey by rememberSaveable { mutableStateOf<String?>(null) }
+    var selectedCardKey by rememberSaveable(accountKey) { mutableStateOf<String?>(null) }
     // 详情端的内容态：podcast 对象 + 配对 key。返回时都不清，退出过渡里详情
     // hero 才有东西画、才有 key 配对。
-    var detailPodcast by rememberRetainedPageState(initialPodcastId) {
+    var detailPodcast by rememberRetainedPageState(initialPodcastId, accountKey) {
         mutableStateOf(initialPodcastId?.let { MeloXPodcast(id = it, name = "播客") })
     }
-    var detailArtworkKey by rememberSaveable(initialPodcastId) { mutableStateOf<String?>(null) }
-    var subscriptionGeneration by rememberSaveable { mutableIntStateOf(0) }
+    var detailArtworkKey by rememberSaveable(initialPodcastId, accountKey) { mutableStateOf<String?>(null) }
+    var subscriptionGeneration by rememberSaveable(accountKey) { mutableIntStateOf(0) }
 
     BackHandler(enabled = selectedPodcastId != null) {
         if (initialPodcastId != null) onExit?.invoke() else selectedPodcastId = null
@@ -266,14 +281,26 @@ private fun PodcastHome(
 ) {
     val context = LocalContext.current.applicationContext
     val scope = rememberCoroutineScope()
-    var payload by rememberRetainedPageState(subscriptionsOnly) { mutableStateOf(PodcastHomePayload()) }
-    var selectedCategory by rememberRetainedPageState { mutableStateOf<MeloXPodcastCategory?>(null) }
-    var categoryPodcasts by rememberRetainedPageState(selectedCategory?.id) { mutableStateOf<List<MeloXPodcast>>(emptyList()) }
-    var loading by remember { mutableStateOf(payload.isEmpty) }
-    var categoryLoading by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
-    var manualReload by rememberSaveable { mutableIntStateOf(0) }
-    var homeLoaded by rememberRetainedPageState(reloadToken, manualReload, subscriptionsOnly) { mutableStateOf(false) }
+    var resumeTick by remember { mutableIntStateOf(0) }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { resumeTick++ }
+    val accountKey = remember(context, resumeTick) {
+        providerAccountKey(context, MusicSource.Netease)
+    }
+    var payload by rememberRetainedPageState(subscriptionsOnly, accountKey) { mutableStateOf(PodcastHomePayload()) }
+    var selectedCategory by rememberRetainedPageState(accountKey) { mutableStateOf<MeloXPodcastCategory?>(null) }
+    var categoryPodcasts by rememberRetainedPageState(selectedCategory?.id, accountKey) { mutableStateOf<List<MeloXPodcast>>(emptyList()) }
+    var categoryHasMore by remember(selectedCategory?.id, accountKey) { mutableStateOf(false) }
+    var categoryTotal by remember(selectedCategory?.id, accountKey) { mutableIntStateOf(0) }
+    var categoryError by remember(selectedCategory?.id, accountKey) { mutableStateOf<String?>(null) }
+    var categoryLoadingMore by remember(selectedCategory?.id, accountKey) { mutableStateOf(false) }
+    var subscriptionsHasMore by remember(accountKey) { mutableStateOf(false) }
+    var subscriptionsLoadingMore by remember(accountKey) { mutableStateOf(false) }
+    var loading by remember(accountKey) { mutableStateOf(payload.isEmpty) }
+    var categoryLoading by remember(accountKey) { mutableStateOf(false) }
+    var error by remember(accountKey) { mutableStateOf<String?>(null) }
+    var manualReload by rememberSaveable(accountKey) { mutableIntStateOf(0) }
+    var categoryReload by rememberSaveable(accountKey) { mutableIntStateOf(0) }
+    var homeLoaded by rememberRetainedPageState(reloadToken, manualReload, subscriptionsOnly, accountKey) { mutableStateOf(false) }
 
     suspend fun loadHome() {
         loading = true
@@ -282,8 +309,10 @@ private fun PodcastHome(
             coroutineScope {
                 if (subscriptionsOnly) {
                     val loggedIn = NeteaseSessionStore.containsMusicU(NeteaseSessionStore.readCookie(context))
+                    val page = if (loggedIn) client.subscribedPodcasts(limit = 100) else null
+                    subscriptionsHasMore = page?.hasMore == true
                     PodcastHomePayload(
-                        subscriptions = if (loggedIn) client.subscribedPodcasts(limit = 100).values else emptyList(),
+                        subscriptions = page?.values.orEmpty(),
                     )
                 } else {
                     val featured = async { client.featuredPodcasts() }
@@ -297,27 +326,68 @@ private fun PodcastHome(
                 }
             }
         }.onSuccess { payload = it; homeLoaded = true }
-            .onFailure { error = it.message ?: "播客加载失败" }
+            .onFailure { error = it.meloXUserMessage("播客加载失败") }
         loading = false
     }
 
-    LaunchedEffect(reloadToken, manualReload, subscriptionsOnly) {
+    LaunchedEffect(reloadToken, manualReload, subscriptionsOnly, accountKey) {
         if (homeLoaded) return@LaunchedEffect
         // 推入动画期间只画加载态，数据等滑动跑完再拉（详见 deferLoadMillis 注释）。
         if (deferLoadMillis > 0) delay(deferLoadMillis)
         loadHome()
     }
-    LaunchedEffect(selectedCategory?.id) {
+    LaunchedEffect(selectedCategory?.id, categoryReload, accountKey) {
         val category = selectedCategory ?: run {
             categoryPodcasts = emptyList()
+            categoryError = null
             return@LaunchedEffect
         }
-        if (categoryPodcasts.isNotEmpty()) return@LaunchedEffect
+        if (categoryPodcasts.isNotEmpty() && categoryReload == 0) return@LaunchedEffect
         categoryLoading = true
-        runCatching { client.podcastsByCategory(category.id, offset = 0, limit = 30).values }
-            .onSuccess { loaded -> if (selectedCategory?.id == category.id) categoryPodcasts = loaded }
-            .onFailure { error = it.message ?: "分类加载失败" }
+        categoryError = null
+        runCatching { client.podcastsByCategory(category.id, offset = 0, limit = 30) }
+            .onSuccess { page ->
+                if (selectedCategory?.id == category.id) {
+                    categoryPodcasts = page.values
+                    categoryHasMore = page.hasMore
+                    categoryTotal = page.totalCount
+                }
+            }
+            .onFailure {
+                if (selectedCategory?.id == category.id) {
+                    categoryError = it.meloXUserMessage("分类加载失败")
+                }
+            }
         categoryLoading = false
+    }
+
+    suspend fun loadMoreCategory() {
+        val category = selectedCategory ?: return
+        if (categoryLoading || categoryLoadingMore || !categoryHasMore) return
+        categoryLoadingMore = true
+        categoryError = null
+        runCatching {
+            client.podcastsByCategory(category.id, offset = categoryPodcasts.size, limit = 30)
+        }.onSuccess { page ->
+            if (selectedCategory?.id == category.id) {
+                categoryPodcasts = categoryPodcasts + page.values
+                categoryHasMore = page.hasMore && page.values.isNotEmpty()
+                categoryTotal = page.totalCount
+            }
+        }.onFailure { categoryError = it.meloXUserMessage("分类加载失败") }
+        categoryLoadingMore = false
+    }
+
+    suspend fun loadMoreSubscriptions() {
+        if (subscriptionsLoadingMore || !subscriptionsHasMore) return
+        subscriptionsLoadingMore = true
+        runCatching {
+            client.subscribedPodcasts(offset = payload.subscriptions.size, limit = 100)
+        }.onSuccess { page ->
+            payload = payload.copy(subscriptions = payload.subscriptions + page.values)
+            subscriptionsHasMore = page.hasMore && page.values.isNotEmpty()
+        }.onFailure { error = it.meloXUserMessage("订阅加载失败") }
+        subscriptionsLoadingMore = false
     }
 
     // ⚠ 2026-09-29：状态栏避让不再打在 LazyColumn 的 modifier 上（那会把滚动视口压到
@@ -327,8 +397,11 @@ private fun PodcastHome(
     val statusBarTopIfNeeded = if (applyStatusBarPadding) rememberMeloXStableStatusBarHeight() else 0.dp
 
     PullToRefreshBox(
-        isRefreshing = loading,
-        onRefresh = { manualReload++ },
+        isRefreshing = loading || categoryLoading,
+        onRefresh = {
+            manualReload++
+            if (selectedCategory != null) categoryReload++
+        },
         modifier = Modifier.fillMaxSize(),
     ) {
         val podcastListState = rememberLazyListState()
@@ -384,6 +457,14 @@ private fun PodcastHome(
                                 selectedArtworkKey,
                             )
                         }
+                        if (subscriptionsHasMore) {
+                            item(key = "subscriptions-more") {
+                                PodcastLoadMoreRow(
+                                    text = "已显示 ${payload.subscriptions.size} 个订阅，还有更多",
+                                    loading = subscriptionsLoadingMore,
+                                ) { scope.launch { loadMoreSubscriptions() } }
+                            }
+                        }
                     } else if (!loading) {
                         item(key = "empty-subscriptions") {
                             PodcastEmptyState(
@@ -402,10 +483,34 @@ private fun PodcastHome(
                             personalized = payload.personalized,
                             categoryPodcasts = categoryPodcasts,
                             categoryLoading = categoryLoading,
+                            categoryError = categoryError,
+                            onRetryCategory = { categoryReload++ },
                             onPodcast = onPodcast,
                             sharedTransitionScope = sharedTransitionScope,
                             selectedArtworkKey = selectedArtworkKey,
                         )
+                    }
+                    if (selectedCategory != null && categoryPodcasts.isNotEmpty()) {
+                        item(key = "category-more") {
+                            when {
+                                categoryError != null -> PodcastLoadMoreRow(
+                                    text = categoryError.orEmpty(),
+                                    loading = false,
+                                    actionLabel = "重试",
+                                ) { scope.launch { loadMoreCategory() } }
+                                categoryHasMore -> PodcastLoadMoreRow(
+                                    text = "已显示 ${categoryPodcasts.size}" +
+                                        if (categoryTotal > categoryPodcasts.size) " / $categoryTotal 个" else " 个",
+                                    loading = categoryLoadingMore,
+                                ) { scope.launch { loadMoreCategory() } }
+                                else -> Text(
+                                    "已显示全部 ${categoryPodcasts.size} 个",
+                                    color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.62f),
+                                    fontSize = 12.sp,
+                                    modifier = Modifier.padding(horizontal = 20.dp),
+                                )
+                            }
+                        }
                     }
                     if (payload.featured.isNotEmpty()) {
                         item(key = "featured") {
@@ -455,6 +560,8 @@ private fun PodcastSection(
     sharedTransitionScope: SharedTransitionScope? = null,
     selectedArtworkKey: String? = null,
     loading: Boolean = false,
+    error: String? = null,
+    onRetry: (() -> Unit)? = null,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         // loading 指示器挂在标题行右侧，不额外占布局高度：独立占位的 120dp
@@ -469,21 +576,33 @@ private fun PodcastSection(
             )
             if (loading) {
                 Spacer(Modifier.weight(1f))
-                CircularProgressIndicator(
-                    modifier = Modifier.padding(end = 20.dp).size(16.dp),
-                    strokeWidth = 2.dp,
-                )
+                MeloXLoadingIndicator(Modifier.padding(end = 20.dp), compact = true)
             }
         }
         if (podcasts.isEmpty()) {
-            PodcastEmptyState("暂无播客")
+            if (error != null && !loading) {
+                Column(
+                    Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(error, color = MaterialTheme.colorScheme.error, textAlign = TextAlign.Center)
+                    onRetry?.let { retry ->
+                        MeloXGlassButton(retry, style = MeloXGlassButtonStyle.BorderedProminent) {
+                            Text("重试")
+                        }
+                    }
+                }
+            } else {
+                if (loading) Box(Modifier.fillMaxWidth().height(120.dp), contentAlignment = Alignment.Center) { MeloXLoadingIndicator() } else PodcastEmptyState("暂无播客")
+            }
         } else {
             LazyRow(
                 contentPadding = PaddingValues(horizontal = 16.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                itemsIndexed(podcasts, key = { index, podcast -> "podcast-$index-${podcast.id}" }) { _, podcast ->
-                    val artworkKey = podcastArtworkKey(sectionKey, podcast.id)
+                itemsIndexed(podcasts, key = { index, podcast -> "podcast-$sectionKey-$index-${podcast.id}" }) { index, podcast ->
+                    val artworkKey = podcastArtworkKey(sectionKey, podcast.id) + ":$index"
                     PodcastCardVisibility(
                         artworkKey = artworkKey,
                         selectedArtworkKey = selectedArtworkKey,
@@ -507,7 +626,7 @@ private fun PodcastSection(
                                     .aspectRatio(1f)
                                     .clip(RoundedCornerShape(18.dp)),
                             ) {
-                                AsyncImage(
+                                MeloXAsyncImage(
                                     model = podcast.artworkUrl,
                                     contentDescription = null,
                                     contentScale = ContentScale.Crop,
@@ -566,6 +685,8 @@ private fun PodcastPrimarySection(
     personalized: List<MeloXPodcast>,
     categoryPodcasts: List<MeloXPodcast>,
     categoryLoading: Boolean,
+    categoryError: String? = null,
+    onRetryCategory: (() -> Unit)? = null,
     onPodcast: (MeloXPodcast, String) -> Unit,
     sharedTransitionScope: SharedTransitionScope?,
     selectedArtworkKey: String?,
@@ -589,7 +710,39 @@ private fun PodcastPrimarySection(
             sharedTransitionScope = sharedTransitionScope,
             selectedArtworkKey = selectedArtworkKey,
             loading = categoryLoading,
+            error = if (category == null) null else categoryError,
+            onRetry = onRetryCategory,
         )
+    }
+}
+
+@Composable
+private fun PodcastLoadMoreRow(
+    text: String,
+    loading: Boolean,
+    actionLabel: String = "加载更多",
+    onClick: () -> Unit,
+) {
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 20.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text,
+            color = MaterialTheme.colorScheme.onBackground.copy(alpha = .5f),
+            fontSize = 12.sp,
+            modifier = Modifier.weight(1f),
+        )
+        if (loading) {
+            MeloXLoadingIndicator(compact = true)
+        } else {
+            Text(
+                actionLabel,
+                color = MaterialTheme.colorScheme.primary,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.clickable(onClick = onClick).padding(8.dp),
+            )
+        }
     }
 }
 
@@ -635,17 +788,69 @@ private fun PodcastDetail(
     val programsFailedMessage = stringResource(R.string.podcast_episodes_failed)
     val subscribedLabel = stringResource(R.string.podcast_subscribed)
     val subscribeLabel = stringResource(R.string.podcast_subscribe)
-    var podcast by rememberRetainedPageState(initialPodcast.id) { mutableStateOf(initialPodcast) }
+    var resumeTick by remember { mutableIntStateOf(0) }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { resumeTick++ }
+    val accountKey = remember(context, resumeTick) {
+        providerAccountKey(context, MusicSource.Netease)
+    }
+    var podcast by rememberRetainedPageState(initialPodcast.id, accountKey) { mutableStateOf(initialPodcast) }
     // 兜底 key 用 initialPodcast.id：详情数据被接口刷新替换后 podcast 会变，id 不变。
     val artworkKey = artworkSharedKey ?: podcastArtworkKey(PodcastPrimarySectionKey, initialPodcast.id)
-    var programs by rememberRetainedPageState(initialPodcast.id) { mutableStateOf<List<MeloXPodcastProgram>>(emptyList()) }
-    var loading by remember(initialPodcast.id) { mutableStateOf(programs.isEmpty()) }
-    var subscribing by remember(initialPodcast.id) { mutableStateOf(false) }
-    var error by remember(initialPodcast.id) { mutableStateOf<String?>(null) }
-    var reloadKey by rememberSaveable(initialPodcast.id) { mutableIntStateOf(0) }
-    var programsLoaded by rememberRetainedPageState(initialPodcast.id, reloadKey) { mutableStateOf(false) }
+    var programs by rememberRetainedPageState(initialPodcast.id, accountKey) { mutableStateOf<List<MeloXPodcastProgram>>(emptyList()) }
+    var programsHasMore by remember(initialPodcast.id, accountKey) { mutableStateOf(false) }
+    var programsTotal by remember(initialPodcast.id, accountKey) { mutableIntStateOf(0) }
+    var loadingMorePrograms by remember(initialPodcast.id, accountKey) { mutableStateOf(false) }
+    var loading by remember(initialPodcast.id, accountKey) { mutableStateOf(programs.isEmpty()) }
+    var subscribing by remember(initialPodcast.id, accountKey) { mutableStateOf(false) }
+    var error by remember(initialPodcast.id, accountKey) { mutableStateOf<String?>(null) }
+    var subscribeError by remember(initialPodcast.id, accountKey) { mutableStateOf<String?>(null) }
+    var pendingSubscribeDesired by remember(initialPodcast.id, accountKey) { mutableStateOf<Boolean?>(null) }
+    var reloadKey by rememberSaveable(initialPodcast.id, accountKey) { mutableIntStateOf(0) }
+    var programsLoaded by rememberRetainedPageState(initialPodcast.id, reloadKey, accountKey) { mutableStateOf(false) }
 
-    LaunchedEffect(initialPodcast.id, reloadKey) {
+    fun toggleSubscribe(desired: Boolean) {
+        if (subscribing) return
+        if (!NeteaseSessionStore.containsMusicU(NeteaseSessionStore.readCookie(context))) {
+            subscribeError = loginSubscribeMessage
+            pendingSubscribeDesired = desired
+            return
+        }
+        subscribing = true
+        subscribeError = null
+        scope.launch {
+            runCatching { client.setPodcastSubscribed(podcast.id, desired) }
+                .onSuccess {
+                    podcast = podcast.copy(subscribed = desired)
+                    pendingSubscribeDesired = null
+                    onSubscriptionChanged()
+                }
+                .onFailure {
+                    subscribeError = it.meloXUserMessage(subscribeFailedMessage)
+                    pendingSubscribeDesired = desired
+                }
+            subscribing = false
+        }
+    }
+
+    suspend fun loadMorePrograms() {
+        if (loading || loadingMorePrograms || !programsHasMore) return
+        loadingMorePrograms = true
+        runCatching {
+            client.podcastPrograms(
+                initialPodcast.id,
+                offset = programs.size,
+                limit = 100,
+                ascending = false,
+            )
+        }.onSuccess { page ->
+            programs = programs + page.values
+            programsHasMore = page.hasMore && page.values.isNotEmpty()
+            programsTotal = page.totalCount
+        }.onFailure { error = it.meloXUserMessage(programsFailedMessage) }
+        loadingMorePrograms = false
+    }
+
+    LaunchedEffect(initialPodcast.id, reloadKey, accountKey) {
         if (programsLoaded) return@LaunchedEffect
         loading = true
         error = null
@@ -653,13 +858,15 @@ private fun PodcastDetail(
             coroutineScope {
                 val detail = async { client.podcastDetail(initialPodcast.id) }
                 val episodes = async { client.podcastPrograms(initialPodcast.id, offset = 0, limit = 100, ascending = false) }
-                detail.await() to episodes.await().values
+                detail.await() to episodes.await()
             }
-        }.onSuccess { (loadedPodcast, loadedPrograms) ->
+        }.onSuccess { (loadedPodcast, page) ->
             loadedPodcast?.let { podcast = it }
-            programs = loadedPrograms
+            programs = page.values
+            programsHasMore = page.hasMore
+            programsTotal = page.totalCount
             programsLoaded = true
-        }.onFailure { error = it.message ?: programsFailedMessage }
+        }.onFailure { error = it.meloXUserMessage(programsFailedMessage) }
         loading = false
     }
 
@@ -671,23 +878,7 @@ private fun PodcastDetail(
         verticalArrangement = Arrangement.spacedBy(10.dp),
         actions = {
             MeloXGlassButton(
-                onClick = {
-                    if (!NeteaseSessionStore.containsMusicU(NeteaseSessionStore.readCookie(context))) {
-                        error = loginSubscribeMessage
-                    } else if (!subscribing) {
-                        val desired = !podcast.subscribed
-                        subscribing = true
-                        scope.launch {
-                            runCatching { client.setPodcastSubscribed(podcast.id, desired) }
-                                .onSuccess {
-                                    podcast = podcast.copy(subscribed = desired)
-                                    onSubscriptionChanged()
-                                }
-                                .onFailure { error = it.message ?: subscribeFailedMessage }
-                            subscribing = false
-                        }
-                    }
-                },
+                onClick = { toggleSubscribe(!podcast.subscribed) },
                 enabled = !subscribing,
                 style = if (podcast.subscribed) MeloXGlassButtonStyle.BorderedProminent else MeloXGlassButtonStyle.Bordered,
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
@@ -697,7 +888,7 @@ private fun PodcastDetail(
         item(key = "podcast-hero") {
             MeloXGlassCard(Modifier.fillMaxWidth()) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    AsyncImage(
+                    MeloXAsyncImage(
                         model = podcast.artworkUrl,
                         contentDescription = null,
                         contentScale = ContentScale.Crop,
@@ -729,6 +920,21 @@ private fun PodcastDetail(
             }
         }
 
+        subscribeError?.let { message ->
+            item(key = "subscribe-error") {
+                MeloXGlassCard(Modifier.fillMaxWidth()) {
+                    Text(message, color = MaterialTheme.colorScheme.error)
+                    MeloXGlassButton(
+                        onClick = {
+                            // 重试订阅本身，不是重拉节目列表。
+                            toggleSubscribe(pendingSubscribeDesired ?: !podcast.subscribed)
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        style = MeloXGlassButtonStyle.BorderedProminent,
+                    ) { Text("重试订阅") }
+                }
+            }
+        }
         if (loading) item(key = "loading") { PodcastLoadingInline() }
         error?.let { message ->
             item(key = "error") {
@@ -743,13 +949,44 @@ private fun PodcastDetail(
             }
         }
         if (!loading && programs.isEmpty() && error == null) item(key = "empty") { PodcastEmptyState("暂无节目") }
-        programs.forEach { program ->
-            item(key = "program-${program.id}") {
+        programs.forEachIndexed { index, program ->
+            item(key = "program-$index-${program.id}") {
                 PodcastProgramRow(program) {
                     val songs = programs.mapNotNull(MeloXPodcastProgram::playbackSong)
                     program.playbackSong?.let { selected ->
-                        PlaybackCommands.playQueue(context, songs, selected.id)
+                        val songIndex = programs
+                            .take(index + 1)
+                            .count { it.playbackSong != null } - 1
+                        val rotated = if (songIndex in songs.indices) {
+                            songs.drop(songIndex) + songs.take(songIndex)
+                        } else {
+                            songs
+                        }
+                        PlaybackCommands.playQueue(context, rotated, selected.id)
                     }
+                }
+            }
+        }
+        if (programs.isNotEmpty()) {
+            item(key = "programs-more") {
+                when {
+                    programsHasMore -> PodcastLoadMoreRow(
+                        text = "已显示 ${programs.size}" +
+                            if (programsTotal > programs.size) " / $programsTotal 期" else " 期",
+                        loading = loadingMorePrograms,
+                    ) { scope.launch { loadMorePrograms() } }
+                    programsTotal > programs.size -> Text(
+                        "已显示 ${programs.size} / $programsTotal 期",
+                        color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.62f),
+                        fontSize = 12.sp,
+                        modifier = Modifier.padding(horizontal = 4.dp),
+                    )
+                    else -> Text(
+                        "已显示全部 ${programs.size} 期",
+                        color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.62f),
+                        fontSize = 12.sp,
+                        modifier = Modifier.padding(horizontal = 4.dp),
+                    )
                 }
             }
         }
@@ -760,11 +997,12 @@ private fun PodcastDetail(
 private fun PodcastProgramRow(program: MeloXPodcastProgram, onClick: () -> Unit) {
     MeloXGlassCard(Modifier.fillMaxWidth(), onClick = onClick) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            AsyncImage(
+            MeloXAsyncImage(
                 model = program.artworkUrl,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
-                modifier = Modifier.size(64.dp).clip(RoundedCornerShape(14.dp)),
+                // Song/program row cover: shared 52dp/8dp (hero 112dp and grid cards above are not rows).
+                modifier = Modifier.size(MeloXRowCover.size).clip(RoundedCornerShape(MeloXRowCover.radius)),
             )
             Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
                 Text(
@@ -786,13 +1024,11 @@ private fun PodcastProgramRow(program: MeloXPodcastProgram, onClick: () -> Unit)
 }
 
 @Composable
-private fun PodcastLoadingState() {
-    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
-}
+private fun PodcastLoadingState() = MeloXLoadingState()
 
 @Composable
 private fun PodcastLoadingInline() {
-    Box(Modifier.fillMaxWidth().height(120.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+    Box(Modifier.fillMaxWidth().height(120.dp), contentAlignment = Alignment.Center) { MeloXLoadingIndicator() }
 }
 
 @Composable
@@ -807,7 +1043,5 @@ private fun PodcastErrorState(message: String, onRetry: () -> Unit) {
 
 @Composable
 private fun PodcastEmptyState(message: String) {
-    Box(Modifier.fillMaxWidth().height(120.dp), contentAlignment = Alignment.Center) {
-        Text(message, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
-    }
+    MeloXEmptyState(title = message, modifier = Modifier.height(120.dp))
 }

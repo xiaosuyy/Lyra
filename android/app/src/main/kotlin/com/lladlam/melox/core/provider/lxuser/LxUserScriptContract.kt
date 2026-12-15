@@ -3,6 +3,7 @@ package com.lladlam.melox.core.provider.lxuser
 import com.lladlam.melox.core.music.model.MusicTrack
 import com.lladlam.melox.core.music.model.ProviderTrackMetadata
 import java.util.Locale
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 /**
  * Builds the flat musicInfo object that real LX hosts hand to user scripts.
@@ -110,4 +111,106 @@ internal fun flattenLxResponseHeaders(headers: Map<String, List<String>>): Map<S
         flattened[key] = flattened[key]?.let { "$it, $joined" } ?: joined
     }
     return flattened
+}
+
+/**
+ * Script-supplied playback headers, allowlisted. LX scripts may return
+ * `{url, headers}` for CDNs that require a Referer/Cookie/User-Agent; those
+ * three are the only names forwarded to the probe/player. Everything else —
+ * Range, Host, Authorization and any other injection attempt — is dropped.
+ * Values with control characters (header splitting) are rejected, lengths
+ * are capped, Referer must be a plain http(s) URL without userinfo, and a
+ * Cookie never travels over cleartext HTTP.
+ */
+internal fun sanitizeLxPlaybackHeaders(raw: Any?, url: String): Map<String, String> {
+    val entries: List<Pair<String, String>> = when (raw) {
+        is Map<*, *> -> raw.entries.mapNotNull { (name, value) ->
+            val key = name?.toString() ?: return@mapNotNull null
+            val text = value?.toString() ?: return@mapNotNull null
+            key to text
+        }
+        is List<*> -> raw.mapNotNull { line ->
+            val text = line?.toString() ?: return@mapNotNull null
+            val separator = text.indexOf(':')
+            if (separator <= 0) null else text.substring(0, separator) to text.substring(separator + 1)
+        }
+        else -> emptyList()
+    }
+    val https = url.startsWith("https://", ignoreCase = true)
+    val sanitized = LinkedHashMap<String, String>()
+    for ((name, rawValue) in entries) {
+        val canonical = when (name.trim().lowercase(Locale.ROOT)) {
+            "referer" -> "Referer"
+            "cookie" -> "Cookie"
+            "user-agent" -> "User-Agent"
+            else -> continue
+        }
+        if (canonical in sanitized) continue
+        val value = rawValue.trim()
+        if (value.isEmpty() || value.any { it.code < 0x20 || it.code == 0x7f }) continue
+        val accepted = when (canonical) {
+            "Referer" -> value.length <= 2_048 && isPlainHttpUrl(value)
+            "Cookie" -> https && value.length <= 4_096
+            else -> value.length <= 512
+        }
+        if (accepted) sanitized[canonical] = value
+    }
+    return sanitized
+}
+
+private fun isPlainHttpUrl(value: String): Boolean {
+    val uri = runCatching { java.net.URI(value) }.getOrNull() ?: return false
+    val scheme = uri.scheme?.lowercase(Locale.ROOT)
+    return (scheme == "http" || scheme == "https") && !uri.host.isNullOrBlank() && uri.userInfo == null
+}
+
+/** True only for NetEase's own CDN hosts — the only hosts that may receive a default NetEase Referer. */
+internal fun isNeteaseCdnUrl(url: String): Boolean {
+    val host = url.toHttpUrlOrNull()?.host?.lowercase(Locale.ROOT) ?: return false
+    return host == "music.163.com" || host.endsWith(".music.163.com") ||
+        host == "music.126.net" || host.endsWith(".music.126.net")
+}
+
+/**
+ * KuGou/Bilibili CDNs serve the same signed paths over HTTPS; upgrade
+ * cleartext URLs from those hosts (or an LX `kg` source) so cookies and
+ * signed query strings are not exposed on the wire. Other hosts are left
+ * untouched — guessing TLS support there would break playback.
+ */
+internal fun upgradeKnownCdnToHttps(url: String, sourceCode: String? = null): String {
+    val parsed = url.trim().toHttpUrlOrNull() ?: return url
+    if (parsed.scheme != "http") return url
+    val host = parsed.host.lowercase(Locale.ROOT)
+    val knownCdn = sourceCode == "kg" || listOf(
+        "kugou.com", "kglcdn.com", "bilivideo.com", "bilivideo.cn", "hdslb.com", "bilibili.com",
+    ).any { suffix -> host == suffix || host.endsWith(".$suffix") }
+    if (!knownCdn) return url
+    return parsed.newBuilder()
+        .scheme("https")
+        .apply { if (parsed.port == 80) port(443) }
+        .build()
+        .toString()
+}
+
+/**
+ * Cheap bracket-depth scan run before org.json recursively builds a tree:
+ * a byte cap alone still permits thousands of nested brackets (stack
+ * overflow / OOM) inside a small body.
+ */
+internal fun jsonDepthExceeded(text: String, maxDepth: Int = 64): Boolean {
+    var depth = 0
+    var quoted = false
+    var escaped = false
+    for (character in text) {
+        if (quoted) {
+            if (escaped) escaped = false
+            else if (character == '\\') escaped = true
+            else if (character == '"') quoted = false
+        } else when (character) {
+            '"' -> quoted = true
+            '{', '[' -> if (++depth > maxDepth) return true
+            '}', ']' -> if (--depth < 0) return true
+        }
+    }
+    return quoted || depth != 0
 }

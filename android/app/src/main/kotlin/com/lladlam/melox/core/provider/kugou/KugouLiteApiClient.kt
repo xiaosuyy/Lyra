@@ -19,6 +19,8 @@ import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import org.json.JSONArray
@@ -53,6 +55,18 @@ internal class KugouLiteApiClient(
     @Volatile private var vipCacheAt: Long = 0L
     @Volatile private var vipCacheAccount: String = ""
     @Volatile private var dfidVerified: Boolean = false
+
+    // Privilege rows are per-track static data; replays / quality switches
+    // within a few minutes must not re-ask. Keyed by hash, account-scoped
+    // by clearing whenever the session identity changes.
+    private val privilegeCache = object : LinkedHashMap<String, Pair<Long, KugouLitePrivilege>>(
+        16, 0.75f, true,
+    ) {
+        override fun removeEldestEntry(
+            eldest: MutableMap.MutableEntry<String, Pair<Long, KugouLitePrivilege>>?,
+        ): Boolean = size > 32
+    }
+    @Volatile private var privilegeCacheAccount: String = ""
 
     suspend fun searchSongs(
         query: String,
@@ -124,12 +138,11 @@ internal class KugouLiteApiClient(
 
     suspend fun songDetail(track: MusicTrack): MusicTrack {
         val metadata = track.requireKugouLiteMetadata()
-        val quality = runCatching { privilege(metadata) }.getOrNull()
+        val quality = runCatching { privilege(metadata) }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrNull()
         val vip = vipStatus()
         val availability = when {
             quality == null -> TrackAvailability.Unknown
             quality.qualities.any { it.playableFor(vip) } -> TrackAvailability.Playable
-            quality.qualities.any { it.freeListen } -> TrackAvailability.Playable
             quality.qualities.any { it.exists && it.requireVipType.isNotBlank() } -> TrackAvailability.SubscriptionRequired
             quality.qualities.any { it.exists && it.status == 0 } -> TrackAvailability.CopyrightRestricted
             else -> TrackAvailability.Unavailable
@@ -148,7 +161,7 @@ internal class KugouLiteApiClient(
         if (!session.isLoggedIn) {
             val anonymous = runCatching {
                 anonymousPlayback.resolve(metadata.hash, quality, track.durationMs)
-            }.getOrNull()
+            }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrNull()
             if (anonymous != null) {
                 return PlaybackResolution.Playable(
                     url = anonymous.url,
@@ -165,19 +178,46 @@ internal class KugouLiteApiClient(
                 )
             }
         }
-        val dfidError = runCatching { ensureDfid() }.exceptionOrNull()
-        val privilege = runCatching { privilege(metadata) }.getOrNull()
-        val vip = vipStatus()
+        // dfid registration, the privilege table and VIP status are
+        // independent; fetching them serially tripled resolve latency.
+        val (dfidError, privilege, vip) = coroutineScope {
+            val dfidJob = async { runCatching { ensureDfid() }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.exceptionOrNull() }
+            val privilegeJob = async { runCatching { privilege(metadata) }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrNull() }
+            val vipJob = async { vipStatus() }
+            Triple(dfidJob.await(), privilegeJob.await(), vipJob.await())
+        }
         val specs = quality.liteQualityCandidates()
         var lastError: String? = dfidError?.message
         var authError: Throwable? = null
-        var previewUrl: String? = null
+        var preview: ResolvedUrl? = null
+
+        // Song authorization is per-track, not per-quality: asking again
+        // inside the candidate loop multiplied requests by the tier count.
+        var cachedSongAuth: SongAuth? = null
+        var songAuthTried = false
+        suspend fun resolveSongAuthOnce(): SongAuth? {
+            if (!songAuthTried) {
+                songAuthTried = true
+                cachedSongAuth = runCatching { songAuth(metadata) }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
+                    .recoverCatching { error ->
+                        if (error.message?.contains("验证") == true) {
+                            registerDevice()
+                            songAuth(metadata)
+                        } else {
+                            throw error
+                        }
+                    }
+                    .onFailure { authError = it }
+                    .getOrNull()
+            }
+            return cachedSongAuth
+        }
 
         val ordered = specs.sortedBy { spec ->
             val item = privilege?.qualities?.firstOrNull { it.quality == spec.apiValue }
             when {
                 item == null -> 100
-                item.playableFor(vip) || item.freeListen -> 0
+                item.playableFor(vip) -> 0
                 item.exists -> 10
                 else -> 100
             }
@@ -201,25 +241,11 @@ internal class KugouLiteApiClient(
             // privilege/lite (the free entitlement is granted by the playback
             // endpoint, not the static privilege table). Always try 128 and
             // trust the URL response's is_full_audio/p_0 marker.
-            val auth = if (session.isLoggedIn) {
-                runCatching { songAuth(metadata) }
-                    .recoverCatching { error ->
-                        if (error.message?.contains("验证") == true) {
-                            registerDevice()
-                            songAuth(metadata)
-                        } else {
-                            throw error
-                        }
-                    }
-                    .onFailure { authError = it }
-                    .getOrNull()
-            } else {
-                null
-            }
+            val auth = if (session.isLoggedIn) resolveSongAuthOnce() else null
             if (auth != null) {
                 val resolved = runCatching {
                     authorizedUrl(metadata, spec.apiValue, auth)
-                }.recoverCatching { error ->
+                }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.recoverCatching { error ->
                     if (error.message?.contains("验证") == true) {
                         registerDevice()
                         authorizedUrl(metadata, spec.apiValue, auth)
@@ -238,14 +264,16 @@ internal class KugouLiteApiClient(
                             headers = playbackHeaders(),
                         )
                     }
-                    previewUrl = resolved.url
+                    preview = resolved
                 }
             }
             // Anonymous URL is still useful for genuinely free tracks and for
             // the 30-second preview of paid tracks. It is never used to bypass
             // a signed-in failure.
-            if (authError !is KugouAuthException) {
-                val resolved = runCatching { anonymousUrl(metadata, spec.apiValue) }
+            if (authError !is KugouAuthException &&
+                (!session.isLoggedIn || spec.apiValue == "128")
+            ) {
+                val resolved = runCatching { anonymousUrl(metadata, spec.apiValue) }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
                     .recoverCatching { error ->
                         if (error.message?.contains("验证") == true) {
                             registerDevice()
@@ -263,7 +291,7 @@ internal class KugouLiteApiClient(
                             formatFromUrl(resolved.url) ?: item?.extname, playbackHeaders(),
                         )
                     }
-                    previewUrl = resolved.url
+                    preview = resolved
                 }
             }
         }
@@ -272,7 +300,7 @@ internal class KugouLiteApiClient(
             onAuthExpired()
             return PlaybackResolution.LoginRequired
         }
-        previewUrl?.let { return PlaybackResolution.Preview(it) }
+        preview?.let { return PlaybackResolution.Preview(it.url, it.durationMs) }
         if (!session.isLoggedIn) return PlaybackResolution.LoginRequired
         val normalized = lastError.orEmpty().lowercase()
         return when {
@@ -287,18 +315,18 @@ internal class KugouLiteApiClient(
     suspend fun accountSummary() = discovery.accountSummary()
 
     suspend fun homeFeedNewSongs(limit: Int): List<MusicTrack> =
-        runCatching { freeListenSongs(1, limit.coerceIn(1, 50)).items }.getOrDefault(emptyList())
+        runCatching { freeListenSongs(1, limit.coerceIn(1, 50)).items }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrDefault(emptyList())
 
     suspend fun userPlaylists(page: Int, pageSize: Int) = discovery.userPlaylists(page, pageSize)
 
     suspend fun recommendedPlaylists(limit: Int) = runCatching {
         discovery.homeFeed(playlistLimit = limit, newSongLimit = 0, rankingLimit = 0)
             .recommendedPlaylists
-    }.getOrDefault(emptyList())
+    }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrDefault(emptyList())
 
     suspend fun rankings(limit: Int) = runCatching {
         discovery.homeFeed(playlistLimit = 0, newSongLimit = 0, rankingLimit = limit).rankings
-    }.getOrDefault(emptyList())
+    }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrDefault(emptyList())
 
     suspend fun playlistDetail(
         playlist: com.lladlam.melox.core.music.model.MusicPlaylistSummary,
@@ -350,7 +378,7 @@ internal class KugouLiteApiClient(
         val accountKey = "${session.platform}:${session.userId}:${session.token}"
         vipCache?.takeIf {
             !force && vipCacheAccount == accountKey && now - vipCacheAt < 60_000L
-        }?.let { return it }
+        }?.let { return it.validAt(now / 1_000L) }
         if (!session.isLoggedIn) {
             return KugouLiteVip.NONE.also { vipCache = it; vipCacheAt = now; vipCacheAccount = accountKey }
         }
@@ -360,12 +388,13 @@ internal class KugouLiteApiClient(
             throw error
         } catch (_: Throwable) {
             KugouLiteVip(
-                isVip = session.vipActive || session.vipType > 0 || session.vipExpiresAtEpochSeconds > now / 1_000L,
+                isVip = session.vipActive || session.vipType > 0 ||
+                    session.vipExpiresAtEpochSeconds > now / 1_000L,
                 superVip = session.superVip,
                 vipType = session.vipType,
                 expiresAtEpochSeconds = session.vipExpiresAtEpochSeconds,
                 freeListen = session.freeListenEligible,
-            )
+            ).validAt(now / 1_000L)
         }
         if (sessionProvider().let { "${it.platform}:${it.userId}:${it.token}" } != accountKey) return value
         vipCache = value
@@ -465,6 +494,15 @@ internal class KugouLiteApiClient(
     private suspend fun privilege(metadata: ProviderTrackMetadata.Kugou): KugouLitePrivilege {
         val session = sessionProvider()
         val hash = metadata.hash.lowercase()
+        val accountKey = "${session.platform}:${session.userId}"
+        val now = System.currentTimeMillis()
+        synchronized(privilegeCache) {
+            if (privilegeCacheAccount != accountKey) {
+                privilegeCache.clear()
+                privilegeCacheAccount = accountKey
+            }
+            privilegeCache[hash]?.takeIf { now - it.first < 5 * 60_000L }?.let { return it.second }
+        }
         val response = requests.post(
             path = "/v2/get_res_privilege/lite",
             body = JSONObject()
@@ -505,7 +543,9 @@ internal class KugouLiteApiClient(
             .firstOrNull { it.optString("hash").equals(hash, ignoreCase = true) }
             ?: (0 until data.length()).mapNotNull(data::optJSONObject).firstOrNull()
             ?: JSONObject()
-        return KugouLiteParsing.parsePrivilege(item, hash)
+        return KugouLiteParsing.parsePrivilege(item, hash).also { parsed ->
+            synchronized(privilegeCache) { privilegeCache[hash] = now to parsed }
+        }
     }
 
     private suspend fun authorizedUrl(
@@ -827,6 +867,16 @@ data class KugouLiteVip(
     val expiresAtEpochSeconds: Long,
     val freeListen: Boolean,
 ) {
+    /**
+     * Entitlements with a known expiry stop being valid the moment it
+     * passes, however stale the persisted flags are. An unknown expiry
+     * (0) keeps the server-reported flags.
+     */
+    fun validAt(nowEpochSeconds: Long): KugouLiteVip {
+        if (expiresAtEpochSeconds <= 0L || expiresAtEpochSeconds > nowEpochSeconds) return this
+        return copy(isVip = false, superVip = false, freeListen = false)
+    }
+
     companion object {
         val NONE = KugouLiteVip(false, false, 0, 0L, false)
     }
@@ -848,8 +898,14 @@ internal data class KugouLiteQuality(
     val requireVipType: String,
 ) {
     fun playableFor(vip: KugouLiteVip): Boolean {
-        if (!exists || status == 0) return false
-        if (!needVip || freeListen) return true
+        if (!exists) return false
+        // A free-listen row may report status=0 in the static privilege
+        // table (the entitlement is granted by the playback endpoint), but
+        // it is only actually playable when the account holds a currently
+        // valid free-listen or VIP entitlement — not for every account.
+        if (freeListen) return vip.freeListen || vip.isVip
+        if (status == 0) return false
+        if (!needVip) return true
         return when (requireVipType) {
             "suvip" -> vip.superVip
             "concept" -> vip.isVip
@@ -1025,32 +1081,51 @@ internal object KugouLiteParsing {
             freeListen = freeListen || firstBoolean(item, "free_listen", "freeListen", "can_free_listen")
         }
         val now = System.currentTimeMillis() / 1_000L
-        val active = isVip || vipType > 0 || expires > now
+        // A known expiry in the past overrides stale is_vip/vip_type flags:
+        // the union-vip payload keeps reporting the old product after it
+        // lapses, and treating it as active mislabels every VIP track as
+        // playable and burns playback requests on locked qualities.
+        val expired = expires in 1..now
+        val active = !expired && (isVip || vipType > 0 || expires > now)
         return KugouLiteVip(
             isVip = active,
-            superVip = superVip || vipType == 6,
+            superVip = active && (superVip || vipType == 6),
             vipType = vipType,
             expiresAtEpochSeconds = expires,
-            freeListen = freeListen,
+            freeListen = freeListen && !expired,
         )
     }
 
-    fun findPlaybackUrl(root: Any?): String? = when (root) {
-        is JSONObject -> {
-            listOf("url", "play_url", "playUrl", "backup_url", "backupUrl", "src")
-                .asSequence()
-                .mapNotNull { key -> root.opt(key)?.let(::findPlaybackUrl) }
-                .firstOrNull()
-                ?: root.keys().asSequence()
-                    .filterNot { it in setOf("lyric", "cover", "img", "image") }
-                    .mapNotNull { key -> findPlaybackUrl(root.opt(key)) }
-                    .firstOrNull()
+    fun findPlaybackUrl(root: Any?): String? {
+        val rootObject = root as? JSONObject ?: return null
+        val containers = listOfNotNull(
+            rootObject,
+            rootObject.optJSONObject("data"),
+            rootObject.optJSONObject("data")?.optJSONObject("data"),
+        )
+        val preferredKeys = listOf(
+            "url", "play_url", "playUrl", "backup_url", "backupUrl",
+            "backupUrlList", "url_list", "urls", "src",
+        )
+        for (container in containers) {
+            for (key in preferredKeys) {
+                when (val value = container.opt(key)) {
+                    is String -> value.takeIf(::isPlaybackUrl)?.let { return it }
+                    is JSONArray -> for (index in 0 until value.length()) {
+                        val entry = value.opt(index)
+                        val candidate = when (entry) {
+                            is String -> entry
+                            is JSONObject -> preferredKeys.firstNotNullOfOrNull { inner ->
+                                entry.optString(inner).takeIf(String::isNotBlank)
+                            }
+                            else -> null
+                        }
+                        candidate?.takeIf(::isPlaybackUrl)?.let { return it }
+                    }
+                }
+            }
         }
-        is JSONArray -> (0 until root.length()).asSequence()
-            .mapNotNull { findPlaybackUrl(root.opt(it)) }
-            .firstOrNull()
-        is String -> root.takeIf(::isPlaybackUrl)
-        else -> null
+        return null
     }
 
     fun flattenObjects(root: Any?): List<JSONObject> = buildList {
@@ -1070,7 +1145,13 @@ internal object KugouLiteParsing {
     private fun isPlaybackUrl(value: String): Boolean {
         if (!value.startsWith("http://") && !value.startsWith("https://")) return false
         val ext = value.substringBefore('?').substringAfterLast('.', "").lowercase()
-        return ext !in setOf("avif", "bmp", "gif", "heic", "jpeg", "jpg", "png", "webp")
+        if (ext !in setOf("mp3", "flac", "m4a", "aac", "ogg", "opus", "wav")) return false
+        val uri = runCatching { java.net.URI(value) }.getOrNull() ?: return false
+        if (uri.userInfo != null) return false
+        return com.lladlam.melox.core.network.SsrfGuard.isAllowedLiteralHost(
+            uri.host,
+            com.lladlam.melox.core.network.SsrfGuard.Policy.PublicOnly,
+        )
     }
 
     internal fun firstString(value: JSONObject, vararg keys: String): String =

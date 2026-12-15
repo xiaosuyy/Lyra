@@ -1,5 +1,7 @@
 package com.lladlam.melox.ui.player
 
+import com.lladlam.melox.ui.meloXUserMessage
+
 import android.content.Intent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -8,22 +10,16 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -34,16 +30,19 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import com.lladlam.melox.R
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
-import coil3.compose.AsyncImage
 import com.lladlam.melox.core.lyrics.LyricLine
-import com.lladlam.melox.ui.glass.meloXLiquidButton
+import com.lladlam.melox.ui.glass.MeloXAsyncImage
+import com.lladlam.melox.ui.glass.MeloXGlassButton
+import com.lladlam.melox.ui.glass.MeloXGlassButtonStyle
+import com.lladlam.melox.ui.glass.MeloXGlassSheet
 import kotlinx.coroutines.launch
 
 @Composable
@@ -52,9 +51,10 @@ internal fun MeloXLyricShareDialog(
     lines: List<LyricLine>,
     initialIndex: Int,
     onDismiss: () -> Unit,
+    visible: Boolean = true,
 ) {
     val context = LocalContext.current
-    val foreground = MaterialTheme.colorScheme.onBackground
+    val foreground = MaterialTheme.colorScheme.onSurface
     val surfaceForeground = MaterialTheme.colorScheme.onSurface
     val scope = rememberCoroutineScope()
     var selected by remember(lines, initialIndex) {
@@ -63,37 +63,45 @@ internal fun MeloXLyricShareDialog(
     var generating by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
 
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
+    // 与海报分享同一形态：玻璃 sheet（取消/标题/操作同排），不再是
+    // 全屏 Dialog 自成一套。列表 weight 限高滚动，底部按钮始终可达。
+    MeloXGlassSheet(
+        visible = visible,
+        onDismiss = onDismiss,
+        modifier = Modifier.heightIn(
+            max = with(LocalConfiguration.current) { screenHeightDp.dp * 0.86f },
+        ),
     ) {
         Column(
-            Modifier.fillMaxSize()
-                .background(MaterialTheme.colorScheme.background)
-                .statusBarsPadding()
-                .navigationBarsPadding(),
+            Modifier
+                .fillMaxWidth()
+                .heightIn(
+                    max = with(LocalConfiguration.current) { screenHeightDp.dp * 0.82f },
+                )
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 16.dp),
         ) {
             Row(
-                Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 12.dp),
+                Modifier.fillMaxWidth().padding(top = 2.dp, bottom = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("取消", color = MaterialTheme.colorScheme.primary, modifier = Modifier.clickable(onClick = onDismiss).padding(8.dp))
-                Text("分享歌词", Modifier.weight(1f), color = foreground, fontSize = 18.sp, fontWeight = FontWeight.SemiBold, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
-                Text("全选", color = MaterialTheme.colorScheme.primary, modifier = Modifier.clickable { selected = lines.indices.toSet() }.padding(8.dp))
+                Text(stringResource(R.string.action_cancel), color = MaterialTheme.colorScheme.primary, fontSize = 15.sp, modifier = Modifier.clickable(onClick = onDismiss).padding(horizontal = 6.dp, vertical = 8.dp))
+                Text(stringResource(R.string.lyric_share_title), Modifier.weight(1f), color = foreground, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+                Text(stringResource(R.string.library_select_all), color = MaterialTheme.colorScheme.primary, fontSize = 15.sp, modifier = Modifier.clickable { selected = lines.indices.toSet() }.padding(horizontal = 6.dp, vertical = 8.dp))
             }
 
-            Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                AsyncImage(state.artworkUrl, null, contentScale = ContentScale.Crop, modifier = Modifier.size(72.dp).clip(RoundedCornerShape(12.dp)))
+            Row(Modifier.fillMaxWidth().padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                MeloXAsyncImage(state.artworkUrl, null, contentScale = ContentScale.Crop, modifier = Modifier.size(72.dp).clip(RoundedCornerShape(12.dp)))
                 Column(Modifier.weight(1f).padding(start = 14.dp)) {
                     Text(state.title, color = foreground, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 18.sp, fontWeight = FontWeight.Bold)
                     Text(state.artist, maxLines = 1, overflow = TextOverflow.Ellipsis, color = foreground.copy(alpha = .58f))
-                    Text("已选择 ${selected.size} 行 · 无字符数量限制", fontSize = 12.sp, color = foreground.copy(alpha = .48f), modifier = Modifier.padding(top = 4.dp))
+                    Text(stringResource(R.string.lyric_share_selected, selected.size), fontSize = 12.sp, color = foreground.copy(alpha = 0.62f), modifier = Modifier.padding(top = 4.dp))
                 }
             }
 
             LazyColumn(
-                Modifier.weight(1f).fillMaxWidth(),
-                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 12.dp),
+                Modifier.weight(1f, fill = false).fillMaxWidth(),
+                contentPadding = PaddingValues(vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 itemsIndexed(lines, key = { index, line -> "share-$index-${line.timeMs}" }) { index, line ->
@@ -106,7 +114,7 @@ internal fun MeloXLyricShareDialog(
                     })
                     Box(
                         Modifier.fillMaxWidth().clip(shape)
-                            .background(if (chosen) MaterialTheme.colorScheme.primary.copy(alpha = .18f) else MaterialTheme.colorScheme.surface)
+                            .background(if (chosen) MaterialTheme.colorScheme.primary.copy(alpha = .18f) else MaterialTheme.colorScheme.onSurface.copy(alpha = .06f))
                             .clickable {
                                 selected = if (chosen) selected - index else selected + index
                             }
@@ -117,21 +125,21 @@ internal fun MeloXLyricShareDialog(
                 }
             }
 
-            error?.let { Text(it, color = MaterialTheme.colorScheme.error, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp)) }
-            Row(Modifier.fillMaxWidth().padding(18.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                ShareButton("分享文本", Modifier.weight(1f), selected.isNotEmpty() && !generating) {
+            error?.let { Text(it, color = MaterialTheme.colorScheme.error, fontSize = 12.sp, modifier = Modifier.padding(vertical = 4.dp)) }
+            Row(Modifier.fillMaxWidth().padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                ShareButton(stringResource(R.string.lyric_share_text), Modifier.weight(1f), selected.isNotEmpty() && !generating, prominent = false) {
                     val chosen = selected.sorted().mapNotNull(lines::getOrNull)
                     val text = buildString {
                         append(chosen.joinToString("\n") { it.text })
                         append("\n——《${state.title}》 · ${state.artist}")
                     }
-                    context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text), "分享歌词"))
+                    context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text), context.getString(R.string.lyric_share_title)))
                 }
-                ShareButton(if (generating) "生成中…" else "生成图片", Modifier.weight(1f), selected.isNotEmpty() && !generating) {
+                ShareButton(if (generating) stringResource(R.string.lyric_share_generating) else stringResource(R.string.lyric_share_image), Modifier.weight(1f), selected.isNotEmpty() && !generating, prominent = true) {
                     generating = true; error = null
                     scope.launch {
                         runCatching { shareLyricImage(context, state, selected.sorted().mapNotNull(lines::getOrNull)) }
-                            .onFailure { error = it.message ?: "歌词图片生成失败" }
+                            .onFailure { error = it.meloXUserMessage(context.getString(R.string.lyric_share_image_failed)) }
                         generating = false
                     }
                 }
@@ -141,15 +149,25 @@ internal fun MeloXLyricShareDialog(
 }
 
 @Composable
-private fun ShareButton(text: String, modifier: Modifier, enabled: Boolean, onClick: () -> Unit) {
-    Box(
-        modifier.height(50.dp).meloXLiquidButton(
-            shape = RoundedCornerShape(25.dp),
-            enabled = enabled,
-            surfaceColor = MaterialTheme.colorScheme.primary.copy(alpha = .12f),
-        ).clickable(enabled = enabled, onClick = onClick),
-        contentAlignment = Alignment.Center,
+private fun ShareButton(
+    text: String,
+    modifier: Modifier,
+    enabled: Boolean,
+    prominent: Boolean,
+    onClick: () -> Unit,
+) {
+    MeloXGlassButton(
+        onClick = onClick,
+        modifier = modifier,
+        enabled = enabled,
+        style = if (prominent) {
+            MeloXGlassButtonStyle.BorderedProminent
+        } else {
+            MeloXGlassButtonStyle.Bordered
+        },
+        shape = RoundedCornerShape(14.dp),
+        contentPadding = PaddingValues(vertical = 13.dp),
     ) {
-        Text(text, color = if (enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface.copy(alpha = .35f), fontWeight = FontWeight.SemiBold)
+        Text(text, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
     }
 }

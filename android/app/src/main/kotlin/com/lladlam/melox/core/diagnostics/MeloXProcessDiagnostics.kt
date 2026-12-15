@@ -147,7 +147,7 @@ object MeloXProcessDiagnostics {
                 }
             }
         }
-        runCatching { File(dir, "$AnrFilePrefix$stamp.txt").writeText(text) }
+        runCatching { File(dir, "$AnrFilePrefix$stamp.txt").writeText(MeloXLogRedactor.redact(text)) }
         prune(dir, AnrFilePrefix, MaxAnrReports)
     }
 
@@ -173,7 +173,7 @@ object MeloXProcessDiagnostics {
                 if (!dir.exists() && !dir.mkdirs()) return
                 val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date(info.timestamp))
                 val file = File(dir, "$ExitFilePrefix$stamp-${info.pid}.txt")
-                file.writeText(renderExitReport(context, info))
+                file.writeText(MeloXLogRedactor.redact(renderExitReport(context, info)))
             }
             if (info.timestamp > newest) newest = info.timestamp
         }
@@ -272,7 +272,7 @@ object MeloXProcessDiagnostics {
         val files = listReports(dir, prefix).takeLast(limit.coerceAtLeast(0))
         if (files.isEmpty()) return ""
         return files.joinToString(separator = "\n") { file ->
-            runCatching { file.readText() }.getOrElse { "（无法读取 ${file.name}）" }
+            runCatching { MeloXLogRedactor.redact(file.readText()) }.getOrElse { "（无法读取 ${file.name}）" }
         }
     }
 

@@ -1,5 +1,7 @@
 package com.lladlam.melox.ui.glass
 
+import androidx.compose.ui.res.stringResource
+
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
@@ -199,10 +201,37 @@ enum class MeloXSymbol(
     Unknown("questionmark.circle", "help"),
 }
 
+/**
+ * Icon emphasis variant.
+ *
+ * Honest semantics (design audit 2026-12-15, finding 12): this is NOT a
+ * filled-glyph variant. The bundled SF font is a subset containing only
+ * the codepoints referenced from this file (see [MeloSfTypefaceCache]);
+ * `.fill` counterparts (heart.fill, star.fill, …) are not in the subset,
+ * so rendering them would need new codepoints plus a regenerated subset.
+ * What [Emphasized] actually does today: SF glyphs render at
+ * [FontWeight.Medium] instead of Normal (heavier ink), and the hand-drawn
+ * Star vector truly fills. Selected state must therefore never rely on
+ * this variant alone — pair it with color plus a checkmark / semibold
+ * label / background, as the menu primitive and settings dropdown do.
+ */
 enum class MeloXSymbolVariant {
     Regular,
+
+    /** Heavier ink (Medium weight; filled only for the vector Star). */
+    Emphasized,
+
+    @Deprecated(
+        "Fill never rendered filled SF glyphs; it only added weight. " +
+            "Use Emphasized, and do not rely on it alone for selected state.",
+        ReplaceWith("Emphasized"),
+    )
     Fill,
 }
+
+/** True for both spellings of the emphasized variant. */
+internal val MeloXSymbolVariant.isEmphasized: Boolean
+    get() = this != MeloXSymbolVariant.Regular
 
 /**
  * Full SF Pro contains the SF Symbols PUA glyphs, but four newer symbols used
@@ -491,7 +520,7 @@ fun MeloXSymbolIcon(
         //    超过 0.6.5 的原始大小，与「恢复合并前尺寸」冲突。）
         iconSize = fittedIconSize,
         contentDescription = contentDescription,
-        weight = if (variant == MeloXSymbolVariant.Fill) FontWeight.Medium else FontWeight.Normal,
+        weight = if (variant.isEmphasized) FontWeight.Medium else FontWeight.Normal,
     )
 }
 
@@ -792,7 +821,7 @@ private fun PlusVectorIcon(
  * 播放页收藏按钮星形。两个子集字体都没有 star 字形，所以这里用手绘矢量五角星兜底
  * （与 mic / plus 同一条品牌矢量路径）：
  *   - [MeloXSymbolVariant.Regular] → 描边（未收藏）
- *   - [MeloXSymbolVariant.Fill]    → 实心（已收藏）
+ *   - [MeloXSymbolVariant.Emphasized] → 实心（已收藏；Star 是矢量，真填充）
  *
  * 内凹比 0.40 取自示意图量取的实体/内点半径比；星形外缘占满调用方给的图标盒
  * （与 ellipsis 同样 22.dp），保证两个按钮视觉重量一致（用户要求“协调好大小”）。
@@ -842,7 +871,7 @@ private fun StarVectorIcon(
         // 描边态沿路径中心线绘制，若中心线取 outer，外缘会比实心态多出 strokeW/2。
         // 这里把描边态的路径内缩半个描边宽，使外缘恰好落在 outer 上，
         // 两种态外轮廓半径一致 → 实心星与描边星视觉大小相同。
-        val drawOuter = if (variant == MeloXSymbolVariant.Fill) outer else outer - strokeW / 2f
+        val drawOuter = if (variant.isEmphasized) outer else outer - strokeW / 2f
         val inner = drawOuter * innerRatio
         val path = Path().apply {
             for (i in 0 until 10) {
@@ -857,7 +886,7 @@ private fun StarVectorIcon(
         drawPath(
             path = path,
             color = color.copy(alpha = 1f),
-            style = if (variant == MeloXSymbolVariant.Fill) {
+            style = if (variant.isEmphasized) {
                 Fill
             } else {
                 Stroke(
@@ -1347,107 +1376,4 @@ private fun SfGlyphIcon(
             canvas.nativeCanvas.drawText(glyph, x, baseline, paint)
         }
     }
-}
-
-@Composable
-fun MeloXActionIcon(
-    token: String,
-    modifier: Modifier = Modifier,
-    color: Color,
-    enabled: Boolean = true,
-    contentDescription: String? = null,
-    // ★ SF 字形是按字号渲染的，`Modifier.size(...)` 只是占位框、不裁剪溢出墨迹。
-    //   默认 24.sp 对「墨迹近乎满 em」的字形（Share / Plus / 方框类）会溢出到
-    //   ~26dp 高 —— 放在 30dp 圆底按钮里就会把圆底顶满。需要贴合框时显式调小。
-    iconSize: TextUnit = 24.sp,
-) {
-    val symbol = when (token) {
-        "◷" -> MeloXSymbol.Clock
-        "+", "＋" -> MeloXSymbol.Plus
-        "↓×" -> MeloXSymbol.Download
-        "↗" -> MeloXSymbol.Share
-        "✉" -> MeloXSymbol.Mail
-        "◎", "◌" -> MeloXSymbol.Message
-        "i", "#" -> MeloXSymbol.Info
-        "♡", "♥" -> MeloXSymbol.Heart
-        "▣", "⇥", "♬" -> MeloXSymbol.List
-        "✓" -> MeloXSymbol.Check
-        "○" -> MeloXSymbol.Circle
-        "♫", "♬" -> MeloXSymbol.MusicNote
-        "✦" -> MeloXSymbol.Sparkles
-        "❞" -> MeloXSymbol.Quote
-        "▣" -> MeloXSymbol.Devices
-        "▱" -> MeloXSymbol.Landscape
-        "▤" -> MeloXSymbol.PictureInPicture
-        "☷", "▦", "▥" -> MeloXSymbol.Apps
-        "⌁" -> MeloXSymbol.Microphone
-        "▰" -> MeloXSymbol.Storage
-        "⚙" -> MeloXSymbol.Settings
-        "ⓘ" -> MeloXSymbol.Info
-        "⌘" -> MeloXSymbol.Bug
-        "↑" -> MeloXSymbol.ArrowUp
-        "↓" -> MeloXSymbol.Download
-        "‹" -> MeloXSymbol.ChevronLeft
-        "›" -> MeloXSymbol.ChevronRight
-        "•••", "…" -> MeloXSymbol.Ellipsis
-        "×" -> MeloXSymbol.Xmark
-        "♪" -> MeloXSymbol.MusicNote
-        "↻" -> MeloXSymbol.Refresh
-        "☁" -> MeloXSymbol.Refresh
-        else -> MeloXSymbol.Unknown
-    }
-    val semanticLabel = contentDescription ?: when (symbol) {
-        MeloXSymbol.Clock -> "历史记录"
-        MeloXSymbol.Plus -> "添加"
-        MeloXSymbol.Download -> "下载"
-        MeloXSymbol.Share -> "分享"
-        MeloXSymbol.Mail -> "私信"
-        MeloXSymbol.Message -> "消息"
-        MeloXSymbol.Info -> "信息"
-        MeloXSymbol.Heart -> "收藏"
-        MeloXSymbol.Star -> "收藏"
-        MeloXSymbol.List -> "列表"
-        MeloXSymbol.Check -> "完成"
-        MeloXSymbol.MusicNote -> "音乐"
-        MeloXSymbol.Sparkles -> "智能功能"
-        MeloXSymbol.Quote -> "引用"
-        MeloXSymbol.Devices -> "设备"
-        MeloXSymbol.Landscape -> "横屏"
-        MeloXSymbol.PictureInPicture -> "画中画"
-        MeloXSymbol.Apps -> "页面布局"
-        MeloXSymbol.Microphone -> "听歌识曲"
-        MeloXSymbol.Storage -> "存储"
-        MeloXSymbol.Cloud -> "云盘"
-        MeloXSymbol.Settings -> "设置"
-        MeloXSymbol.Bug -> "诊断"
-        MeloXSymbol.Play -> "播放"
-        MeloXSymbol.Pause -> "暂停"
-        MeloXSymbol.Previous -> "上一首"
-        MeloXSymbol.Next -> "下一首"
-        MeloXSymbol.Shuffle -> "随机播放"
-        MeloXSymbol.Repeat -> "重复播放"
-        MeloXSymbol.Volume -> "音量"
-        MeloXSymbol.Queue -> "播放队列"
-        MeloXSymbol.MoreVertical -> "更多操作"
-        MeloXSymbol.Circle -> "未选择"
-        MeloXSymbol.CheckCircle -> "已选择"
-        MeloXSymbol.ArrowUp -> "上移"
-        MeloXSymbol.ArrowDown -> "下移"
-        MeloXSymbol.ChevronLeft -> "返回"
-        MeloXSymbol.ChevronRight -> "打开"
-        MeloXSymbol.ChevronUpDown -> "选择选项"
-        MeloXSymbol.Ellipsis -> "更多操作"
-        MeloXSymbol.Xmark -> "关闭"
-        MeloXSymbol.Refresh -> "刷新"
-        MeloXSymbol.Unknown -> "未知操作图标 $token"
-        else -> symbol.sfSymbolName
-    }
-    MeloXSymbolIcon(
-        symbol = symbol,
-        modifier = modifier,
-        color = color.copy(alpha = if (enabled) color.alpha else color.alpha * 0.38f),
-        variant = if (token == "♥") MeloXSymbolVariant.Fill else MeloXSymbolVariant.Regular,
-        iconSize = iconSize,
-        contentDescription = semanticLabel,
-    )
 }

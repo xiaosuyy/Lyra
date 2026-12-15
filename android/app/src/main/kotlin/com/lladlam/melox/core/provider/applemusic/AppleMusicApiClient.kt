@@ -4,6 +4,9 @@ import com.lladlam.melox.core.music.model.optJsonString
 
 import android.text.Html
 import com.lladlam.melox.core.lyrics.LyricLine
+import com.lladlam.melox.core.lyrics.LyricQuality
+import com.lladlam.melox.core.lyrics.LyricSource
+import com.lladlam.melox.core.lyrics.LyricSyllable
 import com.lladlam.melox.core.lyrics.LyricsDocument
 import com.lladlam.melox.core.music.model.AudioQualityTier
 import com.lladlam.melox.core.music.model.MusicAlbumRef
@@ -35,6 +38,7 @@ import com.lladlam.melox.core.music.provider.PlaylistCapability
 import com.lladlam.melox.core.music.provider.SearchCapability
 import com.lladlam.melox.core.music.provider.UserLibraryCapability
 import java.io.IOException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -47,8 +51,11 @@ import org.json.JSONObject
  * Official Apple Music API adapter.
  *
  * Catalog/search/artwork/lyrics use the public REST API. Full-song playback is
- * deliberately delegated to Apple's official MusicKit playback AAR; the REST
- * API's preview URL is metadata only and is never used as normal playback.
+ * deliberately delegated to Apple's official MusicKit playback AAR. Builds
+ * without that AAR are honestly catalog + 30-second-preview only: the REST
+ * preview URL is returned as a labelled [PlaybackResolution.Preview] (never
+ * as a full Playable), so mixed queues play the preview through the normal
+ * Media3 path instead of silently substituting another source.
  */
 class AppleMusicApiClient(
     private val sessionProvider: () -> AppleMusicSession,
@@ -102,8 +109,9 @@ class AppleMusicApiClient(
 
     override suspend fun lyrics(track: MusicTrack): LyricsDocument = withContext(Dispatchers.IO) {
         require(track.id.source == MusicSource.AppleMusic) { "只能读取 Apple Music 曲目的歌词" }
+        val metadata = track.providerMetadata as? ProviderTrackMetadata.AppleMusic
         val root = getJson(
-            path = "v1/catalog/${sessionProvider().storefront}/songs/${track.id.value}",
+            path = "v1/catalog/${sessionProvider().storefront}/songs/${metadata?.catalogId ?: track.id.value}",
             query = mapOf("include" to "lyrics"),
         )
         val lyrics = root.optJSONArray("data")?.optJSONObject(0)?.optJSONObject("relationships")
@@ -122,8 +130,41 @@ class AppleMusicApiClient(
         track: MusicTrack,
         quality: AudioQualityTier,
     ): PlaybackResolution {
+        if (track.id.source != MusicSource.AppleMusic) {
+            return PlaybackResolution.Unavailable("Apple Music provider 只能解析 Apple Music 曲目")
+        }
+        val metadata = track.providerMetadata as? ProviderTrackMetadata.AppleMusic
+        val knownPreview = metadata?.previewUrl?.takeIf(String::isNotBlank)
+        if (knownPreview != null) {
+            return PlaybackResolution.Preview(knownPreview, PREVIEW_DURATION_MS)
+        }
+        // Playlist/album mappings may not carry the preview; fetch the
+        // catalogue song once before declaring the track unplayable.
+        val fetchedPreview = try {
+            withContext(Dispatchers.IO) {
+                val root = getJson(
+                    path = "v1/catalog/${sessionProvider().storefront}/songs/${metadata?.catalogId ?: track.id.value}",
+                )
+                root.optJSONArray("data")?.optJSONObject(0)
+                    ?.let(::parseTrack)
+                    ?.providerMetadata as? ProviderTrackMetadata.AppleMusic
+            }?.previewUrl?.takeIf(String::isNotBlank)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
+        if (fetchedPreview != null) {
+            return PlaybackResolution.Preview(fetchedPreview, PREVIEW_DURATION_MS)
+        }
         return PlaybackResolution.Unavailable(
-            "Apple Music 全曲播放由 Apple 官方 MusicKit DRM 播放器处理；请先完成 Apple Music 授权",
+            when {
+                AppleMusicSdkBridge.isPlaybackSdkAvailable() ->
+                    "Apple Music 全曲播放需通过 MusicKit 播放器，该曲目没有试听片段"
+                AppleMusicSdkBridge.isPlaybackAarPresent() ->
+                    "MusicKit 播放控制未接通，仅支持目录与 30 秒试听，该曲目没有试听片段"
+                else -> "当前构建未集成 MusicKit，仅支持目录与 30 秒试听，该曲目没有试听片段"
+            },
         )
     }
 
@@ -158,7 +199,12 @@ class AppleMusicApiClient(
                 source = MusicSource.AppleMusic,
                 id = "apple-music-user",
                 displayName = "Apple Music",
-                subtitle = "Music User Token 已配置",
+                subtitle = when {
+                    AppleMusicSdkBridge.isPlaybackSdkAvailable() -> "MusicKit 全曲播放已集成"
+                    AppleMusicSdkBridge.isPlaybackAarPresent() ->
+                        "MusicKit 播放控制未接通：仅目录与 30 秒试听"
+                    else -> "未集成 MusicKit：仅目录与 30 秒试听"
+                },
             )
         } else null
     }
@@ -174,7 +220,13 @@ class AppleMusicApiClient(
             userRequired = true,
         )
         val data = root.optJSONArray("data")?.objects().orEmpty().mapNotNull(::parsePlaylist)
-        MusicPage(data, page, pageSize, root.optJSONObject("meta")?.optLong("total"))
+        MusicPage(
+            data,
+            page,
+            pageSize,
+            root.optJSONObject("meta")?.optLong("total"),
+            hasMore = root.optJsonString("next") != null,
+        )
     }
 
     override suspend fun playlistDetail(
@@ -185,18 +237,32 @@ class AppleMusicApiClient(
         require(playlist.id.source == MusicSource.AppleMusic) { "只能读取 Apple Music 歌单" }
         // userPlaylists() returns library IDs; those playlists are not catalog resources.
         val libraryPlaylist = playlist.creatorName.isNullOrBlank()
-        val root = getJson(
-            path = if (libraryPlaylist) {
-                "v1/me/library/playlists/${playlist.id.value}"
-            } else {
-                "v1/catalog/${sessionProvider().storefront}/playlists/${playlist.id.value}"
-            },
-            query = mapOf("include" to "tracks"),
-            userRequired = libraryPlaylist,
-        )
+        val basePath = if (libraryPlaylist) {
+            "v1/me/library/playlists/${playlist.id.value}"
+        } else {
+            "v1/catalog/${sessionProvider().storefront}/playlists/${playlist.id.value}"
+        }
+        val root = getJson(path = basePath, query = mapOf("include" to "tracks"), userRequired = libraryPlaylist)
         val summary = root.optJSONArray("data")?.optJSONObject(0)?.let(::parsePlaylist) ?: playlist
-        val tracks = root.relationshipData("tracks").mapNotNull(::parseTrack)
-        MusicPlaylistDetail(summary, tracks, tracks.size.toLong())
+        // Walk every tracks page; the relationship embedded in the playlist
+        // response is only the first page and used to truncate big playlists
+        // while reporting the truncated count as the total.
+        val allTracks = fetchAllRelationshipTracks(
+            path = "$basePath/tracks",
+            userRequired = libraryPlaylist,
+            fallback = root.optJSONArray("data")?.optJSONObject(0)
+                ?.relationshipData("tracks").orEmpty(),
+        ).mapNotNull(::parseTrack)
+        val safePage = page.coerceAtLeast(1)
+        val safeSize = pageSize.coerceAtLeast(1)
+        val from = ((safePage - 1) * safeSize).coerceAtMost(allTracks.size)
+        val slice = allTracks.drop(from).take(safeSize)
+        MusicPlaylistDetail(
+            summary = summary,
+            tracks = slice,
+            total = allTracks.size.toLong(),
+            hasMore = from + slice.size < allTracks.size,
+        )
     }
 
     override suspend fun albumDetail(
@@ -205,12 +271,15 @@ class AppleMusicApiClient(
         pageSize: Int,
     ): MusicAlbumDetail = withContext(Dispatchers.IO) {
         require(album.id.source == MusicSource.AppleMusic) { "只能读取 Apple Music 专辑" }
-        val root = getJson(
-            path = "v1/catalog/${sessionProvider().storefront}/albums/${album.id.value}",
-            query = mapOf("include" to "tracks"),
-        )
+        val basePath = "v1/catalog/${sessionProvider().storefront}/albums/${album.id.value}"
+        val root = getJson(path = basePath, query = mapOf("include" to "tracks"))
         val summary = root.optJSONArray("data")?.optJSONObject(0)?.let(::parseAlbum) ?: album
-        val tracks = root.relationshipData("tracks").mapNotNull(::parseTrack)
+        val tracks = fetchAllRelationshipTracks(
+            path = "$basePath/tracks",
+            userRequired = false,
+            fallback = root.optJSONArray("data")?.optJSONObject(0)
+                ?.relationshipData("tracks").orEmpty(),
+        ).mapNotNull(::parseTrack)
         MusicAlbumDetail(summary, tracks, tracks.size.toLong())
     }
 
@@ -266,7 +335,10 @@ class AppleMusicApiClient(
             .header("Accept", "application/json")
             .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.7")
         if (session.hasUserAuthorization) {
-            requestBuilder.header("Media-User-Token", session.musicUserToken)
+            // api.music.apple.com expects Music-User-Token. Media-User-Token
+            // belongs to the amp-api/MusicKit-JS surface and is ignored here,
+            // which silently broke every user-library request.
+            requestBuilder.header("Music-User-Token", session.musicUserToken)
         }
         httpClient.newCall(requestBuilder.get().build()).execute().use { response ->
             val body = response.body?.string().orEmpty()
@@ -275,6 +347,45 @@ class AppleMusicApiClient(
             }
             return JSONObject(body)
         }
+    }
+
+    /**
+     * Fetches every page of a tracks relationship (limit/offset, following
+     * the reported total / next link) instead of only the first embedded
+     * page. Falls back to the embedded relationship data when the dedicated
+     * tracks endpoint is unavailable for a resource.
+     */
+    private fun fetchAllRelationshipTracks(
+        path: String,
+        userRequired: Boolean,
+        fallback: List<JSONObject>,
+    ): List<JSONObject> {
+        val collected = mutableListOf<JSONObject>()
+        var offset = 0
+        try {
+            while (collected.size < MAX_RELATIONSHIP_TRACKS) {
+                val root = getJson(
+                    path = path,
+                    query = mapOf(
+                        "limit" to RELATIONSHIP_PAGE_SIZE.toString(),
+                        "offset" to offset.toString(),
+                    ),
+                    userRequired = userRequired,
+                )
+                val batch = root.optJSONArray("data")?.objects().orEmpty()
+                if (batch.isEmpty()) break
+                collected += batch
+                offset += batch.size
+                val total = root.optJSONObject("meta")?.optLong("total")?.takeIf { it > 0L }
+                val hasNext = root.optJsonString("next") != null
+                if (!hasNext && (total == null || offset >= total)) break
+                if (batch.size < RELATIONSHIP_PAGE_SIZE && !hasNext) break
+            }
+        } catch (failure: IOException) {
+            if (collected.isEmpty() && fallback.isNotEmpty()) return fallback
+            throw failure
+        }
+        return if (collected.isEmpty() && fallback.isNotEmpty()) fallback else collected
     }
 
     private fun requireUserAuthorization() {
@@ -294,7 +405,13 @@ class AppleMusicApiClient(
         val audioTraits = attributes.optJSONArray("audioTraits")?.let { traits ->
             (0 until traits.length()).mapNotNull { index -> traits.optString(index).takeIf(String::isNotBlank) }
         }.orEmpty().map(String::lowercase)
-        val bestQuality = when {
+        // Without the MusicKit AAR this build can only play the 30-second
+        // preview, so advertising the catalogue's lossless traits as the
+        // deliverable quality would be a lie.
+        val fullPlaybackAvailable = AppleMusicSdkBridge.isPlaybackSdkAvailable()
+        val bestQuality = if (!fullPlaybackAvailable) {
+            null
+        } else when {
             audioTraits.any { it.contains("hi-res") || it.contains("hires") } -> AudioQualityTier.HiResolution
             audioTraits.any { it.contains("lossless") } -> AudioQualityTier.Lossless
             audioTraits.any { it.contains("atmos") || it.contains("spatial") } -> AudioQualityTier.Immersive
@@ -307,15 +424,24 @@ class AppleMusicApiClient(
             album = albumName?.let { MusicAlbumRef(name = it, artworkUrl = artwork) },
             artworkUrl = artwork,
             durationMs = attributes.optLong("durationInMillis").takeIf { it > 0L },
-            availability = if (preview != null) TrackAvailability.PreviewOnly else TrackAvailability.SubscriptionRequired,
-            providerMetadata = ProviderTrackMetadata.AppleMusic(id, storefront, preview),
-            bestQuality = bestQuality,
-            bestBitrate = when (bestQuality) {
-                AudioQualityTier.HiResolution -> 1_411_200
-                AudioQualityTier.Lossless -> 1_000_000
-                AudioQualityTier.Immersive -> 1_000_000
-                else -> null
+            availability = when {
+                // A preview URL existing does not make the track preview-only
+                // when full MusicKit playback is actually drivable.
+                fullPlaybackAvailable && sessionProvider().hasUserAuthorization ->
+                    TrackAvailability.Playable
+                fullPlaybackAvailable -> TrackAvailability.SubscriptionRequired
+                preview != null -> TrackAvailability.PreviewOnly
+                else -> TrackAvailability.Unavailable
             },
+            providerMetadata = ProviderTrackMetadata.AppleMusic(
+                catalogId = attributes.optJSONObject("playParams")
+                    ?.optJsonString("catalogId") ?: id,
+                storefront = storefront,
+                previewUrl = preview,
+            ),
+            bestQuality = bestQuality,
+            // Catalog traits carry no bitrate; do not fabricate one.
+            bestBitrate = null,
         )
     }
 
@@ -364,17 +490,101 @@ class AppleMusicApiClient(
         return template.replace("{w}", "800").replace("{h}", "800").replace("{f}", "jpg")
     }
 
+    /**
+     * Parses Apple TTML preserving authored word timing and translations.
+     * Regex-based on purpose: no XML parser, so no XXE surface. Word spans
+     * (`<span begin end>`) become syllables, `<translation>`/`<transliteration>`
+     * blocks keyed by `itunes:key` become line translation/romanization.
+     */
     private fun parseLyrics(ttml: String, text: String): LyricsDocument {
+        val translations = ttmlSideTexts(ttml, "translation")
+        val romanizations = ttmlSideTexts(ttml, "transliteration")
         val lines = TtmlParagraph.findAll(ttml).mapNotNull { match ->
-            val begin = attribute(match.groupValues[1], "begin") ?: return@mapNotNull null
-            val content = Html.fromHtml(match.groupValues[2], Html.FROM_HTML_MODE_LEGACY)
-                .toString().replace(Whitespace, " ").trim()
-            content.takeIf(String::isNotBlank)?.let { LyricLine(begin, text = it) }
+            val attrs = match.groupValues[1]
+            val begin = attribute(attrs, "begin") ?: return@mapNotNull null
+            val end = attribute(attrs, "end")
+            val key = rawAttribute(attrs, "itunes:key") ?: rawAttribute(attrs, "xml:id")
+            val syllables = TtmlSpan.findAll(match.groupValues[2]).mapNotNull { span ->
+                val spanBegin = attribute(span.groupValues[1], "begin")
+                    ?: return@mapNotNull null
+                val spanText = decodeTtmlText(span.groupValues[2])
+                if (spanText.isBlank()) return@mapNotNull null
+                LyricSyllable(
+                    text = spanText,
+                    startTimeMs = spanBegin,
+                    endTimeMs = attribute(span.groupValues[1], "end")
+                        ?: end ?: (spanBegin + 300L),
+                )
+            }.toList()
+            val content = if (syllables.isNotEmpty()) {
+                syllables.joinToString(separator = "") { it.text }
+                    .replace(Whitespace, " ").trim()
+            } else {
+                decodeTtmlText(match.groupValues[2]).replace(Whitespace, " ").trim()
+            }
+            content.takeIf(String::isNotBlank)?.let {
+                LyricLine(
+                    timeMs = begin,
+                    durationMs = end?.minus(begin)?.takeIf { duration -> duration > 0L },
+                    text = it,
+                    syllables = syllables,
+                    translation = key?.let(translations::get),
+                    romanization = key?.let(romanizations::get),
+                )
+            }
         }.toList()
-        if (lines.isNotEmpty()) return LyricsDocument(lines)
+        if (lines.isNotEmpty()) {
+            val wordTimed = lines.any { it.syllables.isNotEmpty() }
+            return LyricsDocument(
+                lines = lines,
+                source = LyricSource.AppleMusic,
+                quality = if (wordTimed) {
+                    LyricQuality.WordSynchronized
+                } else {
+                    LyricQuality.LineSynchronized
+                },
+                pseudoTimingAllowed = !wordTimed,
+            )
+        }
+        // Plain text has no clock: present it as an unsynced document instead
+        // of inventing a 3-seconds-per-line timeline.
         val plain = text.lineSequence().map(String::trim).filter(String::isNotBlank).toList()
-        return LyricsDocument(plain.mapIndexed { index, line -> LyricLine(index * 3_000L, text = line) })
+        return LyricsDocument(
+            lines = plain.map { LyricLine(timeMs = 0L, text = it) },
+            source = LyricSource.AppleMusic,
+            quality = LyricQuality.Fallback,
+            pseudoTimingAllowed = false,
+            isUnsynchronized = true,
+        )
     }
+
+    /** key -> text for TTML `<translation>` / `<transliteration>` blocks. */
+    private fun ttmlSideTexts(ttml: String, blockName: String): Map<String, String> {
+        val result = mutableMapOf<String, String>()
+        val blockRegex = Regex(
+            "<$blockName\\b([^>]*)>(.*?)</$blockName>",
+            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+        )
+        for (block in blockRegex.findAll(ttml)) {
+            val lang = rawAttribute(block.groupValues[1], "xml:lang").orEmpty().lowercase()
+            val preferThis = lang.startsWith("zh")
+            for (entry in TtmlTextEntry.findAll(block.groupValues[2])) {
+                val key = rawAttribute(entry.groupValues[1], "for") ?: continue
+                val value = decodeTtmlText(entry.groupValues[2])
+                    .replace(Whitespace, " ").trim()
+                if (value.isBlank()) continue
+                if (preferThis || key !in result) result[key] = value
+            }
+        }
+        return result
+    }
+
+    private fun decodeTtmlText(raw: String): String =
+        Html.fromHtml(raw.replace(TtmlTag, ""), Html.FROM_HTML_MODE_LEGACY).toString()
+
+    private fun rawAttribute(attributes: String, name: String): String? =
+        Regex("(?:^|\\s)${Regex.escape(name)}\\s*=\\s*[\\\"']([^\\\"']+)[\\\"']", RegexOption.IGNORE_CASE)
+            .find(attributes)?.groupValues?.getOrNull(1)
 
     private fun attribute(attributes: String, name: String): Long? {
         val raw = Regex("(?:^|\\s)$name\\s*=\\s*[\\\"']([^\\\"']+)[\\\"']", RegexOption.IGNORE_CASE)
@@ -396,7 +606,13 @@ class AppleMusicApiClient(
     }
 
     private companion object {
+        const val PREVIEW_DURATION_MS = 30_000L
+        const val RELATIONSHIP_PAGE_SIZE = 100
+        const val MAX_RELATIONSHIP_TRACKS = 10_000
         val TtmlParagraph = Regex("<p\\b([^>]*)>(.*?)</p>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        val TtmlSpan = Regex("<span\\b([^>]*)>(.*?)</span>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        val TtmlTextEntry = Regex("<text\\b([^>]*)>(.*?)</text>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        val TtmlTag = Regex("<[^>]+>")
         val Whitespace = Regex("\\s+")
     }
 }

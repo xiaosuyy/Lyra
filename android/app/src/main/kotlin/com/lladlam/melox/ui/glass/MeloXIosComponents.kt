@@ -94,7 +94,9 @@ fun MeloXIosTopBar(
             Text(
                 text = it,
                 style = MeloXTypography.subheadline.inheritAmbientFamily(),
-                color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.56f),
+                color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.68f),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
             )
         }
     }
@@ -127,7 +129,7 @@ fun MeloXIosListRow(
     detail: String? = null,
     leading: (@Composable () -> Unit)? = null,
     trailing: (@Composable () -> Unit)? = null,
-    chevronTint: Color = MeloXSystemColors.Red.copy(alpha = 0.88f),
+    chevronTint: Color = MeloXBrandRed.copy(alpha = 0.88f),
     onClick: (() -> Unit)? = null,
     showTopSeparator: Boolean = true,
     /**
@@ -177,7 +179,7 @@ fun MeloXIosListRow(
                 Text(
                     it,
                     style = MeloXTypography.subheadline.inheritAmbientFamily(),
-                    color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.52f),
+                    color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.68f),
                     maxLines = subtitleMaxLines,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -187,10 +189,10 @@ fun MeloXIosListRow(
             Text(
                 it,
                 style = MeloXTypography.subheadline.inheritAmbientFamily(),
-                color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.52f),
+                color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.68f),
             )
         }
-        trailing?.invoke()
+        trailing?.let { CompositionLocalProvider(LocalMeloXToggleLabel provides title) { it() } }
         if (onClick != null && trailing == null) {
             Spacer(Modifier.width(8.dp))
             MeloXSymbolIcon(

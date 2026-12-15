@@ -1,7 +1,7 @@
 package com.lladlam.melox.core.plugin
 
 import android.os.Bundle
-import android.widget.Toast
+import com.lladlam.melox.ui.glass.MeloXToast
 import androidx.activity.ComponentActivity
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.CancellationException
@@ -19,7 +19,7 @@ class PluginOAuthCallbackActivity : ComponentActivity() {
             val success = try { withContext(Dispatchers.IO) { PluginOAuth.complete(applicationContext, callback) }; true }
             catch (cancelled: CancellationException) { throw cancelled }
             catch (_: Exception) { false }
-            Toast.makeText(this@PluginOAuthCallbackActivity, if (success) "插件登录成功" else "登录未完成，请返回插件设置重试", Toast.LENGTH_LONG).show()
+            MeloXToast.show(this@PluginOAuthCallbackActivity, if (success) "插件登录成功" else "登录未完成，请返回插件设置重试")
             finish()
         }
     }

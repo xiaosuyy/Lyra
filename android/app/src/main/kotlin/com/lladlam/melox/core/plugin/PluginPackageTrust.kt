@@ -18,35 +18,79 @@ object PluginPackageTrust {
 
     internal fun verify(files: Map<String, ByteArray>): Publisher? {
         val integrity = files["integrity.json"]
-        require(integrity != null || "publisher.json" !in files) { "signed package requires integrity" }
+        if (integrity == null && "publisher.json" in files) throw PluginException("INTEGRITY_MISSING")
         if (integrity == null) return null // Legacy community packages remain explicitly unverified.
         val raw = integrity.toString(Charsets.UTF_8)
-        PluginJson.check(raw, 32 * 1024)
-        val descriptor = JSONObject(raw)
-        require(descriptor.opt("version") == 1 && descriptor.keys().asSequence().toSet() == setOf("version", "files"))
-        val hashes = descriptor.getJSONObject("files")
+        try {
+            PluginJson.check(raw, 32 * 1024)
+        } catch (failure: IllegalArgumentException) {
+            throw PluginException("INTEGRITY_INVALID", failure)
+        }
+        val descriptor = try {
+            JSONObject(raw)
+        } catch (failure: Exception) {
+            throw PluginException("INTEGRITY_INVALID", failure)
+        }
+        if (descriptor.opt("version") != 1 ||
+            descriptor.keys().asSequence().toSet() != setOf("version", "files")
+        ) throw PluginException("INTEGRITY_INVALID")
+        val hashes = try {
+            descriptor.getJSONObject("files")
+        } catch (failure: Exception) {
+            throw PluginException("INTEGRITY_INVALID", failure)
+        }
         val payload = files.keys - setOf("integrity.json", "publisher.json")
-        require(hashes.keys().asSequence().toSet() == payload) { "integrity file set mismatch" }
-        payload.forEach { name -> require(hashes.opt(name) is String && hashes.getString(name) == sha256(files.getValue(name))) { "package digest mismatch" } }
+        if (hashes.keys().asSequence().toSet() != payload) throw PluginException("INTEGRITY_MISMATCH")
+        payload.forEach { name ->
+            if (hashes.opt(name) !is String || hashes.getString(name) != sha256(files.getValue(name))) {
+                throw PluginException("INTEGRITY_MISMATCH")
+            }
+        }
         val signatureBytes = files["publisher.json"] ?: return null
         val publisherRaw = signatureBytes.toString(Charsets.UTF_8)
-        PluginJson.check(publisherRaw, 8192)
-        val value = JSONObject(publisherRaw)
-        require(value.keys().asSequence().toSet() == setOf("algorithm", "publicKey", "signature") && value.getString("algorithm") == "RSA-SHA256")
-        val encoded = requireNotNull(value.getString("publicKey").decodeBase64()).toByteArray()
-        val key = KeyFactory.getInstance("RSA").generatePublic(X509EncodedKeySpec(encoded)) as RSAPublicKey
-        require(key.modulus.bitLength() in 2048..4096 && key.publicExponent.bitLength() <= 32) { "unsupported publisher key" }
+        try {
+            PluginJson.check(publisherRaw, 8192)
+        } catch (failure: IllegalArgumentException) {
+            throw PluginException("SIGNATURE_INVALID", failure)
+        }
+        val value = try {
+            JSONObject(publisherRaw)
+        } catch (failure: Exception) {
+            throw PluginException("SIGNATURE_INVALID", failure)
+        }
+        if (value.keys().asSequence().toSet() != setOf("algorithm", "publicKey", "signature") ||
+            value.opt("algorithm") != "RSA-SHA256"
+        ) throw PluginException("SIGNATURE_INVALID")
+        val encoded = value.optString("publicKey").decodeBase64()?.toByteArray()
+            ?: throw PluginException("SIGNATURE_INVALID")
+        val key = try {
+            KeyFactory.getInstance("RSA").generatePublic(X509EncodedKeySpec(encoded)) as? RSAPublicKey
+        } catch (failure: Exception) {
+            throw PluginException("SIGNATURE_INVALID", failure)
+        } ?: throw PluginException("SIGNATURE_INVALID")
+        if (key.modulus.bitLength() !in 2048..4096 || key.publicExponent.bitLength() > 32) {
+            throw PluginException("PUBLISHER_KEY_UNSUPPORTED")
+        }
+        val signature = value.optString("signature").decodeBase64()?.toByteArray()
+            ?: throw PluginException("SIGNATURE_INVALID")
         val verifier = Signature.getInstance("SHA256withRSA")
         verifier.initVerify(key)
         verifier.update("MeloX-package-v1\n".toByteArray(Charsets.US_ASCII))
         verifier.update(integrity)
-        require(verifier.verify(requireNotNull(value.getString("signature").decodeBase64()).toByteArray())) { "invalid publisher signature" }
+        val verified = try {
+            verifier.verify(signature)
+        } catch (failure: Exception) {
+            throw PluginException("SIGNATURE_INVALID", failure)
+        }
+        if (!verified) throw PluginException("SIGNATURE_INVALID")
         return Publisher(sha256(key.encoded), key.encoded.toByteString().base64())
     }
 
     fun requireUpdate(previous: PluginArchiveReader.Package, next: PluginArchiveReader.Package, approvedArchive: String?) {
         val before = previous.publisher?.fingerprint ?: UNSIGNED
         val after = next.publisher?.fingerprint ?: UNSIGNED
-        require(before == after || approvedArchive == next.archiveSha256) { "PUBLISHER_CHANGE_APPROVAL_REQUIRED" }
+        if (before != after && approvedArchive != next.archiveSha256) {
+            throw PluginException("PUBLISHER_CHANGE_APPROVAL_REQUIRED")
+        }
     }
 }

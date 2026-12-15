@@ -17,6 +17,8 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
@@ -48,11 +50,44 @@ internal fun negotiateLxQuality(supported: List<String>, requested: String): Str
     if (supported.isEmpty() || requested in supported) return requested
     val requestedIndex = LX_QUALITY_ORDER.indexOf(requested)
     if (requestedIndex < 0) return requested
+    // No up-tier: if the source only declares tiers above the request,
+    // keep the requested name (script may still answer) rather than
+    // silently asking for more than the user selected.
     return LX_QUALITY_ORDER.asReversed()
         .firstOrNull { it in supported && LX_QUALITY_ORDER.indexOf(it) <= requestedIndex }
-        ?: supported.firstOrNull()
         ?: requested
 }
+
+/**
+ * Total script-HTTP budget for one resolve (all quality tiers of one script
+ * attempt share it): a script must not burn unbounded requests/bytes while
+ * the race layer waits. Charged at request start and per body chunk read.
+ */
+internal class LxHttpQuota(
+    private val maxRequests: Int = 32,
+    private val maxBytes: Long = 16L * 1024 * 1024,
+) {
+    private val requests = AtomicInteger(0)
+    private val bytes = AtomicLong(0)
+
+    fun tryAcquireRequest(): Boolean = requests.incrementAndGet() <= maxRequests
+
+    fun chargeBytes(count: Long): Boolean = bytes.addAndGet(count) <= maxBytes
+}
+
+/**
+ * A script's musicUrl answer with everything it actually proved: the URL,
+ * any playback headers it supplied (unsanitized here; the resolver
+ * allowlists them), and quality/format/bitrate only when the script
+ * explicitly reported them — never the requested tier echoed back.
+ */
+internal data class LxMusicUrlResult(
+    val url: String,
+    val headers: Map<String, String> = emptyMap(),
+    val declaredQuality: String? = null,
+    val declaredFormat: String? = null,
+    val declaredBitrateBps: Long? = null,
+)
 
 data class LxUserScript(
     val source: String,
@@ -88,6 +123,10 @@ class LxUserRuntime(
     private val timers = ConcurrentHashMap<Int, Pair<Long, JSCallFunction>>()
     private var nextTimerId = 1
     private val closed = AtomicBoolean(false)
+    /** Installed-script id when created via [session]; keys the circuit breaker. */
+    @Volatile internal var scriptId: String? = null
+    /** HTTP quota of the action/load currently running on the runtime thread. */
+    @Volatile private var currentQuota: LxHttpQuota? = null
 
     private data class HttpResponse(
         val callback: JSFunction,
@@ -113,10 +152,26 @@ class LxUserRuntime(
 
     private var loaded = false
 
-    fun load(script: LxUserScript): LxUserScriptMetadata = runtimeThread.call { loadOnRuntimeThread(script) }
+    fun load(script: LxUserScript): LxUserScriptMetadata = try {
+        runtimeThread.call { loadOnRuntimeThread(script) }
+    } catch (error: TimeoutException) {
+        recordScriptTimeout(scriptId, runtimeThread.isBroken())
+        close()
+        throw error
+    }
 
     private fun loadOnRuntimeThread(script: LxUserScript): LxUserScriptMetadata {
         if (loaded) return script.metadata
+        // Remote-config fetches during init get their own bounded budget.
+        currentQuota = LxHttpQuota(maxRequests = 16, maxBytes = 8L * 1024 * 1024)
+        try {
+            return loadOnRuntimeThreadLocked(script)
+        } finally {
+            currentQuota = null
+        }
+    }
+
+    private fun loadOnRuntimeThreadLocked(script: LxUserScript): LxUserScriptMetadata {
         val info = script.metadata
         Log.d(TAG, "load start name=${info.name.orEmpty()} bytes=${script.source.toByteArray().size}")
         context.evaluate("var module = { exports: {} }; var exports = module.exports;", "lx-module.js")
@@ -140,11 +195,35 @@ class LxUserRuntime(
     }
 
     /** Invokes a V5 action (musicUrl, lyric, or pic) and returns its raw result. */
-    fun callAction(action: String, args: Map<String, Any?>): Any? = try {
-        runtimeThread.call { callActionOnRuntimeThread(action, args) }
+    fun callAction(action: String, args: Map<String, Any?>): Any? =
+        when (val result = callActionInternal(action, args, quota = null)) {
+            is LxMusicUrlResult -> result.url
+            else -> result
+        }
+
+    /**
+     * musicUrl with headers/declared quality preserved. [quota] is shared by
+     * the caller across quality tiers so one resolve has one HTTP budget.
+     */
+    internal fun callMusicUrl(args: Map<String, Any?>, quota: LxHttpQuota): LxMusicUrlResult? =
+        callActionInternal("musicUrl", args, quota) as? LxMusicUrlResult
+
+    private fun callActionInternal(action: String, args: Map<String, Any?>, quota: LxHttpQuota?): Any? = try {
+        val result = runtimeThread.call {
+            currentQuota = quota ?: LxHttpQuota()
+            try {
+                callActionOnRuntimeThread(action, args)
+            } finally {
+                currentQuota = null
+            }
+        }
+        recordScriptSuccess(scriptId)
+        result
     } catch (error: TimeoutException) {
         // Invalidate the context so late HTTP/timer callbacks cannot settle the
-        // next song's request. A future session starts from a clean script.
+        // next song's request. A future session starts from a clean script —
+        // unless the breaker quarantines this one for hanging repeatedly.
+        recordScriptTimeout(scriptId, runtimeThread.isBroken())
         close()
         throw error
     } catch (error: InterruptedException) {
@@ -200,13 +279,13 @@ class LxUserRuntime(
         errorRef.get()?.let { throw it }
         val resolved = resultRef.get()
         if (action != "musicUrl") {
-            val hostResolved = if (resolved is QuickJSObject) resolved.toMap() else resolved
+            val hostResolved = if (resolved is QuickJSObject) resolved.safeToMap() else resolved
             Log.d(TAG, "action done source=$source action=$action result=${responseShape(hostResolved)}")
             return hostResolved
         }
-        val url = if (resolved is String) resolved else urlFrom(resolved)
-        Log.d(TAG, "action done source=$source result=${if (url.isNullOrBlank()) "empty" else "url"}")
-        return url
+        val result = musicUrlResultFrom(resolved)
+        Log.d(TAG, "action done source=$source result=${if (result == null) "empty" else "url"}")
+        return result
     }
 
     /** Returns the best quality this source declared through lx.send(inited, ...). */
@@ -264,6 +343,8 @@ class LxUserRuntime(
             val callback = args.firstOrNull() as? JSFunction ?: return@JSCallFunction 0
             // LX timers have no upper bound; only negative delays clamp to 0.
             val delayMs = (args.getOrNull(1) as? Number)?.toLong()?.coerceAtLeast(0L) ?: 0L
+            // Bounded pending timers: a script must not queue unbounded work.
+            if (timers.size >= MaxPendingTimers) return@JSCallFunction 0
             val params = args.drop(2)
             val id = nextTimerId++
             timers[id] = (System.currentTimeMillis() + delayMs) to JSCallFunction { callback.call(*params.toTypedArray()) }
@@ -280,6 +361,11 @@ class LxUserRuntime(
         context.globalObject.setProperty("__meloxFetchSync", JSCallFunction { args ->
             val requestJson = args.firstOrNull()?.toString().orEmpty()
             try {
+                if (jsonDepthExceeded(requestJson)) throw IllegalArgumentException("fetch payload too deeply nested")
+                val quota = currentQuota
+                if (quota != null && !quota.tryAcquireRequest()) {
+                    throw IllegalStateException("LX HTTP quota exceeded for this resolve")
+                }
                 val request = JSONObject(requestJson)
                 val url = request.optString("url")
                 if (!url.startsWith("http://", ignoreCase = true) &&
@@ -295,7 +381,11 @@ class LxUserRuntime(
                     throw IllegalArgumentException("fetch url host is not public")
                 }
                 val builder = okhttp3.Request.Builder().url(url)
-                val jsonBody = request.optString("body")
+                val rawBody = request.optString("body")
+                if (rawBody.length > MaxScriptRequestBodyChars) {
+                    throw IllegalArgumentException("fetch body too large")
+                }
+                val jsonBody = rawBody
                     .toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull())
                 when (request.optString("method").uppercase()) {
                     "POST" -> builder.post(jsonBody)
@@ -315,7 +405,7 @@ class LxUserRuntime(
                     builder.header("User-Agent", LX_USER_AGENT)
                 }
                 httpClient.newCall(builder.build()).execute().use { response ->
-                    val body = readBoundedBody(response).toString(Charsets.UTF_8)
+                    val body = readBoundedBody(response, quota).toString(Charsets.UTF_8)
                     val responseHeaders = JSONObject()
                     for (name in response.headers.names()) {
                         responseHeaders.put(name.lowercase(), response.headers[name])
@@ -603,7 +693,7 @@ class LxUserRuntime(
             return callId
         }
         val options = when (optionsValue) {
-            is QuickJSObject -> optionsValue.toMap()
+            is QuickJSObject -> optionsValue.safeToMap()
             is Map<*, *> -> optionsValue
             else -> emptyMap<String, Any?>()
         }
@@ -627,6 +717,21 @@ class LxUserRuntime(
             }
         }
         val timeoutMs = (options["timeout"] as? Number)?.toLong()?.coerceIn(1_000L, 60_000L) ?: HTTP_TIMEOUT_MS
+        val quota = currentQuota
+        if (quota != null && !quota.tryAcquireRequest()) {
+            enqueueHttpResponse(HttpResponse(callback, "LX HTTP quota exceeded for this resolve", null, null))
+            return callId
+        }
+        val requestBodyChars = when (val body = bodyValue) {
+            is String -> body.length
+            is List<*> -> body.size
+            is Map<*, *> -> body.entries.sumOf { (it.key?.toString()?.length ?: 0) + (it.value?.toString()?.length ?: 0) }
+            else -> 0
+        } + (form?.values?.sumOf { it?.toString()?.length ?: 0 } ?: 0)
+        if (requestBodyChars > MaxScriptRequestBodyChars) {
+            enqueueHttpResponse(HttpResponse(callback, "LX HTTP request body too large", null, null))
+            return callId
+        }
         Log.d(TAG, "http start endpoint=${url.toSafeEndpoint()} method=$method headers=${headers.keys.joinToString(",")} " +
             "form=${form != null} formData=${formData != null} binary=$binary body=${bodyValue != null} timeoutMs=$timeoutMs")
 
@@ -685,7 +790,7 @@ class LxUserRuntime(
                 }
                 call.execute().use { response ->
                     if (call.isCanceled()) return@execute
-                    val rawBytes = readBoundedBody(response)
+                    val rawBytes = readBoundedBody(response, quota)
                     val parsedBody: Any? = if (binary) jsBytes(rawBytes) else parseResponseBody(rawBytes.toString(Charsets.UTF_8))
                     Log.i(
                         TAG,
@@ -726,7 +831,7 @@ class LxUserRuntime(
      * JSON/config payloads; anything past [MaxHttpBodyBytes] is treated as
      * hostile or broken rather than buffered into an OOM.
      */
-    private fun readBoundedBody(response: okhttp3.Response): ByteArray {
+    private fun readBoundedBody(response: okhttp3.Response, quota: LxHttpQuota? = null): ByteArray {
         val body = response.body
         if (body.contentLength() > MaxHttpBodyBytes) {
             throw java.io.IOException("LX HTTP response too large")
@@ -739,6 +844,11 @@ class LxUserRuntime(
                 if (count < 0) break
                 if (out.size() + count > MaxHttpBodyBytes) {
                     throw java.io.IOException("LX HTTP response too large")
+                }
+                // Per-resolve total across every script request, not just
+                // this response: many medium bodies must not add up to OOM.
+                if (quota != null && !quota.chargeBytes(count.toLong())) {
+                    throw java.io.IOException("LX HTTP quota exceeded for this resolve")
                 }
                 out.write(buffer, 0, count)
             }
@@ -774,6 +884,9 @@ class LxUserRuntime(
     }
 
     private fun parseResponseBody(body: String): Any? {
+        // org.json builds the tree recursively; reject pathological nesting
+        // before it can overflow the stack. Scripts see the raw text instead.
+        if (jsonDepthExceeded(body)) return body
         val trimmed = body.trimStart()
         return runCatching {
             when (trimmed.firstOrNull()) {
@@ -804,13 +917,13 @@ class LxUserRuntime(
 
     private fun recordSourceQualities(value: Any?) {
         val data = when (value) {
-            is QuickJSObject -> value.toMap()
+            is QuickJSObject -> value.safeToMap()
             is Map<*, *> -> value
             else -> return
         }
         val sources = data["sources"]
         val sourceMap = when (sources) {
-            is QuickJSObject -> sources.toMap()
+            is QuickJSObject -> sources.safeToMap()
             is Map<*, *> -> sources
             else -> return
         }
@@ -821,7 +934,7 @@ class LxUserRuntime(
             // with what this host supports.
             if (source == null || source !in LX_SOURCES) return@forEach
             val info = when (rawInfo) {
-                is QuickJSObject -> rawInfo.toMap()
+                is QuickJSObject -> rawInfo.safeToMap()
                 is Map<*, *> -> rawInfo
                 else -> return@forEach
             }
@@ -843,7 +956,16 @@ class LxUserRuntime(
         }
     }
 
-    private fun settle(value: Any?, onSuccess: (Any?) -> Unit, onError: (Throwable) -> Unit) {
+    private fun settle(
+        value: Any?,
+        onSuccess: (Any?) -> Unit,
+        onError: (Throwable) -> Unit,
+        depth: Int = 0,
+    ) {
+        if (depth > MaxSettleDepth) {
+            onError(IllegalStateException("LX promise chain too deep"))
+            return
+        }
         if (value !is QuickJSObject) {
             onSuccess(value)
             return
@@ -854,7 +976,7 @@ class LxUserRuntime(
             return
         }
         val resolve = JSCallFunction { args ->
-            settle(args.firstOrNull(), onSuccess, onError)
+            settle(args.firstOrNull(), onSuccess, onError, depth + 1)
             null
         }
         val reject = JSCallFunction { args ->
@@ -912,23 +1034,24 @@ class LxUserRuntime(
         return context.evaluate("($json)") as QuickJSObject
     }
 
-    private fun jsonValueToJson(value: Any?): String = when (value) {
-        null -> "null"
-        is String -> JSONObject.quote(value)
-        is Number, is Boolean -> value.toString()
-        is Map<*, *> -> {
+    private fun jsonValueToJson(value: Any?, depth: Int = 0): String = when {
+        depth > MaxJsonDepth -> "null"
+        value == null -> "null"
+        value is String -> JSONObject.quote(value)
+        value is Number || value is Boolean -> value.toString()
+        value is Map<*, *> -> {
             "{" + value.entries.joinToString(",") { (k, v) ->
-                "${JSONObject.quote(k.toString())}:${jsonValueToJson(v)}"
+                "${JSONObject.quote(k.toString())}:${jsonValueToJson(v, depth + 1)}"
             } + "}"
         }
-        is List<*> -> {
-            "[" + value.joinToString(",") { jsonValueToJson(it) } + "]"
+        value is List<*> -> {
+            "[" + value.joinToString(",") { jsonValueToJson(it, depth + 1) } + "]"
         }
         else -> JSONObject.quote(value.toString())
     }
 
     private fun Any?.asHostMap(): Map<*, *> = when (this) {
-        is QuickJSObject -> this.toMap()
+        is QuickJSObject -> this.safeToMap()
         is Map<*, *> -> this
         else -> emptyMap<Any?, Any?>()
     }
@@ -956,18 +1079,80 @@ class LxUserRuntime(
         else -> value
     }
 
-    private fun urlFrom(value: Any?): String? = when (value) {
-        is String -> value.takeIf(String::isNotBlank)
-        is QuickJSObject -> urlFrom(value.toMap())
+    /**
+     * Extracts the URL plus whatever the script proved about it. Headers may
+     * sit beside the URL or inside `data`; quality/format/bitrate are read
+     * only from explicit result fields, so a bare URL stays "unknown".
+     */
+    private fun musicUrlResultFrom(value: Any?): LxMusicUrlResult? = when (value) {
+        is String -> value.takeIf(String::isNotBlank)?.let { LxMusicUrlResult(url = it) }
+        is QuickJSObject -> musicUrlResultFrom(value.safeToMap())
         is Map<*, *> -> {
-            val direct = value["url"]?.toString()
-            if (!direct.isNullOrBlank() && (direct.startsWith("http://") || direct.startsWith("https://"))) return direct
-            val nested = (value["data"] as? Map<*, *>)?.get("url")?.toString()
-            if (!nested.isNullOrBlank() && (nested.startsWith("http://") || nested.startsWith("https://"))) return nested
-            null
+            val nested = (value["data"] as? Map<*, *>)
+                ?: (value["data"] as? QuickJSObject)?.safeToMap()
+            val url = sequenceOf(value["url"], nested?.get("url"))
+                .mapNotNull { it?.toString() }
+                .firstOrNull { it.startsWith("http://") || it.startsWith("https://") }
+            if (url == null) {
+                null
+            } else {
+                val headerSource = sequenceOf(
+                    value["headers"], value["requestHeaders"], value["header"],
+                    nested?.get("headers"), nested?.get("requestHeaders"), nested?.get("header"),
+                ).firstOrNull { it is Map<*, *> || it is List<*> || it is QuickJSObject }
+                val headers = when (headerSource) {
+                    is Map<*, *> -> headerSource.entries.mapNotNull { (name, headerValue) ->
+                        val key = name?.toString() ?: return@mapNotNull null
+                        val text = headerValue?.toString() ?: return@mapNotNull null
+                        key to text.take(8_192)
+                    }.take(32).toMap()
+                    is List<*> -> headerSource.mapNotNull { line ->
+                        val text = line?.toString() ?: return@mapNotNull null
+                        val separator = text.indexOf(':')
+                        if (separator <= 0) null
+                        else text.substring(0, separator).trim() to text.substring(separator + 1).trim().take(8_192)
+                    }.take(32).toMap()
+                    is QuickJSObject -> headerSource.safeToMap().entries.mapNotNull { (name, headerValue) ->
+                        val text = headerValue?.toString() ?: return@mapNotNull null
+                        name.toString() to text.take(8_192)
+                    }.take(32).toMap()
+                    else -> emptyMap()
+                }
+                fun declared(vararg keys: String): String? = keys.asSequence()
+                    .flatMap { key -> sequenceOf(value[key], nested?.get(key)) }
+                    .mapNotNull { it?.toString()?.trim()?.takeIf(String::isNotBlank) }
+                    .firstOrNull()
+                LxMusicUrlResult(
+                    url = url,
+                    headers = headers,
+                    declaredQuality = declared("quality", "type", "level", "qualityType"),
+                    declaredFormat = declared("format", "codec", "ext", "extension"),
+                    declaredBitrateBps = declared("bitrate", "bitRate", "br")?.let { raw ->
+                        raw.toLongOrNull()?.let { number ->
+                            // Scripts report either bps (320000) or kbps (320).
+                            if (number in 1..2_000) number * 1_000 else number
+                        }
+                    },
+                )
+            }
         }
         else -> null
     }
+
+    /**
+     * QuickJS wrapper map conversion recurses over script-controlled shapes;
+     * a pathological nested result must fail as "no result", not crash the
+     * process with a stack overflow.
+     */
+    private fun QuickJSObject.safeToMap(): Map<String, Any?> =
+        try {
+            toMap()
+        } catch (error: StackOverflowError) {
+            Log.w(TAG, "LX result too deeply nested; treating as empty")
+            emptyMap()
+        } catch (error: Throwable) {
+            emptyMap()
+        }
 
     /**
      * Matches LX's native Base64 bridge: strings are UTF-8 encoded, while byte
@@ -1011,6 +1196,53 @@ class LxUserRuntime(
     companion object {
         private val sessions = ConcurrentHashMap<String, LxUserRuntime>()
         private val sessionLock = Any()
+        /** Per-script load locks: loading one script never blocks another. */
+        private val loadLocks = ConcurrentHashMap<String, Any>()
+
+        private class BreakerState {
+            var consecutiveTimeouts = 0
+            var cooldownUntilMs = 0L
+        }
+
+        /** Circuit breaker per installed script: hanging scripts are skipped, not retried every song. */
+        private val breakers = ConcurrentHashMap<String, BreakerState>()
+        private const val BreakerTimeoutThreshold = 2
+        private const val BreakerCooldownMs = 5 * 60_000L
+        private const val BreakerBrokenLaneCooldownMs = 10 * 60_000L
+        private const val MaxLeakedSpinThreads = 4
+        private const val MaxPendingTimers = 128
+        private const val MaxSettleDepth = 64
+        private const val MaxJsonDepth = 64
+        private const val MaxScriptRequestBodyChars = 1024 * 1024
+
+        internal fun recordScriptTimeout(id: String?, laneBroken: Boolean) {
+            if (id.isNullOrBlank()) return
+            val state = breakers.computeIfAbsent(id) { BreakerState() }
+            synchronized(state) {
+                state.consecutiveTimeouts += 1
+                // A broken lane means the JS thread may spin forever; that
+                // script is quarantined immediately. Plain action timeouts
+                // need consecutive repeats before cooldown.
+                if (laneBroken || state.consecutiveTimeouts >= BreakerTimeoutThreshold) {
+                    state.cooldownUntilMs = System.currentTimeMillis() +
+                        if (laneBroken) BreakerBrokenLaneCooldownMs else BreakerCooldownMs
+                    Log.w(TAG, "LX script quarantined id=$id timeouts=${state.consecutiveTimeouts} laneBroken=$laneBroken")
+                }
+            }
+        }
+
+        internal fun recordScriptSuccess(id: String?) {
+            if (id.isNullOrBlank()) return
+            breakers[id]?.let { state -> synchronized(state) { state.consecutiveTimeouts = 0 } }
+        }
+
+        /** Remaining quarantine for [id], or 0 when the script may run. */
+        internal fun quarantineRemainingMs(id: String): Long {
+            val state = breakers[id] ?: return 0L
+            return synchronized(state) {
+                (state.cooldownUntilMs - System.currentTimeMillis()).coerceAtLeast(0L)
+            }
+        }
         // Bounded queue with rejection: a script must not be able to queue
         // unbounded pending requests behind the 4 workers.
         private val httpPool = java.util.concurrent.ThreadPoolExecutor(
@@ -1034,23 +1266,59 @@ class LxUserRuntime(
          * their remote configuration during startup, so rebuilding the runtime
          * for every song repeats that work and drops the initialized state.
          */
-        fun session(id: String, source: String): LxUserRuntime = synchronized(sessionLock) {
+        fun session(id: String, source: String): LxUserRuntime {
+            // Quarantined (repeatedly hanging) scripts fail fast instead of
+            // re-loading and re-hanging on every song.
+            val quarantineMs = quarantineRemainingMs(id)
+            if (quarantineMs > 0L) {
+                throw IllegalStateException("LX script quarantined for ${quarantineMs / 1_000}s after repeated timeouts")
+            }
             sessions[id]?.takeUnless { it.closed.get() || it.runtimeThread.isBroken() }
-                ?.also { return@synchronized it }
-            sessions.remove(id)?.close()
-            LxUserRuntime().also { runtime ->
+                ?.let { return it }
+            // Load under a per-script lock only: a slow/hanging script load
+            // must not serialize session creation for every other script
+            // behind one global lock.
+            val loadLock = loadLocks.computeIfAbsent(id) { Any() }
+            return synchronized(loadLock) {
+                val stillQuarantinedMs = quarantineRemainingMs(id)
+                if (stillQuarantinedMs > 0L) {
+                    throw IllegalStateException(
+                        "LX script quarantined for ${stillQuarantinedMs / 1_000}s after repeated timeouts",
+                    )
+                }
+                sessions[id]?.takeUnless { it.closed.get() || it.runtimeThread.isBroken() }
+                    ?.let { return@synchronized it }
+                sessions.remove(id)?.close()
+                // Native spin loops leak their JS thread for the process
+                // lifetime; stop spawning new runtimes once enough are
+                // spinning instead of accumulating them without bound.
+                if (LxRuntimeThread.leakedThreadCount() >= MaxLeakedSpinThreads) {
+                    throw IllegalStateException("Too many hung LX script threads; refusing new LX runtime")
+                }
+                val runtime = LxUserRuntime()
+                runtime.scriptId = id
                 try {
                     runtime.load(LxUserScript(source))
-                    sessions[id] = runtime
                 } catch (error: Throwable) {
                     runtime.close()
                     throw error
                 }
+                sessions[id] = runtime
+                pruneLoadLocks(id)
+                runtime
             }
+        }
+
+        private fun pruneLoadLocks(keepId: String) {
+            if (loadLocks.size <= 64) return
+            loadLocks.keys.removeAll { it != keepId && it !in sessions.keys }
         }
 
         fun evict(id: String) {
             val runtime = synchronized(sessionLock) { sessions.remove(id) }
+            // Eviction is the user removing/re-importing a script: a fixed
+            // script must not inherit the old one's quarantine.
+            breakers.remove(id)
             runtime?.close()
         }
 
@@ -1100,17 +1368,18 @@ private fun String?.safeLogMessage(): String = this.orEmpty()
     .replace('\n', ' ')
     .take(240)
 
-private fun JSONObject.toHostValue(): Map<String, Any?> = keys().asSequence().associateWith { key ->
-    jsonValue(opt(key))
-}
+private fun JSONObject.toHostValue(depth: Int = 0): Map<String, Any?> =
+    if (depth > 64) emptyMap()
+    else keys().asSequence().associateWith { key -> jsonValue(opt(key), depth + 1) }
 
-private fun JSONArray.toHostValue(): List<Any?> = (0 until length()).map { index ->
-    jsonValue(opt(index))
-}
+private fun JSONArray.toHostValue(depth: Int = 0): List<Any?> =
+    if (depth > 64) emptyList()
+    else (0 until minOf(length(), 10_000)).map { index -> jsonValue(opt(index), depth + 1) }
 
-private fun jsonValue(value: Any?): Any? = when (value) {
-    JSONObject.NULL -> null
-    is JSONObject -> value.toHostValue()
-    is JSONArray -> value.toHostValue()
+private fun jsonValue(value: Any?, depth: Int = 0): Any? = when {
+    depth > 64 -> null
+    value == JSONObject.NULL -> null
+    value is JSONObject -> value.toHostValue(depth)
+    value is JSONArray -> value.toHostValue(depth)
     else -> value
 }

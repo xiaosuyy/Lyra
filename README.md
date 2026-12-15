@@ -29,9 +29,9 @@ The **Windows** and **Linux** editions are in their final verification stage. If
 
 > MeloX Android is an unofficial open-source project. It is not affiliated with, partnered with, or authorized by NetEase Cloud Music, Xiaomi, Apple, or their related companies.
 
-## Current version: 0.7.5
+## Current version: 1.2.0
 
-`0.7.5` (versionCode **30**, 2026-11-17) completes the Apple Music appearance migration, adds the first-run appearance picker, download progress and MeloX Favorites, improves lyric recognition and fixes several layout/navigation issues.
+`1.2.0` (2026-12-15) is a full-audit fix release: sync/account isolation, playback quality honesty, LAN confirmation security, and dialog/design unification. See CHANGELOG.md.
 
 - Apple Music UI: Home, Library, Explore, Artist and library secondary pages now use the migrated appearance, liquid glass, hero palette/reflection and page transitions. Dark page backgrounds are pure black.
 - Library: online section first; Local Music only contains downloads. Added download progress with Apple-style bars, saved albums, MeloX Favorites and batch downloads.

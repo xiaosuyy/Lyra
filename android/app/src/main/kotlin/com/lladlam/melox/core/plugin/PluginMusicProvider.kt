@@ -154,6 +154,31 @@ class PluginMusicProvider(val manifest: PluginManifest, private val runtime: Plu
         allowForeignTrack: Boolean = false,
         allowExternalMedia: Boolean = false,
     ): PlaybackResolution {
+        // Plugin failures are classified, fallback-eligible resolutions —
+        // never a raw IOException/IllegalArgument escaping into the playback
+        // chain, where it would dead-end the queue instead of letting the
+        // resolver try another source or skip the track.
+        return try {
+            resolveAudioChecked(capability, method, track, quality, allowForeignTrack, allowExternalMedia)
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            when (PluginErrors.code(error)) {
+                "LOGIN_REQUIRED", "AUTH_EXPIRED", "AUTH_POLICY_CHANGED" ->
+                    PlaybackResolution.LoginRequired
+                else -> PlaybackResolution.Unavailable(PluginErrors.describe(error))
+            }
+        }
+    }
+
+    private suspend fun resolveAudioChecked(
+        capability: PluginCapability,
+        method: String,
+        track: MusicTrack,
+        quality: AudioQualityTier,
+        allowForeignTrack: Boolean = false,
+        allowExternalMedia: Boolean = false,
+    ): PlaybackResolution {
         if (!allowForeignTrack) checkTrack(track)
         val result = JSONObject(call(capability, method, trackJson(track), wire(quality.name)))
         require(result.opt("type") is String) { "resolution type must be a string" }

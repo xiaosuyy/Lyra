@@ -36,10 +36,18 @@ class QQMusicPlaybackVkeyClientTest {
     fun losslessFallsBackWithoutPretendingTheTierStayedLossless() {
         val candidates = AudioQualityTier.Lossless.qqPlaybackCandidates()
         assertEquals(
-            listOf(AudioQualityTier.Lossless, AudioQualityTier.High, AudioQualityTier.Standard),
+            listOf(
+                AudioQualityTier.Lossless, AudioQualityTier.High,
+                AudioQualityTier.Standard, AudioQualityTier.Standard,
+                AudioQualityTier.Standard,
+            ),
             candidates.map(QQPlaybackCandidate::actualTier),
         )
-        assertEquals(listOf("F000", "M800", "M500"), candidates.map(QQPlaybackCandidate::prefix))
+        // AAC low tiers (C400/C200) are the last resort below M500 MP3.
+        assertEquals(
+            listOf("F000", "M800", "M500", "C400", "C200"),
+            candidates.map(QQPlaybackCandidate::prefix),
+        )
     }
 
     @Test

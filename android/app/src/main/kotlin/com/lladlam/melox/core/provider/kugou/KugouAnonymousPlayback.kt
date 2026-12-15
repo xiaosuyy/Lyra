@@ -57,17 +57,36 @@ internal class KugouAnonymousPlaybackClient(
             val bitRate = json.optInt("bitRate", 0).takeIf { it > 0 }
             val fileSize = json.optLong("fileSize", 0L).takeIf { it > 0L }
             if (!kugouAnonymousLooksComplete(fileSize, bitRate, durationMs)) continue
+            val secure = if (raw.startsWith("http://", ignoreCase = true)) {
+                "https://${raw.substringAfter("://")}"
+            } else {
+                raw
+            }
+            val ext = json.optString("extName").takeIf(String::isNotBlank)?.lowercase()
+                ?: secure.substringBefore('?').substringAfterLast('.', "")
+                    .lowercase().takeIf(String::isNotBlank)
+            // Tracker responses are untrusted input: https only, no
+            // userinfo, no literal private/loopback host, and a decodable
+            // extension whitelist (no ape).
+            if (!isValidatedTrackerUrl(secure, ext)) continue
             return KugouAnonymousUrl(
-                url = if (raw.startsWith("http://", ignoreCase = true)) {
-                    "https://${raw.substringAfter("://")}"
-                } else {
-                    raw
-                },
+                url = secure,
                 bitRate = bitRate,
-                format = json.optString("extName").takeIf(String::isNotBlank),
+                format = ext,
             )
         }
         return null
+    }
+
+    private fun isValidatedTrackerUrl(value: String, ext: String?): Boolean {
+        if (!value.startsWith("https://", ignoreCase = true)) return false
+        if (ext !in setOf("mp3", "flac", "m4a", "aac", "ogg", "opus", "wav")) return false
+        val uri = runCatching { java.net.URI(value) }.getOrNull() ?: return false
+        if (uri.userInfo != null || uri.host.isNullOrBlank()) return false
+        return com.lladlam.melox.core.network.SsrfGuard.isAllowedLiteralHost(
+            uri.host,
+            com.lladlam.melox.core.network.SsrfGuard.Policy.PublicOnly,
+        )
     }
 
     private companion object {
@@ -114,8 +133,9 @@ internal fun kugouAnonymousQualityCandidates(quality: AudioQualityTier): List<St
     -> listOf("sq", "hq", "128")
 }
 
-internal fun kugouAnonymousActualTier(bitRate: Int?, format: String?): AudioQualityTier = when {
+internal fun kugouAnonymousActualTier(bitRate: Int?, format: String?): AudioQualityTier? = when {
     format.equals("flac", ignoreCase = true) -> AudioQualityTier.Lossless
     (bitRate ?: 0) >= 256_000 -> AudioQualityTier.High
-    else -> AudioQualityTier.Standard
+    (bitRate ?: 0) > 0 -> AudioQualityTier.Standard
+    else -> null
 }

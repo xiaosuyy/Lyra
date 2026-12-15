@@ -1,5 +1,7 @@
 package com.lladlam.melox.ui.account
 
+import com.lladlam.melox.ui.meloXUserMessage
+
 import androidx.compose.runtime.saveable.rememberSaveable
 import com.lladlam.melox.ui.state.rememberRetainedPageState
 
@@ -19,7 +21,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.CircularProgressIndicator
+import com.lladlam.melox.ui.glass.MeloXLoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -40,7 +42,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil3.compose.AsyncImage
 import com.lladlam.melox.R
 import com.lladlam.melox.core.account.NeteaseSessionStore
 import com.lladlam.melox.core.library.NeteaseLibraryClient
@@ -61,6 +62,7 @@ import com.lladlam.melox.ui.glass.MeloXGlassCard
 import com.lladlam.melox.ui.glass.MeloXGlassSegmentedControl
 import com.lladlam.melox.ui.glass.MeloXPinnedListPage
 import com.lladlam.melox.ui.glass.MeloXShapes
+import com.lladlam.melox.ui.glass.MeloXAsyncImage
 import com.lladlam.melox.ui.library.MeloXUnifiedPlaylistDetailScreen
 import com.lladlam.melox.ui.theme.MeloXTheme
 import com.lladlam.melox.ui.MeloXPageHost
@@ -130,7 +132,7 @@ internal fun AccountHomeScreen(userId: Long, onBack: () -> Unit) {
         error = null
         runCatching { social.userPlayRecords(userId, requested) }
             .onSuccess { if (generation == rankGeneration) records = it }
-            .onFailure { if (generation == rankGeneration) error = it.message ?: context.getString(R.string.player_rank_failed) }
+            .onFailure { if (generation == rankGeneration) error = it.meloXUserMessage(context.getString(R.string.player_rank_failed)) }
         if (generation == rankGeneration) loading = false
     }
 
@@ -146,8 +148,8 @@ internal fun AccountHomeScreen(userId: Long, onBack: () -> Unit) {
             rankGeneration = generation
             runCatching { social.userPlayRecords(userId, period) }
                 .onSuccess { if (generation == rankGeneration) records = it }
-                .onFailure { if (generation == rankGeneration) error = it.message ?: context.getString(R.string.player_rank_failed) }
-        }.onFailure { error = it.message ?: context.getString(R.string.account_profile_failed) }
+                .onFailure { if (generation == rankGeneration) error = it.meloXUserMessage(context.getString(R.string.player_rank_failed)) }
+        }.onFailure { error = it.meloXUserMessage(context.getString(R.string.account_profile_failed)) }
         loading = false
     }
 
@@ -171,7 +173,7 @@ internal fun AccountHomeScreen(userId: Long, onBack: () -> Unit) {
 
         if (loading && profile == null) {
             item(key = "loading") {
-                Box(Modifier.fillMaxWidth().padding(64.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+                Box(Modifier.fillMaxWidth().padding(64.dp), contentAlignment = Alignment.Center) { MeloXLoadingIndicator() }
             }
         }
 
@@ -234,7 +236,7 @@ private fun AccountHero(profile: MeloXAccountDetail, playlistCount: Int) {
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(9.dp),
         ) {
-            AsyncImage(
+            MeloXAsyncImage(
                 model = profile.avatarUrl,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
@@ -268,7 +270,7 @@ private fun AccountRankRow(index: Int, record: MeloXUserPlayRecord, onClick: () 
     MeloXGlassCard(Modifier.fillMaxWidth(), onClick = onClick) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("${index + 1}", modifier = Modifier.size(30.dp), fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
-            AsyncImage(record.song.artworkUrl, null, contentScale = ContentScale.Crop, modifier = Modifier.size(48.dp).clip(RoundedCornerShape(10.dp)))
+            MeloXAsyncImage(record.song.artworkUrl, null, contentScale = ContentScale.Crop, modifier = Modifier.size(48.dp).clip(RoundedCornerShape(10.dp)))
             Column(Modifier.weight(1f).padding(start = 11.dp)) {
                 Text(record.song.name, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(record.song.artists, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -282,12 +284,12 @@ private fun AccountRankRow(index: Int, record: MeloXUserPlayRecord, onClick: () 
 private fun AccountPlaylistRow(playlist: NeteasePlaylistSummary, onClick: () -> Unit) {
     MeloXGlassCard(Modifier.fillMaxWidth(), onClick = onClick) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            AsyncImage(playlist.coverUrl, null, contentScale = ContentScale.Crop, modifier = Modifier.size(54.dp).clip(RoundedCornerShape(11.dp)))
+            MeloXAsyncImage(playlist.coverUrl, null, contentScale = ContentScale.Crop, modifier = Modifier.size(com.lladlam.melox.ui.glass.MeloXRowCover.size).clip(RoundedCornerShape(com.lladlam.melox.ui.glass.MeloXRowCover.radius)))
             Column(Modifier.weight(1f).padding(start = 12.dp)) {
                 Text(playlist.name, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(stringResource(R.string.player_track_count, playlist.trackCount), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            Text("›", fontSize = 24.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            com.lladlam.melox.ui.glass.MeloXSymbolIcon(com.lladlam.melox.ui.glass.MeloXSymbol.ChevronRight, Modifier.size(20.dp), MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }

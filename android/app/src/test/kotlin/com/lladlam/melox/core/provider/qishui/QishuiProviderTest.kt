@@ -67,6 +67,29 @@ class QishuiProviderTest {
         assertFalse(QishuiParsing.isAudioUrl("https://user:secret@audio.douyinvod.com/a.m4a"))
     }
 
+    @Test fun encryptedAudioIsClassifiedAndStandardAvoidsLowestBitrate() {
+        val encrypted = QishuiParsing.audioResult(seo(encrypted = true), 297240L, AudioQualityTier.Standard)
+        assertEquals(
+            QishuiParsing.AudioFailure.Encrypted,
+            (encrypted as QishuiParsing.AudioResult.Failed).failure,
+        )
+        val multi = JSONObject().put("track_player", JSONObject().put("video_model", JSONObject()
+            .put("video_duration", 297.24)
+            .put("video_list", org.json.JSONArray(
+                """[
+                  {"main_url":"https://audio.douyinvod.com/low.m4a","video_meta":{"bitrate":48000,"vtype":"m4a"}},
+                  {"main_url":"https://audio.douyinvod.com/std.m4a","video_meta":{"bitrate":128000,"vtype":"m4a"}},
+                  {"main_url":"https://audio.douyinvod.com/high.m4a","video_meta":{"bitrate":320000,"vtype":"m4a"}}
+                ]""",
+            )).toString()))
+        assertEquals(
+            128000,
+            QishuiParsing.audio(multi, 297240L, AudioQualityTier.Standard)?.bitrate,
+        )
+        assertEquals("cn", qishuiLocaleRegion(java.util.Locale.SIMPLIFIED_CHINESE))
+        assertEquals("us", qishuiLocaleRegion(java.util.Locale.US))
+    }
+
     @Test fun searchUsesOpaqueUpstreamCursorAndPreservesAllResults() = runBlocking {
         val api = QishuiApiClient({ session }, client { request ->
             val cursor = request.url.queryParameter("cursor")

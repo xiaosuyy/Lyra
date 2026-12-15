@@ -20,6 +20,12 @@ class JellyfinApiClient(
     private val clientName: String = "Lyra",
     private val clientVersion: String = "0.5.1",
     private val trustUserServer: Boolean = false,
+    /**
+     * Unique per install (see JellyfinPreferences.deviceId). The default is
+     * a fresh UUID per client instance — never a shared constant, which
+     * made all installs collide as one server session.
+     */
+    private val deviceId: String = java.util.UUID.randomUUID().toString(),
 ) {
     private val normalClient = httpClient
     private val privateClient = RestrictedHttpClient.create(httpClient)
@@ -32,7 +38,11 @@ class JellyfinApiClient(
         // for (login toggle / stored session flag); it is never inferred
         // from the URL scheme or from where the hostname resolves.
         return if (trust) {
-            trustedClients.getOrPut(url.host.lowercase()) { privateClient.trustingUserServer(url.host) }
+            // Origin-bound (scheme+host+port) registration with expiry;
+            // trusted clients are cached per origin, not per hostname.
+            JellyfinTrustRegistry.register(serverUrl)
+            val origin = JellyfinTrustRegistry.originOf(serverUrl) ?: url.host.lowercase()
+            trustedClients.getOrPut(origin) { privateClient.trustingUserServer(url.host) }
         } else {
             normalClient
         }
@@ -114,7 +124,9 @@ class JellyfinApiClient(
      * to a private address — DNS rebinding — pass with any certificate,
      * and let redirects carry the trust to unrelated hosts.
      */
-    @SuppressLint("CustomX509TrustManager")
+    // Trust-all only for the exact host the user opted in for at login
+    // (self-signed Jellyfin); hostname verifier still pins that host.
+    @SuppressLint("TrustAllX509TrustManager", "CustomX509TrustManager")
     private fun OkHttpClient.trustingUserServer(trustedHost: String): OkHttpClient {
         val trustManager = object : X509TrustManager {
             override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
@@ -131,7 +143,7 @@ class JellyfinApiClient(
     }
 
     private fun authorizationHeader(): String =
-        "MediaBrowser Client=\"$clientName\", Device=\"Android\", DeviceId=\"melox-android\", Version=\"$clientVersion\""
+        "MediaBrowser Client=\"$clientName\", Device=\"Android\", DeviceId=\"$deviceId\", Version=\"$clientVersion\""
 
     private companion object {
         val JSON = "application/json; charset=utf-8".toMediaType()

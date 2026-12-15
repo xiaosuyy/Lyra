@@ -55,7 +55,7 @@ object MeloXMusicProviders {
                 NeteaseProvider({ PlaybackAccountStore.neteaseCookie(appContext) }, httpClient),
                 QQMusicProvider({ PlaybackAccountStore.qqSession(appContext) }, httpClient),
                 KugouProvider({ PlaybackAccountStore.kugouSession(appContext) }, httpClient),
-                liteProvider(appContext, httpClient),
+                liteProvider(appContext, httpClient, playbackSlot = true),
                 QishuiProvider({ QishuiSessionStore.read(appContext) }, httpClient),
                 KuwoProvider({ PlaybackAccountStore.kuwoSession(appContext) }, httpClient),
                 AppleMusicApiClient({ AppleMusicSessionStore.read(appContext) }, httpClient),
@@ -65,8 +65,17 @@ object MeloXMusicProviders {
                     BilibiliApiCache.shared(appContext),
                     { BilibiliSessionStore.revision(appContext) },
                     { BilibiliDirectedTrafficPolicy.isActive(appContext) },
+                    { bvid, cid -> BilibiliPlaybackAssociationStore.remove(appContext, bvid, cid) },
+                    // User revert = sticky opt-out; dead replacement = plain
+                    // clear so a different replacement can still be matched.
+                    associationOptOut = { bvid, cid ->
+                        BilibiliPlaybackAssociationStore.optOut(appContext, bvid, cid)
+                    },
+                    associationClearer = { bvid, cid ->
+                        BilibiliPlaybackAssociationStore.clearAssociation(appContext, bvid, cid)
+                    },
                 ),
-                JellyfinProvider({ JellyfinSessionStore.read(appContext) }, httpClient),
+                JellyfinProvider({ JellyfinSessionStore.read(appContext) }, httpClient, contextProvider = { appContext }),
                 LocalProvider(appContext),
                 YouTubeMusicProvider(appContext, httpClient),
         )
@@ -82,24 +91,63 @@ object MeloXMusicProviders {
         )
     }
 
-    private fun liteProvider(context: Context, httpClient: OkHttpClient): KugouLiteProvider =
-        KugouLiteProvider(
-            sessionProvider = { KugouSessionStore.readLite(context) },
+    /**
+     * [playbackSlot] true only for the playback registry: the provider
+     * then reads the account-slot session ([PlaybackAccountStore
+     * .kugouLiteSession], matching the slot-aware auth key) instead of
+     * always reading the main lite account. The main registry
+     * (library/downloads) keeps the main account, per the
+     * playback-account copy. Entitlement/dfid persists write the main
+     * store, so they are skipped while a usable slot session is in
+     * effect — slot state must never contaminate the main account.
+     */
+    private fun liteProvider(
+        context: Context,
+        httpClient: OkHttpClient,
+        playbackSlot: Boolean = false,
+    ): KugouLiteProvider {
+        fun slotInEffect(): Boolean = playbackSlot &&
+            PlaybackAccountStore.hasUsablePlaybackSlot(
+                context, com.lladlam.melox.core.music.model.MusicSource.KugouLite,
+            )
+        return KugouLiteProvider(
+            sessionProvider = {
+                if (playbackSlot) {
+                    PlaybackAccountStore.kugouLiteSession(context)
+                } else {
+                    KugouSessionStore.readLite(context)
+                }
+            },
             httpClient = httpClient,
-            persistAuth = { auth -> KugouSessionStore.updateLiteEntitlements(context, auth = auth) },
-            persistDfid = { dfid -> KugouSessionStore.updateLiteDfid(context, dfid) },
-            onAuthExpired = { KugouSessionStore.clearLiteLogin(context) },
+            persistAuth = { auth ->
+                if (!slotInEffect()) {
+                    KugouSessionStore.updateLiteEntitlements(context, auth = auth)
+                }
+            },
+            persistDfid = { dfid ->
+                if (!slotInEffect()) KugouSessionStore.updateLiteDfid(context, dfid)
+            },
+            onAuthExpired = {
+                // Slot auth failure is handled by the resolver's
+                // markPlaybackSlotAuthFailure + main-account retry;
+                // clearing here would wipe the main login for a slot
+                // failure. Only a main-account expiry clears main.
+                if (!slotInEffect()) KugouSessionStore.clearLiteLogin(context)
+            },
             persistVip = { vip ->
-                KugouSessionStore.updateLiteEntitlements(
-                    context = context,
-                    vipType = vip.vipType,
-                    vipExpiresAtEpochSeconds = vip.expiresAtEpochSeconds,
-                    superVip = vip.superVip,
-                    vipActive = vip.isVip,
-                    freeListenEligible = vip.freeListen,
-                )
+                if (!slotInEffect()) {
+                    KugouSessionStore.updateLiteEntitlements(
+                        context = context,
+                        vipType = vip.vipType,
+                        vipExpiresAtEpochSeconds = vip.expiresAtEpochSeconds,
+                        superVip = vip.superVip,
+                        vipActive = vip.isVip,
+                        freeListenEligible = vip.freeListen,
+                    )
+                }
             },
         )
+    }
 
     private fun buildRegistry(context: Context, httpClient: OkHttpClient): MusicProviderRegistry {
         val nativeProviders = listOf<MusicProvider>(
@@ -109,6 +157,16 @@ object MeloXMusicProviders {
                 ),
                 QQMusicProvider(
                     sessionProvider = { QQMusicSessionStore.read(context) },
+                    httpClient = httpClient,
+                ),
+                // Standard Kugou must exist in the main registry too, not
+                // only the playback registry: legacy standard-Kugou tracks
+                // (playlists/favorites/downloads) resolve lyrics and
+                // downloads through here, and without it they failed with
+                // SOURCE_UNAVAILABLE. Main-account session, per the
+                // playback-account copy (downloads unaffected by it).
+                KugouProvider(
+                    sessionProvider = { KugouSessionStore.read(context) },
                     httpClient = httpClient,
                 ),
                 liteProvider(context, httpClient),
@@ -125,8 +183,15 @@ object MeloXMusicProviders {
                     apiCache = BilibiliApiCache.shared(context),
                     sessionRevisionProvider = { BilibiliSessionStore.revision(context) },
                     directedTrafficProvider = { BilibiliDirectedTrafficPolicy.isActive(context) },
+                    associationRemover = { bvid, cid -> BilibiliPlaybackAssociationStore.remove(context, bvid, cid) },
+                    associationOptOut = { bvid, cid ->
+                        BilibiliPlaybackAssociationStore.optOut(context, bvid, cid)
+                    },
+                    associationClearer = { bvid, cid ->
+                        BilibiliPlaybackAssociationStore.clearAssociation(context, bvid, cid)
+                    },
                 ),
-                JellyfinProvider({ JellyfinSessionStore.read(context) }, httpClient),
+                JellyfinProvider({ JellyfinSessionStore.read(context) }, httpClient, contextProvider = { context }),
                 LocalProvider(context),
                 YouTubeMusicProvider(context, httpClient),
         )

@@ -20,6 +20,7 @@ import com.lladlam.melox.core.music.model.MusicTrack
 import com.lladlam.melox.core.music.model.ProviderTrackMetadata
 import com.lladlam.melox.core.music.model.TrackAvailability
 import java.io.IOException
+import java.security.MessageDigest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -35,6 +36,8 @@ import org.json.JSONObject
 
 internal object SpotifyJsonMapper {
     fun track(value: JSONObject): MusicTrack? {
+        if (value.optBoolean("is_local") || value.optString("type") == "local") return localTrack(value)
+        if (value.optString("type") == "episode") return episodeTrack(value)
         val id = value?.optJsonString("id") ?: return null
         val title = value?.optJsonString("name") ?: return null
         val albumObject = value.optJSONObject("album")
@@ -60,8 +63,10 @@ internal object SpotifyJsonMapper {
                 trackId = id,
                 isrc = value.optJSONObject("external_ids")?.optString("isrc")?.takeIf(String::isNotBlank),
             ),
-            bestQuality = AudioQualityTier.High,
-            bestBitrate = 320_000,
+            // Delivered tier depends on account (Premium 320k vs free
+            // lower) and the file actually selected; unknown until resolve.
+            bestQuality = null,
+            bestBitrate = null,
         )
     }
 
@@ -103,8 +108,67 @@ internal object SpotifyJsonMapper {
         )
     }
 
-    fun playlistItem(value: JSONObject): MusicTrack? =
-        track(value.optJSONObject("item") ?: value.optJSONObject("track") ?: value)
+    fun playlistItem(value: JSONObject): MusicTrack? {
+        val item = value.optJSONObject("item") ?: value.optJSONObject("track") ?: value
+        return when {
+            // Podcast episodes and local files appear in playlists but are not
+            // streamable catalogue tracks. They used to be mapped as ordinary
+            // tracks (episodes) or dropped silently (local files, id == null);
+            // keep them visible with an unplayable id prefix so playback can
+            // skip them with a classified reason.
+            item.optBoolean("is_local") || item.optString("type") == "local" -> localTrack(item)
+            item.optString("type") == "episode" -> episodeTrack(item)
+            else -> track(item)
+        }
+    }
+
+    private fun episodeTrack(value: JSONObject): MusicTrack? {
+        val id = value.optJsonString("id") ?: return null
+        val title = value.optJsonString("name") ?: return null
+        val show = value.optJSONObject("show")
+        val artwork = imageUrl(value.optJSONArray("images"))
+            ?: imageUrl(show?.optJSONArray("images"))
+        val prefixedId = SpotifyProvider.EPISODE_ID_PREFIX + id
+        return MusicTrack(
+            id = MusicResourceId(MusicSource.Spotify, prefixedId),
+            title = title,
+            artists = listOf(
+                MusicArtistRef(name = show?.optJsonString("name") ?: "播客"),
+            ),
+            artworkUrl = artwork,
+            durationMs = value.optLong("duration_ms").takeIf { it > 0L },
+            availability = TrackAvailability.Unavailable,
+            providerMetadata = ProviderTrackMetadata.Spotify(trackId = prefixedId),
+            bestQuality = null,
+            bestBitrate = null,
+        )
+    }
+
+    private fun localTrack(value: JSONObject): MusicTrack? {
+        val title = value.optJsonString("name") ?: return null
+        val artistNames = artists(value.optJSONArray("artists"))
+        // Local files have no catalogue id (id is null, uri is spotify:local:…);
+        // derive a stable local identity from the uri/title instead.
+        val identity = value.optJsonString("uri")
+            ?: "$title|${artistNames.joinToString(",") { it.name }}"
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(identity.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+            .take(24)
+        val prefixedId = SpotifyProvider.LOCAL_ID_PREFIX + digest
+        val albumObject = value.optJSONObject("album")
+        return MusicTrack(
+            id = MusicResourceId(MusicSource.Spotify, prefixedId),
+            title = title,
+            artists = artistNames.ifEmpty { listOf(MusicArtistRef(name = "本地文件")) },
+            album = albumObject?.optJsonString("name")?.let { MusicAlbumRef(name = it) },
+            durationMs = value.optLong("duration_ms").takeIf { it > 0L },
+            availability = TrackAvailability.Unavailable,
+            providerMetadata = ProviderTrackMetadata.Spotify(trackId = prefixedId),
+            bestQuality = null,
+            bestBitrate = null,
+        )
+    }
 
     private fun artists(values: JSONArray?): List<MusicArtistRef> = values.objects().mapNotNull { value ->
         value?.optJsonString("name")?.let { name ->

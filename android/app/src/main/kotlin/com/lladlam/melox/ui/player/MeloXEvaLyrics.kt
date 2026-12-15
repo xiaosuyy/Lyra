@@ -499,7 +499,16 @@ internal fun MeloXEvaLyricsPanel(
                         onSeek = { playback.seekTo(line.timeMs) },
                     )
                     val translation = line.translation?.takeIf { it.isNotBlank() }
+                    val romanization = line.romanization?.takeIf { it.isNotBlank() }
                     val nextLine = state.lines.getOrNull(index + 1)
+                    if (MeloXSettingsRuntime.showLyricRomanization && romanization != null) {
+                        EvaFooter(
+                            eyebrow = "罗马音",
+                            text = romanization,
+                            line = line,
+                            onSeek = { playback.seekTo(line.timeMs) },
+                        )
+                    }
                     when {
                         MeloXSettingsRuntime.showLyricTranslation && translation != null -> EvaFooter(
                             eyebrow = stringResource(R.string.settings_eva_translation_eyebrow),
@@ -655,7 +664,7 @@ private fun EvaFooter(
     ) {
         Text(
             eyebrow,
-            color = evaWarmWhite.copy(alpha = .45f),
+            color = evaWarmWhite.copy(alpha = 0.62f),
             fontSize = 10.sp,
             letterSpacing = 2.sp,
             fontWeight = FontWeight.Bold,

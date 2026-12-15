@@ -21,6 +21,8 @@ import org.json.JSONObject
 internal class QishuiApiClient(
     private val sessionProvider: () -> QishuiSession,
     httpClient: OkHttpClient = com.lladlam.melox.core.network.MeloXHttpClient.shared,
+    private val regionProvider: () -> String = { qishuiLocaleRegion() },
+    private val timeZoneProvider: () -> String = { java.util.TimeZone.getDefault().id },
 ) {
     private val http = httpClient.newBuilder().callTimeout(20, TimeUnit.SECONDS).followRedirects(false).build()
     private val cursors = ConcurrentHashMap<String, String>()
@@ -82,10 +84,12 @@ internal class QishuiApiClient(
         val key = "search:$query:"
         val cursor = if (page <= 1) "0" else cursors["$key$page"] ?: return MusicPage(emptyList(), page, size, hasMore = false)
         val params = mapOf(
-            "aid" to "386088", "app_name" to "luna_pc", "region" to "cn", "geo_region" to "cn", "os_region" to "cn",
+            "aid" to "386088", "app_name" to "luna_pc",
+            "region" to regionProvider(), "geo_region" to regionProvider(),
+            "os_region" to regionProvider(),
             "device_id" to session.deviceId, "iid" to session.installId, "fp" to session.deviceId,
             "version_name" to "3.0.0", "version_code" to "30000000", "channel" to "official", "build_mode" to "master",
-            "ac" to "wifi", "tz_name" to "Asia/Shanghai", "device_platform" to "windows", "device_type" to "Windows",
+            "ac" to "wifi", "tz_name" to timeZoneProvider(), "device_platform" to "windows", "device_type" to "Windows",
             "os_version" to "Windows 11", "q" to query.trim(), "cursor" to cursor, "search_method" to "input",
         )
         val body = request("/luna/pc/search/track", params).first
@@ -125,8 +129,13 @@ internal class QishuiApiClient(
         return request("/luna/h5/seo_track", mapOf("track_id" to id.value, "device_platform" to "web"), app = true).first
     }
 
-    suspend fun playbackBody(track: MusicTrack, quality: AudioQualityTier): JSONObject {
+    /** [sawEncrypted]: an endpoint answered with spade-encrypted audio. */
+    data class PlaybackBody(val body: JSONObject, val sawEncrypted: Boolean)
+
+    suspend fun playbackBody(track: MusicTrack, quality: AudioQualityTier): PlaybackBody {
         require(track.id.source == MusicSource.Qishui)
+        var sawEncrypted = false
+        var previewBody: JSONObject? = null
         if (sessionProvider().isLoggedIn) {
             try {
                 val body = post("/luna/media-player", JSONObject().put("media_id", track.id.value)
@@ -136,7 +145,18 @@ internal class QishuiApiClient(
                     ?: infos.singleOrNull()
                 if (info != null) {
                     val normalized = JSONObject().put("track_player", info)
-                    if (QishuiParsing.audio(normalized, track.durationMs, quality) != null) return normalized
+                    when (val result = QishuiParsing.audioResult(normalized, track.durationMs, quality)) {
+                        is QishuiParsing.AudioResult.Resolved ->
+                            if (!result.audio.preview) {
+                                return PlaybackBody(normalized, false)
+                            } else {
+                                previewBody = normalized
+                            }
+                        is QishuiParsing.AudioResult.Failed ->
+                            if (result.failure == QishuiParsing.AudioFailure.Encrypted) {
+                                sawEncrypted = true
+                            }
+                    }
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -144,7 +164,14 @@ internal class QishuiApiClient(
                 // The H5 endpoint may still provide an explicitly identified preview.
             }
         }
-        return seo(track.id)
+        return try {
+            PlaybackBody(seo(track.id), sawEncrypted)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: IOException) {
+            // A labelled preview beats a hard failure when H5 is down.
+            previewBody?.let { PlaybackBody(it, sawEncrypted) } ?: throw error
+        }
     }
 
     suspend fun profile(): MusicAccountSummary? {
@@ -228,3 +255,13 @@ internal fun scanLoginUrl(indexUrl: String, computerName: String): String? {
     return "https://bff-pc.qishui.com/light/invoke/scan_login" +
         "?token=${encode(token)}&os=Windows&computer_name=${encode(computerName.ifBlank { "Lyra" })}"
 }
+
+/**
+ * Region for Qishui requests: the device/account locale country, lowercased.
+ * Qishui is a mainland service, so an unknown locale falls back to "cn"
+ * instead of sending an empty region the API rejects outright.
+ */
+internal fun qishuiLocaleRegion(locale: java.util.Locale = java.util.Locale.getDefault()): String =
+    locale.country.takeIf { it.length == 2 && it.all(Char::isLetter) }
+        ?.lowercase(java.util.Locale.ROOT)
+        ?: "cn"

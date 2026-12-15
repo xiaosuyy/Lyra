@@ -21,9 +21,23 @@ object TtmlLyricsParser {
 
     private fun parseInternal(content: String, preference: MeloXLyricPreference): LyricsDocument {
         if (!content.contains("http://www.w3.org/ns/ttml")) return LyricsDocument(emptyList())
+        // TTML never needs a DOCTYPE. Rejecting it outright (plus the factory
+        // hardening below) closes XXE / entity-expansion from a hostile or
+        // compromised mirror response.
+        if (content.contains("<!DOCTYPE", ignoreCase = true)) return LyricsDocument(emptyList())
         val document = runCatching {
-            DocumentBuilderFactory.newInstance().apply { isNamespaceAware = true }
-                .newDocumentBuilder()
+            DocumentBuilderFactory.newInstance().apply {
+                isNamespaceAware = true
+                isXIncludeAware = false
+                isExpandEntityReferences = false
+                // Each feature is best-effort: some Android parsers do not
+                // recognize every JAXP property, and the DOCTYPE rejection
+                // above is the hard guarantee.
+                runCatching { setFeature("http://apache.org/xml/features/disallow-doctype-decl", true) }
+                runCatching { setFeature("http://xml.org/sax/features/external-general-entities", false) }
+                runCatching { setFeature("http://xml.org/sax/features/external-parameter-entities", false) }
+                runCatching { setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false) }
+            }.newDocumentBuilder()
                 .parse(InputSource(StringReader(preformat(content))))
         }.getOrNull() ?: return LyricsDocument(emptyList())
         val root = document.documentElement ?: return LyricsDocument(emptyList())
@@ -46,7 +60,7 @@ object TtmlLyricsParser {
         paragraph: Element,
         agents: Map<String, LyricAgent>,
         translations: Map<String, SelectedTranslation>,
-        transliterations: Map<String, List<String>>,
+        transliterations: Map<String, List<Pair<String, Long?>>>,
         preference: MeloXLyricPreference,
     ): LyricLine? {
         val start = paragraph.attr("begin")?.parseTime() ?: return null
@@ -56,9 +70,17 @@ object TtmlLyricsParser {
         val directSpans = paragraph.directElements("span")
         var syllables = parseSyllables(paragraph)
         val phonetics = transliterations[key]
-        val romanizationSyllables = if (phonetics != null && phonetics.size == syllables.size) {
-            syllables.zip(phonetics) { syllable, text ->
-                LyricSyllable(text, syllable.startTimeMs, syllable.endTimeMs)
+        // Zip only when counts match AND each phonetic span's own timing (when
+        // present) agrees with the syllable it would annotate; a same-count
+        // but shifted transliteration track must not annotate wrong words.
+        val romanizationSyllables = if (phonetics != null && phonetics.size == syllables.size &&
+            syllables.zip(phonetics).all { (syllable, phonetic) ->
+                phonetic.second == null ||
+                    kotlin.math.abs(phonetic.second!! - syllable.startTimeMs) <= PHONETIC_TOLERANCE_MS
+            }
+        ) {
+            syllables.zip(phonetics) { syllable, phonetic ->
+                LyricSyllable(phonetic.first, syllable.startTimeMs, syllable.endTimeMs)
             }
         } else emptyList()
         val inlineRoman = directSpans.firstOrNull { it.hasRole("x-roman") }?.allText()?.trim()
@@ -116,39 +138,63 @@ object TtmlLyricsParser {
         preference: MeloXLyricPreference,
     ): LyricAccompaniment? {
         val syllables = parseSyllables(element)
-        if (syllables.isEmpty()) return null
         val key = element.attr("itunes:key", "key") ?: parentKey
         val selected = selectTranslation(
             element.directElements("span").filter { it.hasRole("x-translation") },
             preference,
         )
         val translation = selected?.text ?: translations[key]?.text?.splitTranslation()?.let { it.second ?: it.first }
-        val start = element.attr("begin")?.parseTime() ?: syllables.first().startTimeMs
-        val end = element.attr("end")?.parseTime() ?: syllables.last().endTimeMs
+        // Line-level background vocals carry no word timing; retain their
+        // text with the span's own line timing instead of dropping them.
+        val plainText = if (syllables.isEmpty()) element.primaryText().trim() else ""
+        if (syllables.isEmpty() && plainText.isBlank()) return null
+        val start = element.attr("begin")?.parseTime() ?: syllables.firstOrNull()?.startTimeMs ?: return null
+        val end = element.attr("end")?.parseTime() ?: syllables.lastOrNull()?.endTimeMs ?: (start + 1L)
         val strippedSyllables = syllables.withoutOuterBrackets()
         return LyricAccompaniment(
             timeMs = start,
             durationMs = (end - start).coerceAtLeast(1L),
-            text = strippedSyllables.joinToString("") { it.text }.trim(),
+            text = strippedSyllables.joinToString("") { it.text }.trim().ifBlank { plainText },
             syllables = strippedSyllables,
             translation = translation,
             agent = parentAgent,
         )
     }
 
-    private fun parseSyllables(parent: Element): List<LyricSyllable> = buildList {
+    private fun parseSyllables(parent: Element): List<LyricSyllable> {
+        val timed = mutableListOf<LyricSyllable>()
+        // Words in line-level TTML (or untimed spans mixed into a word-timed
+        // line) have no begin/end of their own. Their text must be retained:
+        // merge it into the neighbouring timed syllable instead of dropping
+        // the word from the line entirely. A purely line-level paragraph
+        // yields no syllables here and keeps its words via primaryText().
+        var pendingUntimed = ""
         val children = parent.childNodes
         for (index in 0 until children.length) {
             val element = children.item(index) as? Element ?: continue
             if (element.localTag != "span" || element.hasRole("x-translation") || element.hasRole("x-bg") || element.hasRole("x-roman")) continue
-            val start = element.attr("begin")?.parseTime() ?: continue
-            val end = element.attr("end")?.parseTime() ?: continue
             var text = element.allText()
             val next = children.item(index + 1)
             if (next?.nodeType == Node.TEXT_NODE) text += next.nodeValue.orEmpty()
-            if (text.isNotEmpty()) add(LyricSyllable(text, start, end.coerceAtLeast(start + 1L)))
+            if (text.isEmpty()) continue
+            val start = element.attr("begin")?.parseTime()
+            val end = element.attr("end")?.parseTime()
+            if (start == null || end == null) {
+                if (timed.isEmpty()) {
+                    pendingUntimed += text
+                } else {
+                    val last = timed.last()
+                    timed[timed.lastIndex] = last.copy(text = last.text + text)
+                }
+                continue
+            }
+            timed += LyricSyllable(pendingUntimed + text, start, end.coerceAtLeast(start + 1L))
+            pendingUntimed = ""
         }
-        if (isNotEmpty()) this[lastIndex] = last().copy(text = last().text.trimEnd())
+        if (timed.isNotEmpty()) {
+            timed[timed.lastIndex] = timed.last().copy(text = timed.last().text.trimEnd())
+        }
+        return timed
     }
 
     private fun parseAgents(root: Element): Map<String, LyricAgent> {
@@ -184,7 +230,7 @@ object TtmlLyricsParser {
         }.toMap()
     }
 
-    private fun parseTransliterations(root: Element): Map<String, List<String>> = buildMap {
+    private fun parseTransliterations(root: Element): Map<String, List<Pair<String, Long?>>> = buildMap {
         val nodes = root.getElementsByTagNameNS("*", "transliteration")
         for (index in 0 until nodes.length) {
             val texts = (nodes.item(index) as? Element)?.getElementsByTagNameNS("*", "text") ?: continue
@@ -193,9 +239,13 @@ object TtmlLyricsParser {
                 val key = text.attr("for") ?: continue
                 val spans = text.getElementsByTagNameNS("*", "span")
                 val values = buildList {
-                    for (spanIndex in 0 until spans.length) spans.item(spanIndex).textContent.trim().takeIf(String::isNotBlank)?.let(::add)
+                    for (spanIndex in 0 until spans.length) {
+                        val span = spans.item(spanIndex) as? Element ?: continue
+                        val text = span.textContent.trim().takeIf(String::isNotBlank) ?: continue
+                        add(text to span.attr("begin")?.parseTime())
+                    }
                 }
-                if (values.isNotEmpty()) put(key, values)
+                if (values.isNotEmpty() && key !in this) put(key, values)
             }
         }
     }
@@ -285,6 +335,8 @@ object TtmlLyricsParser {
         val tag = languageTag()
         return tag == language || tag.startsWith("$language-")
     }
+
+    private const val PHONETIC_TOLERANCE_MS = 500L
 
     private fun String.decodeEntities(): String = replace("&amp;", "&").replace("&lt;", "<")
         .replace("&gt;", ">").replace("&apos;", "'").replace("&quot;", "\"")

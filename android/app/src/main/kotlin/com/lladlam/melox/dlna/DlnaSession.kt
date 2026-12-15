@@ -7,6 +7,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.lladlam.melox.lan.MeloXLanRuntime
+import com.lladlam.melox.playback.MeloXPlaybackHistoryReporter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -38,6 +39,22 @@ internal object DlnaSession {
     var error by mutableStateOf<String?>(null)
         private set
     val active: Boolean get() = device != null
+
+    /**
+     * Explicit opt-in: hand the renderer the original (signed, replayable)
+     * source URL instead of the UUID+IP-bound local proxy. Default off;
+     * the proxy is always used unless the user enables this.
+     */
+    fun allowDirectUrl(context: Context): Boolean =
+        context.applicationContext
+            .getSharedPreferences("melox_dlna", Context.MODE_PRIVATE)
+            .getBoolean("allow_direct_signed_url", false)
+
+    fun setAllowDirectUrl(context: Context, allowed: Boolean) {
+        context.applicationContext
+            .getSharedPreferences("melox_dlna", Context.MODE_PRIVATE)
+            .edit().putBoolean("allow_direct_signed_url", allowed).apply()
+    }
     private var source: DlnaMediaSource? = null
     private var requestedMediaId: String? = null
     private var proxy: DlnaHttpServer? = null
@@ -47,6 +64,42 @@ internal object DlnaSession {
     private var sampledAt = 0L
     private var desiredVolume: Float? = null
     private var settingVolume: Job? = null
+    /** Media id with an open reporter session, if any. */
+    private var reportedMediaId: String? = null
+
+    private fun reporter(): MeloXPlaybackHistoryReporter? =
+        app?.let { MeloXPlaybackHistoryReporter.get(it) }
+
+    /** Renderer confirmed playing [media]: open its report/stats session. */
+    private fun reportStart(media: DlnaMediaSource, startPositionMs: Long? = null) {
+        if (reportedMediaId == media.mediaId) return
+        reportEnd()
+        reportedMediaId = media.mediaId
+        reporter()?.recordDlnaStart(
+            mediaId = media.mediaId,
+            title = media.title,
+            artist = media.artist,
+            album = media.album,
+            artworkUrl = media.artwork.orEmpty(),
+            durationMs = media.durationMs.takeIf { it > 0L },
+            // Actual renderer position (post-seek when casting mid-track),
+            // not 0: resume/recent must point where the cast really began.
+            startPositionMs = (startPositionMs ?: positionMs).coerceAtLeast(0L),
+        )
+    }
+
+    private fun reportProgress(positionMs: Long, isPlaying: Boolean) {
+        val id = reportedMediaId ?: return
+        reporter()?.onDlnaProgress(
+            id, positionMs, durationMs.takeIf { it > 0L }, isPlaying,
+        )
+    }
+
+    private fun reportEnd() {
+        val id = reportedMediaId ?: return
+        reportedMediaId = null
+        reporter()?.recordDlnaEnd(id, durationMs = durationMs.takeIf { it > 0L })
+    }
 
     fun displayedPosition(): Long = (positionMs + if (playing) (SystemClock.elapsedRealtime() - sampledAt).coerceIn(0, 3_000) else 0)
         .coerceAtMost(durationMs.takeIf { it > 0 } ?: Long.MAX_VALUE)
@@ -65,13 +118,16 @@ internal object DlnaSession {
                 MeloXLanRuntime.stopCastSender()
                 MeloXLanRuntime.stopHostTogether()
                 if (MeloXLanRuntime.isGuestTogether()) MeloXLanRuntime.stopGuestTogether()
-                if (device?.id != target.id) closeCurrent(stop = true)
+                // Switching renderer mid-track keeps the report session
+                // open; install() re-starts it only for a different track.
+                if (device?.id != target.id) closeCurrent(stop = true, endReport = false)
                 install(target, media)
                 true
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (failure: Exception) {
+                if (device == null) reportEnd()
                 error = failure.message ?: "DLNA 投放失败"
-                Log.w("MeloXDlna", "Renderer cast failed: ${target.name}", failure)
+                Log.w("MeloXDlna", "Renderer cast failed", failure)
                 false
             } finally { busy = false }
         }
@@ -79,20 +135,35 @@ internal object DlnaSession {
 
     private suspend fun install(target: DlnaDevice, media: DlnaMediaSource) {
         var nextProxy: DlnaHttpServer? = null
-        val direct = media.uri.startsWith("http") && media.headers.isEmpty()
+        // Default: UUID-path + renderer-IP-bound proxy. The original signed
+        // URL is only handed out with explicit user opt-in, and a proxy
+        // failure never silently falls back to direct.
+        val directAllowed = app?.let { allowDirectUrl(it) } == true
+        val direct = directAllowed && media.uri.startsWith("http") && media.headers.isEmpty()
         try {
             suspend fun start(useProxy: Boolean) {
-                val url = if (useProxy) {
-                    nextProxy?.close()
+                // The proxy server always runs: even in direct-URL opt-in
+                // mode, albumArtURI is proxied, never the raw artwork URL.
+                nextProxy?.close()
+                val proxyUrl = runCatching {
                     withContext(Dispatchers.IO) {
                         nextProxy = DlnaHttpServer(checkNotNull(app), scope, media, InetAddress.getByName(URI(target.transport.controlUrl).host))
                         checkNotNull(nextProxy).start()
                     }
-                } else media.uri
+                }.getOrElse { failure ->
+                    // Direct mode only needs the proxy for album art; its
+                    // failure must not kill an otherwise working cast.
+                    if (useProxy) throw failure
+                    nextProxy?.close(); nextProxy = null
+                    null
+                }
+                val url = if (useProxy) checkNotNull(proxyUrl) else media.uri
+                val artworkUrl = nextProxy?.artworkUrl()
                 withContext(Dispatchers.IO) {
                     runCatching { DlnaController.call(target.transport, "Stop") }
                     DlnaController.call(target.transport, "SetAVTransportURI", mapOf(
-                        "CurrentURI" to url, "CurrentURIMetaData" to DlnaController.metadata(media, url),
+                        "CurrentURI" to url,
+                        "CurrentURIMetaData" to DlnaController.metadata(media, url, artworkUrl),
                     ))
                 }
                 delay(350)
@@ -120,7 +191,11 @@ internal object DlnaSession {
             }
             polling?.cancel()
             polling = scope.launch { poll(target) }
-            Log.i("MeloXDlna", "Playback confirmed: ${target.name}, proxy=${proxy != null}")
+            // Renderer confirmed PLAYING above: DLNA playback now reports
+            // and counts local stats like local playback (threshold-gated).
+            reportStart(media, startPositionMs = positionMs)
+            reportProgress(positionMs, isPlaying = true)
+            Log.i("MeloXDlna", "DLNA playback confirmed")
         } finally { nextProxy?.close() }
     }
 
@@ -146,8 +221,16 @@ internal object DlnaSession {
                         }
                     }
                     failures = 0
+                    reportProgress(positionMs, playing)
                     if (wasPlaying && !playing && values.first["CurrentTransportState"] == "STOPPED" &&
-                        durationMs > 0 && positionMs >= durationMs - 3_000) next()
+                        durationMs > 0 && positionMs >= durationMs - 3_000) {
+                        // Track finished on the renderer: finalize its
+                        // report before advancing (install ends it anyway
+                        // when the next track casts, but at queue end no
+                        // next cast ever comes).
+                        reportEnd()
+                        next()
+                    }
                 }
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (failure: Exception) {
@@ -171,10 +254,14 @@ internal object DlnaSession {
         DlnaController.call(target.transport, if (playing) "Pause" else "Play", if (playing) emptyMap() else mapOf("Speed" to "1"))
         positionMs = displayedPosition(); sampledAt = SystemClock.elapsedRealtime()
         playing = !playing
+        // Anchor sample: pause/resume must not credit the paused span.
+        reportProgress(positionMs, isPlaying = false)
     }
     fun seek(position: Long) = command { target ->
         DlnaController.call(target.transport, "Seek", mapOf("Unit" to "REL_TIME", "Target" to DlnaController.time(position)))
         positionMs = position; sampledAt = SystemClock.elapsedRealtime()
+        // Anchor sample: a seek jump is not listening time.
+        reportProgress(positionMs, isPlaying = false)
     }
     fun next() { if (active) MeloXLanRuntime.hostControl("next") }
     fun previous() {
@@ -219,7 +306,8 @@ internal object DlnaSession {
             }
         }
     }
-    private suspend fun closeCurrent(stop: Boolean) {
+    private suspend fun closeCurrent(stop: Boolean, endReport: Boolean = true) {
+        if (endReport) reportEnd()
         polling?.cancel(); polling = null
         val old = device
         device = null; source = null; playing = false; volume = null

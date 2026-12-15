@@ -2,6 +2,7 @@ package com.lladlam.melox.core.provider.kuwo
 
 import android.util.Log
 import com.lladlam.melox.core.lyrics.LrcLyricsParser
+import com.lladlam.melox.core.lyrics.MAX_LYRIC_RESPONSE_BYTES
 import com.lladlam.melox.core.lyrics.LyricsDocument
 import com.lladlam.melox.core.music.model.MusicSource
 import com.lladlam.melox.core.music.model.MusicTrack
@@ -28,6 +29,7 @@ class KuwoLyricsClient(
             val bytes = requests.getBytes(
                 baseUrl = "https://newlyric.kuwo.cn",
                 path = "/newlyric.lrc?$params",
+                maxBytes = MAX_LYRIC_RESPONSE_BYTES,
             )
             decodeLyrics(bytes)
         }.getOrElse { error ->
@@ -47,6 +49,7 @@ class KuwoLyricsClient(
     }
 
     internal fun decodeLyrics(response: ByteArray): LyricsDocument {
+        if (response.size > MAX_LYRIC_RESPONSE_BYTES) return LyricsDocument(emptyList())
         if (response.size < 10 || !response.startsWith("tp=content")) {
             Log.w(TAG, "Unexpected lyric response prefix: ${response.take(50).toByteArray().toString(Charsets.UTF_8)}")
             return LyricsDocument(emptyList())
@@ -81,16 +84,26 @@ class KuwoLyricsClient(
         inflater.setInput(input)
         val output = ByteArrayOutputStream()
         val buffer = ByteArray(8192)
-        while (!inflater.finished()) {
-            val count = try {
-                inflater.inflate(buffer)
-            } catch (_: DataFormatException) {
-                0
+        var total = 0
+        try {
+            while (!inflater.finished()) {
+                val count = try {
+                    inflater.inflate(buffer)
+                } catch (_: DataFormatException) {
+                    0
+                }
+                if (count <= 0) break
+                total += count
+                // Zip-bomb guard: a small compressed payload must not expand
+                // into an unbounded allocation.
+                if (total > MAX_INFLATED_LYRIC_BYTES) {
+                    throw IOException("Kuwo lyric inflated payload exceeds cap")
+                }
+                output.write(buffer, 0, count)
             }
-            if (count <= 0) break
-            output.write(buffer, 0, count)
+        } finally {
+            inflater.end()
         }
-        inflater.end()
         return output.toByteArray()
     }
 
@@ -119,6 +132,7 @@ class KuwoLyricsClient(
 
     private companion object {
         const val TAG = "KuwoLyricsClient"
+        const val MAX_INFLATED_LYRIC_BYTES = 4 * 1024 * 1024
         val GB18030: Charset = Charset.forName("GB18030")
         val lyricxWordTiming = Regex("""<-?\d+,-?\d+>""")
     }

@@ -149,7 +149,55 @@ internal object SsrfGuard {
         val scheme = runCatching { URI(url.trim()).scheme?.lowercase(Locale.ROOT) }.getOrNull()
         if (scheme == "https") return headers
         return headers.filterKeys { name ->
-            name.lowercase(Locale.ROOT) !in setOf("cookie", "authorization")
+            name.lowercase(Locale.ROOT) !in CrossHostSensitiveHeaders
         }
     }
+
+    /** Headers that must never follow a redirect to a different host. */
+    val CrossHostSensitiveHeaders: Set<String> = setOf(
+        "cookie", "authorization", "x-api-key", "x-emby-token", "x-auth-token",
+    )
+
+    /**
+     * Drop credential headers when [targetUrl] is not the same host as
+     * [originalUrl] (or downgrades https -> http). Resolver-supplied headers
+     * are scoped to the host the resolver named; a 302 to another host must
+     * not inherit Cookie/Authorization/X-Api-Key. Same-host redirects keep
+     * headers so signed CDNs that bounce within their own domain still work.
+     */
+    fun stripCrossHostHeaders(
+        originalUrl: String,
+        targetUrl: String,
+        headers: Map<String, String>,
+    ): Map<String, String> {
+        val original = runCatching { URI(originalUrl.trim()) }.getOrNull() ?: return headers
+        val target = runCatching { URI(targetUrl.trim()) }.getOrNull() ?: return headers
+        val sameHost = original.host?.lowercase(Locale.ROOT) ==
+            target.host?.lowercase(Locale.ROOT)
+        val downgrade = original.scheme?.lowercase(Locale.ROOT) == "https" &&
+            target.scheme?.lowercase(Locale.ROOT) != "https"
+        if (sameHost && !downgrade) return headers
+        return headers.filterKeys { name ->
+            name.lowercase(Locale.ROOT) !in CrossHostSensitiveHeaders
+        }
+    }
+
+    /**
+     * Public-only media client factory for third-party / LX / plugin media
+     * URLs: DNS answers with any non-public address are rejected at connect
+     * time (initial host and every redirect hop, closing the rebinding gap),
+     * no cookie jar / authenticator / shared cache is attached, and
+     * credential headers are stripped on cross-origin redirects by
+     * [RestrictedHttpClient]. The playback engine should route results
+     * flagged `requiresPublicOnlyClient` through a client built here (or
+     * [MeloXHttpClient.publicOnlyMedia]) instead of the LAN-capable media
+     * client, which must stay available for user-configured LAN servers
+     * (Jellyfin).
+     */
+    fun publicOnlyMediaClient(
+        base: okhttp3.OkHttpClient = okhttp3.OkHttpClient.Builder()
+            .connectTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
+            .build(),
+    ): okhttp3.OkHttpClient = RestrictedHttpClient.create(base, publicOnly = true)
 }

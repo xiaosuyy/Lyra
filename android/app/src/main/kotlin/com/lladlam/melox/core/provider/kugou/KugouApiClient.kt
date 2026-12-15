@@ -164,7 +164,7 @@ class KugouApiClient(
         if (!session.isLoggedIn) {
             val anonymous = runCatching {
                 anonymousPlayback.resolve(hash, quality, track.durationMs)
-            }.onFailure {
+            }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.onFailure {
                 Log.w(TAG, "Anonymous playback failed: hash=$hash", it)
             }.getOrNull()
             if (anonymous != null) {
@@ -192,6 +192,7 @@ class KugouApiClient(
                 KugouRequestClient.AppId + session.mid + session.userId,
         )
         var lastError: IOException? = null
+        var preview: KugouResolvedUrl? = null
         for (candidate in quality.kugouPlaybackCandidates()) {
             val response = runCatching {
                 requests.get(
@@ -218,12 +219,22 @@ class KugouApiClient(
                     ),
                     headers = mapOf("x-router" to "trackercdn.kugou.com"),
                 )
-            }.getOrElse { error ->
+            }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrElse { error ->
                 lastError = IOException(error.message ?: "酷狗音乐请求失败", error)
                 Log.w(TAG, "Playback unavailable: hash=$hash quality=${candidate.apiValue}", error)
                 null
             } ?: continue
-            val url = findPlaybackUrl(response)
+            val resolved = parseResolvedUrl(response, track.durationMs)
+            val url = resolved?.url
+            if (resolved != null && !resolved.full) {
+                // A preview at this tier does not end the search: a lower
+                // tier may still be full. Remember it and keep going so the
+                // final result is an honest Preview, never a Playable that
+                // stops after 30 seconds (and never a downloaded fragment).
+                preview = preview ?: resolved
+                lastError = IOException("酷狗音乐只返回了试听音源")
+                continue
+            }
             if (url == null) {
                 lastError = IOException("酷狗音乐没有返回 ${candidate.apiValue} 可播放链接")
                 Log.w(TAG, "Playback returned no URL: hash=$hash quality=${candidate.apiValue}")
@@ -253,17 +264,20 @@ class KugouApiClient(
                 ),
             )
         }
-        val legacyUrl = runCatching {
-            resolveLegacyPlaybackUrl(metadata, session)
-        }.onFailure { error ->
+        val legacy = runCatching {
+            resolveLegacyPlaybackUrl(metadata, session, track.durationMs)
+        }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.onFailure { error ->
             Log.w(TAG, "Legacy playback fallback failed: hash=$hash", error)
         }.getOrNull()
+        if (legacy != null && !legacy.full) preview = preview ?: legacy
+        val legacyUrl = legacy?.takeIf { it.full }?.url
         if (!legacyUrl.isNullOrBlank()) {
             Log.i(TAG, "Legacy playback URL resolved: hash=$hash endpoint=${legacyUrl.redactedEndpoint()}")
             return PlaybackResolution.Playable(
                 url = secureUrl(legacyUrl),
                 requestedQuality = quality,
-                actualQuality = AudioQualityTier.Standard,
+                // Legacy endpoint bitrate unknown; do not claim a tier.
+                actualQuality = null,
                 format = formatFromUrl(legacyUrl),
                 requestHeaders = mapOf(
                     "User-Agent" to KugouRequestClient.UserAgent,
@@ -274,11 +288,19 @@ class KugouApiClient(
             )
         }
 
+        preview?.let { return PlaybackResolution.Preview(secureUrl(it.url), it.durationMs) }
         val message = lastError?.message ?: "酷狗音乐没有返回可播放链接"
-        return if (!session.isLoggedIn && message.requiresKugouLogin()) {
-            PlaybackResolution.LoginRequired
-        } else {
-            PlaybackResolution.Unavailable(message)
+        val normalized = message.lowercase()
+        return when {
+            !session.isLoggedIn && message.requiresKugouLogin() ->
+                PlaybackResolution.LoginRequired
+            "地区" in normalized || "region" in normalized ->
+                PlaybackResolution.RegionRestricted
+            "版权" in normalized || "copyright" in normalized ->
+                PlaybackResolution.CopyrightRestricted
+            "vip" in normalized || "会员" in normalized || "付费" in normalized ->
+                PlaybackResolution.SubscriptionRequired
+            else -> PlaybackResolution.Unavailable(message)
         }
     }
 
@@ -332,24 +354,93 @@ class KugouApiClient(
         )
     }
 
-    private fun findPlaybackUrl(value: Any?): String? = when (value) {
-        is JSONObject -> {
-            val preferredKeys = listOf("url", "play_url", "playUrl", "backup_url", "backupUrl")
-            preferredKeys.asSequence()
-                .mapNotNull { key -> value.opt(key)?.let(::findPlaybackUrl) }
-                .firstOrNull()
-                ?: value.keys().asSequence().mapNotNull { key -> findPlaybackUrl(value.opt(key)) }.firstOrNull()
+    private data class KugouResolvedUrl(
+        val url: String,
+        val full: Boolean,
+        val durationMs: Long?,
+    )
+
+    /**
+     * Extract a playback URL from a /v5/url-style payload and classify
+     * full vs preview. Only known URL-bearing keys are consulted — the old
+     * recursive "first http string anywhere" grab could return a cover,
+     * lyric or unrelated CDN link and call it audio.
+     */
+    private fun parseResolvedUrl(response: JSONObject, trackDurationMs: Long?): KugouResolvedUrl? {
+        val url = findPlaybackUrl(response) ?: return null
+        val fullFlag = response.optInt("is_full_audio", -1)
+        val durationSeconds = listOf("timeLength", "timelength", "duration")
+            .firstNotNullOfOrNull { key ->
+                response.optLong(key, 0L).takeIf { it > 0L }
+            }
+        val durationMs = durationSeconds?.times(1_000L)
+        val fileSize = listOf("fileSize", "filesize", "size")
+            .firstNotNullOfOrNull { key -> response.optLong(key, 0L).takeIf { it > 0L } }
+        val bitRate = listOf("bitRate", "bitrate", "br")
+            .firstNotNullOfOrNull { key ->
+                response.optInt(key, 0).takeIf { it > 0 }
+                    ?.let { if (it < 10_000) it * 1_000 else it }
+            }
+        val full = when {
+            fullFlag == 1 -> true
+            fullFlag == 0 -> false
+            "/p_0_" in url -> false
+            durationMs != null && trackDurationMs != null &&
+                durationMs + 2_000L < trackDurationMs -> false
+            !kugouAnonymousLooksComplete(fileSize, bitRate, trackDurationMs) -> false
+            else -> true
         }
-        is JSONArray -> (0 until value.length()).asSequence().mapNotNull { findPlaybackUrl(value.opt(it)) }.firstOrNull()
-        is String -> value.takeIf { it.isPlaybackUrl() }
-        else -> null
+        return KugouResolvedUrl(url, full, durationMs)
+    }
+
+    private fun findPlaybackUrl(root: JSONObject): String? {
+        val containers = listOfNotNull(
+            root,
+            root.optJSONObject("data"),
+            root.optJSONObject("data")?.optJSONObject("data"),
+        )
+        val preferredKeys = listOf(
+            "url", "play_url", "playUrl", "backup_url", "backupUrl",
+            "backupUrlList", "url_list", "urls",
+        )
+        for (container in containers) {
+            for (key in preferredKeys) {
+                when (val value = container.opt(key)) {
+                    is String -> value.takeIf(::isValidatedPlaybackUrl)?.let { return it }
+                    is JSONArray -> for (index in 0 until value.length()) {
+                        val entry = value.opt(index)
+                        val candidate = when (entry) {
+                            is String -> entry
+                            is JSONObject -> preferredKeys.firstNotNullOfOrNull { inner ->
+                                entry.optString(inner).takeIf(String::isNotBlank)
+                            }
+                            else -> null
+                        }
+                        candidate?.takeIf(::isValidatedPlaybackUrl)?.let { return it }
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    private fun isValidatedPlaybackUrl(value: String): Boolean {
+        if (!value.isPlaybackUrl()) return false
+        val uri = runCatching { java.net.URI(value) }.getOrNull() ?: return false
+        if (uri.userInfo != null) return false
+        // Literal private/loopback hosts are never a Kugou CDN.
+        return com.lladlam.melox.core.network.SsrfGuard.isAllowedLiteralHost(
+            uri.host,
+            com.lladlam.melox.core.network.SsrfGuard.Policy.PublicOnly,
+        )
     }
 
     /** Older free tracks are still returned by Kugou's mobile playInfo endpoint. */
     private fun resolveLegacyPlaybackUrl(
         metadata: ProviderTrackMetadata.Kugou,
         session: KugouSession,
-    ): String? {
+        trackDurationMs: Long?,
+    ): KugouResolvedUrl? {
         val url = "https://m.kugou.com/app/i/getSongInfo.php".toHttpUrl().newBuilder()
             .addQueryParameter("cmd", "playInfo")
             .addQueryParameter("hash", metadata.hash)
@@ -369,9 +460,7 @@ class KugouApiClient(
         return httpClient.newCall(request).execute().use { response ->
             if (!response.isSuccessful) return@use null
             val json = runCatching { JSONObject(response.body.string()) }.getOrNull() ?: return@use null
-            findPlaybackUrl(json.opt("url"))
-                ?: findPlaybackUrl(json.opt("play_url"))
-                ?: findPlaybackUrl(json.opt("backup_url"))
+            parseResolvedUrl(json, trackDurationMs)
         }
     }
 
@@ -447,7 +536,9 @@ private fun String.requiresKugouLogin(): Boolean {
 
 private fun String.isPlaybackUrl(): Boolean {
     if (!startsWith("http://") && !startsWith("https://")) return false
-    return formatFromPlaybackUrl() !in setOf("avif", "bmp", "gif", "heic", "jpeg", "jpg", "png", "webp")
+    return formatFromPlaybackUrl() in setOf(
+        "mp3", "flac", "m4a", "aac", "ogg", "opus", "wav",
+    )
 }
 
 private fun String.formatFromPlaybackUrl(): String? =

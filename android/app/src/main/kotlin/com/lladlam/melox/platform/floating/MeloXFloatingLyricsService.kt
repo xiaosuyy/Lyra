@@ -31,6 +31,7 @@ import com.lladlam.melox.playback.MeloXPlaybackService
 import com.lladlam.melox.playback.PlaybackTrackIdentity
 import com.lladlam.melox.playback.ProviderPlaybackRuntime
 import com.lladlam.melox.ui.player.MeloXProviderLyricsLoader
+import com.lladlam.melox.ui.player.lyricAdvanceMsForMediaId
 import com.lladlam.melox.ui.settings.MeloXSettingsPreferences
 import com.lladlam.melox.ui.settings.MeloXSecondaryLyricMode
 import java.util.concurrent.Executor
@@ -59,6 +60,10 @@ class MeloXFloatingLyricsService : Service() {
     private var lastIndex = Int.MIN_VALUE
     private var anchorPositionMs = 0L
     private var anchorUptimeMs = 0L
+    private var overlayParams: WindowManager.LayoutParams? = null
+    private var appliedFontSize = -1
+    private var appliedHighContrast: Boolean? = null
+    private var appliedSecondarySignature: String? = null
 
     private val listener = object : Player.Listener {
         override fun onMediaItemTransition(mediaItem: androidx.media3.common.MediaItem?, reason: Int) {
@@ -184,9 +189,19 @@ class MeloXFloatingLyricsService : Service() {
     }
 
     private fun updateText(): Long {
-        val player = controller ?: return 250L
-        val document = lyrics ?: return 250L
-        val advance = MeloXSettingsPreferences.int(this, "lyrics_advance_ms", 0).toLong()
+        // Live-apply appearance/secondary settings even while paused or
+        // before lyrics arrive, so toggling them in Settings takes effect
+        // on the already-visible overlay without a restart.
+        applyAppearanceIfChanged()
+        val player = controller ?: return 1000L
+        val document = lyrics ?: return 1000L
+        // Same global + per-song advance as every other lyric surface.
+        val advance = lyricAdvanceMsForMediaId(
+            this,
+            lyricsMediaId,
+            MeloXSettingsPreferences.int(this, "lyrics_advance_ms", 0)
+                .coerceIn(-5_000, 5_000),
+        )
         if (player.isPlaying) {
             anchorPositionMs = player.currentPosition
             anchorUptimeMs = android.os.SystemClock.uptimeMillis()
@@ -197,7 +212,7 @@ class MeloXFloatingLyricsService : Service() {
             player.currentPosition
         } + advance
         val safePosition = position.coerceAtLeast(0L)
-        val index = document.highlightedIndex(safePosition) ?: return 250L
+        val index = document.highlightedIndex(safePosition) ?: return if (player.isPlaying) 250L else 1000L
         if (index != lastIndex) {
             lastIndex = index
             val line = document.lines.getOrNull(index)
@@ -222,10 +237,43 @@ class MeloXFloatingLyricsService : Service() {
                 }
             }
         }
+        if (!player.isPlaying) return 1000L
         val nextLine = document.lines.getOrNull(index + 1)
         val nextEvent = nextLine?.timeMs
             ?: LyricTimelineProcessor.nextEventTimeMs(document, safePosition)
         return nextEvent?.minus(safePosition)?.coerceIn(16L, 500L) ?: 250L
+    }
+
+    private fun applyAppearanceIfChanged() {
+        val fontSize = MeloXSettingsPreferences.int(this, "floating_lyrics_font_size", 18).coerceIn(14, 28)
+        val highContrast = MeloXSettingsPreferences.boolean(this, "floating_lyrics_high_contrast", true)
+        if (fontSize != appliedFontSize) {
+            appliedFontSize = fontSize
+            primaryText?.textSize = fontSize.toFloat()
+            secondaryText?.textSize = (fontSize * .68f).coerceAtLeast(11f)
+        }
+        if (highContrast != appliedHighContrast) {
+            appliedHighContrast = highContrast
+            (overlay?.background as? android.graphics.drawable.GradientDrawable)?.setColor(
+                if (highContrast) Color.argb(205, 12, 12, 16) else Color.argb(125, 18, 18, 22),
+            )
+        }
+        val signature = MeloXSettingsPreferences.string(this, "floating_lyrics_secondary_mode", MeloXSecondaryLyricMode.Auto.name) +
+            "|" + MeloXSettingsPreferences.boolean(this, "lyrics_translation", true) +
+            "|" + MeloXSettingsPreferences.boolean(this, "lyrics_romanization", false)
+        if (signature != appliedSecondarySignature) {
+            val first = appliedSecondarySignature == null
+            appliedSecondarySignature = signature
+            if (!first) lastIndex = Int.MIN_VALUE
+        }
+    }
+
+    private fun clampPosition(params: WindowManager.LayoutParams) {
+        val metrics = resources.displayMetrics
+        val maxX = (metrics.widthPixels - params.width).coerceAtLeast(0)
+        val maxY = (metrics.heightPixels - (120 * metrics.density).toInt()).coerceAtLeast(0)
+        params.x = params.x.coerceIn(0, maxX)
+        params.y = params.y.coerceIn(0, maxY)
     }
 
     private fun createOverlay() {
@@ -252,8 +300,8 @@ class MeloXFloatingLyricsService : Service() {
             text = getString(R.string.floating_lyrics_title)
         }
         secondaryText = TextView(this).apply {
-            setTextColor(Color.argb(150, 255, 255, 255))
-            textSize = (fontSize * .68f).coerceAtLeast(10f)
+            setTextColor(Color.argb(190, 255, 255, 255))
+            textSize = (fontSize * .68f).coerceAtLeast(11f)
             gravity = Gravity.CENTER
             maxLines = 1
         }
@@ -264,14 +312,17 @@ class MeloXFloatingLyricsService : Service() {
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
             PixelFormat.TRANSLUCENT,
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = (18 * density).toInt()
-            y = (110 * density).toInt()
+            x = MeloXSettingsPreferences.int(this@MeloXFloatingLyricsService, "floating_lyrics_x", (18 * density).toInt())
+            y = MeloXSettingsPreferences.int(this@MeloXFloatingLyricsService, "floating_lyrics_y", (110 * density).toInt())
         }
+        clampPosition(params)
+        overlayParams = params
+        appliedFontSize = fontSize
+        appliedHighContrast = highContrast
         makeDraggable(container, params)
         manager.addView(container, params)
         overlay = container
@@ -294,11 +345,16 @@ class MeloXFloatingLyricsService : Service() {
                 MotionEvent.ACTION_MOVE -> {
                     params.x = startX + (event.rawX - touchX).toInt()
                     params.y = startY + (event.rawY - touchY).toInt()
+                    clampPosition(params)
                     windowManager?.updateViewLayout(view, params)
                     true
                 }
-                MotionEvent.ACTION_UP -> {
-                    view.performClick()
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    clampPosition(params)
+                    windowManager?.updateViewLayout(view, params)
+                    MeloXSettingsPreferences.setInt(this, "floating_lyrics_x", params.x)
+                    MeloXSettingsPreferences.setInt(this, "floating_lyrics_y", params.y)
+                    if (event.actionMasked == MotionEvent.ACTION_UP) view.performClick()
                     true
                 }
                 else -> false

@@ -101,7 +101,7 @@ class KugouLiteApiParsingTest {
     }
 
     @Test
-    fun conceptFreeListenUnlocksOnlyStandardQualityWithoutVip() {
+    fun conceptFreeListenUnlocksOnlyStandardQualityWithEntitlement() {
         val item = JSONObject(
             """
             {
@@ -117,7 +117,15 @@ class KugouLiteApiParsingTest {
         val standard = privilege.qualities.first { it.quality == "128" }
         val high = privilege.qualities.first { it.quality == "320" }
         assertTrue(standard.freeListen)
-        assertTrue(standard.playableFor(KugouLiteVip.NONE))
+        // The row alone is not an entitlement: without a valid free-listen
+        // or VIP grant it must not be labelled playable.
+        assertFalse(standard.playableFor(KugouLiteVip.NONE))
+        assertTrue(
+            standard.playableFor(
+                KugouLiteVip(isVip = false, superVip = false, vipType = 0,
+                    expiresAtEpochSeconds = 0L, freeListen = true),
+            ),
+        )
         assertFalse(high.freeListen)
         assertFalse(high.playableFor(KugouLiteVip.NONE))
     }
@@ -131,6 +139,13 @@ class KugouLiteApiParsingTest {
         assertTrue(superVip.superVip)
         assertEquals(6, superVip.vipType)
         assertEquals(4_102_444_800L, superVip.expiresAtEpochSeconds)
+
+        val expired = KugouLiteParsing.parseVip(
+            JSONObject("""{"data":{"vip_type":6,"is_vip":1,"free_listen":1,"vip_end_time":1000000000}}"""),
+        )
+        assertFalse(expired.isVip)
+        assertFalse(expired.superVip)
+        assertFalse(expired.freeListen)
 
         val ordinary = KugouLiteParsing.parseVip(
             JSONObject("""{"data":{"vip_type":2,"vip_end_time":4102444800000}}"""),

@@ -49,6 +49,30 @@ internal object MeloXFloatingLyricsPip {
     @Volatile
     private var handler: ((MeloXPlaybackService) -> Boolean)? = null
 
+    /** Last known playing state, so PiP entry never hardcodes the play icon. */
+    @Volatile
+    var lastKnownPlaying: Boolean = false
+        private set
+
+    /** Notified (on the main thread) whenever playing state changes in PiP. */
+    @Volatile
+    var onPlayingChanged: ((Boolean) -> Unit)? = null
+
+    fun reportPlaying(isPlaying: Boolean) {
+        if (lastKnownPlaying == isPlaying) return
+        lastKnownPlaying = isPlaying
+        onPlayingChanged?.invoke(isPlaying)
+    }
+
+    /**
+     * Floating-lyrics presentation mode: "overlay" (default, system overlay
+     * window) or "pip". Exactly one is used when leaving the app; the two
+     * must never stack. Settings UI writes `floating_lyrics_mode`.
+     */
+    fun pipModeSelected(context: Context): Boolean =
+        com.lladlam.melox.ui.settings.MeloXSettingsPreferences
+            .string(context, "floating_lyrics_mode", "overlay") == "pip"
+
     fun install(requestHandler: ((MeloXPlaybackService) -> Boolean)?) {
         handler = requestHandler
     }
@@ -121,6 +145,9 @@ internal fun MeloXFloatingLyricsPipScreen(
         }
     }
 
+    androidx.compose.runtime.LaunchedEffect(state.isPlaying) {
+        MeloXFloatingLyricsPip.reportPlaying(state.isPlaying)
+    }
     val lyrics = rememberAlternativeLyrics(state, active = true)
     val index = if (lyrics.lines.isEmpty()) -1 else lyrics.index.coerceIn(lyrics.lines.indices)
     val current = lyrics.lines.getOrNull(index)
@@ -154,7 +181,23 @@ internal fun MeloXFloatingLyricsPipScreen(
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
-            current?.translation?.takeIf(String::isNotBlank)?.let {
+            current?.romanization?.takeIf {
+                it.isNotBlank() &&
+                    com.lladlam.melox.ui.settings.MeloXSettingsRuntime.showLyricRomanization
+            }?.let {
+                Text(
+                    it,
+                    color = Color.White.copy(alpha = .64f),
+                    fontSize = 11.sp,
+                    textAlign = TextAlign.Center,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            current?.translation?.takeIf {
+                it.isNotBlank() &&
+                    com.lladlam.melox.ui.settings.MeloXSettingsRuntime.showLyricTranslation
+            }?.let {
                 Text(
                     it,
                     color = Color.White.copy(alpha = .64f),

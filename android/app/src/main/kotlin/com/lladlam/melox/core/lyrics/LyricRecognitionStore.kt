@@ -33,6 +33,14 @@ data class RecognizedLyricTrack(
  */
 object LyricRecognitionStore {
     private const val PreferencesName = "melox_lyric_recognition_ids"
+    private const val KeyGeneration = "__generation"
+
+    /**
+     * Recognition bindings expire after 30 days. A wrong fingerprint match
+     * used to be permanent; now it self-heals by re-recognition, and
+     * [clear] lets the loader drop a binding immediately.
+     */
+    const val TtlMs = 30L * 24 * 60 * 60 * 1_000
 
     fun read(context: Context, playbackId: MusicResourceId): RecognizedLyricTrack? {
         val raw = preferences(context).getString(playbackId.key(), null) ?: return null
@@ -40,6 +48,11 @@ object LyricRecognitionStore {
             val value = JSONObject(raw)
             val id = value.optLong("neteaseId", -1L)
             if (id <= 0L) return null
+            val savedAt = value.optLong("savedAt")
+            if (savedAt <= 0L || System.currentTimeMillis() - savedAt > TtlMs) {
+                preferences(context).edit().remove(playbackId.key()).apply()
+                return null
+            }
             RecognizedLyricTrack(
                 neteaseId = id,
                 title = value.optString("title"),
@@ -47,12 +60,24 @@ object LyricRecognitionStore {
                 album = value.optString("album"),
                 artworkUrl = value.optString("artwork").takeIf(String::isNotBlank),
                 durationMs = value.optLong("durationMs"),
-                savedAtEpochMs = value.optLong("savedAt"),
+                savedAtEpochMs = savedAt,
             )
         }.getOrNull()
     }
 
+    /** Clear generation, folded into the loader cache key like bindings. */
+    fun generation(context: Context): Long =
+        preferences(context).getLong(KeyGeneration, 0L)
+
     fun write(context: Context, playbackId: MusicResourceId, track: RecognizedLyricTrack) {
+        // Absolute expiry: re-writing the same recognized identity keeps
+        // the original savedAt; only a new identity restarts the clock.
+        val now = System.currentTimeMillis()
+        val existingSavedAt = preferences(context).getString(playbackId.key(), null)
+            ?.let { raw -> runCatching { JSONObject(raw) }.getOrNull() }
+            ?.takeIf { it.optLong("neteaseId") == track.neteaseId }
+            ?.optLong("savedAt")
+            ?.takeIf { it in 1..now }
         val value = JSONObject()
             .put("neteaseId", track.neteaseId)
             .put("title", track.title)
@@ -60,12 +85,20 @@ object LyricRecognitionStore {
             .put("album", track.album)
             .put("artwork", track.artworkUrl.orEmpty())
             .put("durationMs", track.durationMs)
-            .put("savedAt", track.savedAtEpochMs)
+            .put("savedAt", existingSavedAt ?: track.savedAtEpochMs.coerceAtMost(now))
         preferences(context).edit().putString(playbackId.key(), value.toString()).apply()
     }
 
     fun clear(context: Context) {
-        preferences(context).edit().clear().apply()
+        val next = generation(context) + 1L
+        preferences(context).edit().clear().putLong(KeyGeneration, next).apply()
+    }
+
+    fun clear(context: Context, playbackId: MusicResourceId) {
+        preferences(context).edit()
+            .remove(playbackId.key())
+            .putLong(KeyGeneration, generation(context) + 1L)
+            .apply()
     }
 
     private fun preferences(context: Context) =

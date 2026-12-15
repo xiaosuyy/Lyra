@@ -12,6 +12,8 @@ import android.provider.Settings
 import androidx.annotation.DoNotInline
 import androidx.annotation.RequiresApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -190,6 +192,7 @@ internal fun MeloXModernAudioOutputDialog(
     MeloXGlassDialog(
         visible = visible && showOutputOptions,
         onDismiss = { showOutputOptions = false },
+        maxHeightFraction = 0.86f,
     ) {
         Text(
             stringResource(R.string.player_output_devices),
@@ -205,6 +208,12 @@ internal fun MeloXModernAudioOutputDialog(
             )
         }
         Spacer(Modifier.height(10.dp))
+        // 路由再多也只滚列表，下面的按钮始终在屏内。
+        Column(
+            Modifier
+                .weight(1f, fill = false)
+                .verticalScroll(rememberScrollState()),
+        ) {
         if (options.isEmpty()) {
             Text(
                 stringResource(R.string.player_output_none),
@@ -270,7 +279,7 @@ internal fun MeloXModernAudioOutputDialog(
                         option.description?.takeIf(String::isNotBlank)?.let {
                             Text(
                                 it,
-                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = .48f),
+                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.62f),
                                 fontSize = 11.sp,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -286,6 +295,7 @@ internal fun MeloXModernAudioOutputDialog(
                     }
                 }
             }
+        }
         }
         error?.let {
             Text(

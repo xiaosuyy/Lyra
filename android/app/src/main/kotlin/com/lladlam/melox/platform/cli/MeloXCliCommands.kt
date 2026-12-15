@@ -11,7 +11,10 @@ import com.lladlam.melox.core.music.provider.SearchCapability
 import com.lladlam.melox.playback.MeloXPlaybackService
 import com.lladlam.melox.playback.ProviderPlaybackCommands
 import com.lladlam.melox.playback.ProviderPlaybackRuntime
+import java.io.IOException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -21,6 +24,9 @@ import kotlin.coroutines.resumeWithException
 
 /** Shared command surface used by the ADB CLI receiver and the local MCP server. */
 internal object MeloCliCommands {
+    /** Shared CLI/MCP command timeout so both surfaces behave identically. */
+    const val COMMAND_TIMEOUT_MS = 15_000L
+
     private val commands = setOf(
         "status", "queue", "play", "pause", "toggle", "next", "previous", "stop",
         "seek", "volume", "shuffle", "repeat", "search", "search-play",
@@ -120,6 +126,12 @@ internal object MeloCliCommands {
                     .put("durationMs", player.duration.takeIf { it != C.TIME_UNSET } ?: -1)
                     .put("volume", player.volume).put("shuffle", player.shuffleModeEnabled)
                     .put("repeat", player.repeatMode).apply {
+                        if (command == "search-play") {
+                            // search-play replaces (not appends to) the queue; say so.
+                            put("queueReplaced", true)
+                            put("queueSize", tracks.size)
+                            put("message", "已用搜索结果替换当前队列（共 ${tracks.size} 首）")
+                        }
                         if (command == "queue") put("queue", JSONArray().apply {
                             repeat(player.mediaItemCount) { index ->
                                 val item = player.getMediaItemAt(index)
@@ -133,4 +145,40 @@ internal object MeloCliCommands {
             MediaController.releaseFuture(future)
         }
     }
+
+    // Command-usage errors raised by this file / the CLI receiver; these are
+    // written for the caller and safe to return verbatim.
+    private val usageErrorPrefixes = listOf(
+        "未知命令", "未知音源", "query 不能为空", "该音源不支持搜索",
+        "seek 需要", "volume 范围", "shuffle 使用", "repeat 使用",
+        "搜索结果为空", "请先在设置",
+    )
+
+    /**
+     * Maps a failure to a short human error for CLI/MCP callers. Raw exception
+     * messages are never returned: they can carry internal file paths, class
+     * names and provider internals. Known usage errors pass through, as do
+     * short Chinese provider messages with no path/URL/class-like content
+     * (e.g. login-expired notices); everything else collapses to a generic
+     * message. Full detail stays in the local log only.
+     */
+    fun sanitizedErrorMessage(error: Throwable): String {
+        val message = error.message?.trim().orEmpty()
+        return when {
+            error is TimeoutCancellationException -> "命令超时，请重试"
+            error is CancellationException -> "命令已取消"
+            (error is IllegalArgumentException || error is IllegalStateException) &&
+                usageErrorPrefixes.any { message.startsWith(it) } -> message
+            error is IOException -> "网络请求失败，请检查连接后重试"
+            error is SecurityException -> "无权限执行该命令"
+            isSafeHumanMessage(message) -> message
+            else -> "命令执行失败，请重试"
+        }
+    }
+
+    private fun isSafeHumanMessage(message: String): Boolean =
+        message.length in 1..80 &&
+            message.any { it in '\u4e00'..'\u9fff' } &&
+            listOf("/", "\\", "http", "Exception", ".kt", ".java", "com.lladlam", "\n", "\r")
+                .none { message.contains(it) }
 }

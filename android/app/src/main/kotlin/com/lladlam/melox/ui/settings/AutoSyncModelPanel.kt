@@ -1,5 +1,7 @@
 package com.lladlam.melox.ui.settings
 
+import com.lladlam.melox.ui.meloXUserMessage
+
 import android.content.Context
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -33,6 +35,8 @@ import com.lladlam.melox.core.autosync.AutoSyncManifest
 import com.lladlam.melox.core.autosync.AutoSyncModelRepository
 import com.lladlam.melox.core.autosync.AutoSyncModelStore
 import com.lladlam.melox.core.network.MeloXGitHubRouting
+import com.lladlam.melox.ui.glass.MeloXInlineMessage
+import com.lladlam.melox.ui.glass.MeloXInlineMessageText
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -102,7 +106,7 @@ internal fun AutoSyncModelPanel(context: Context) {
         scope.launch {
             repository.fetchIndex()
                 .onSuccess { index = it; loading = false }
-                .onFailure { error = it.message ?: it::class.java.simpleName; loading = false }
+                .onFailure { error = it.meloXUserMessage("操作失败"); loading = false }
         }
     }
 
@@ -122,7 +126,12 @@ internal fun AutoSyncModelPanel(context: Context) {
         when {
             loading -> HintText(stringResource(R.string.autosync_models_loading))
             error != null -> {
-                HintText(stringResource(R.string.autosync_model_failed, error.orEmpty()))
+                MeloXInlineMessageText(
+                    MeloXInlineMessage.error(
+                        stringResource(R.string.autosync_model_failed, error.orEmpty()),
+                    ),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                )
                 PanelButton(stringResource(R.string.autosync_models_retry)) { refresh() }
             }
             else -> packs.forEach { pack ->
@@ -132,6 +141,8 @@ internal fun AutoSyncModelPanel(context: Context) {
                     manifest = manifest,
                     updateAvailable = manifest != null && !AutoSyncModelRepository.matchesIndex(manifest, pack),
                     busy = busyLanguage == pack.language,
+                    anyBusy = busyLanguage != null || dictionaryBusy,
+                    onCancelDownload = { downloadJobs.forEach(Job::cancel) },
                     confirming = confirmLanguage == pack.language,
                     progress = progress,
                     precisionBusy = busyLanguage == "<prefix>" + pack.language,
@@ -259,6 +270,8 @@ private fun ModelRow(
     manifest: AutoSyncManifest?,
     updateAvailable: Boolean,
     busy: Boolean,
+    anyBusy: Boolean = false,
+    onCancelDownload: () -> Unit = {},
     confirming: Boolean,
     progress: Float,
     precisionBusy: Boolean,
@@ -300,6 +313,8 @@ private fun ModelRow(
                 val size = pack.optionalModel.takeIf { precisionInstalled }?.bytes ?: pack.totalBytes
                 Text(
                     when {
+                        // Percentage shows here only; the right side
+                        // carries the cancel button, not a second copy.
                         busy -> stringResource(R.string.autosync_model_downloading, (progress * 100).toInt())
                         updateAvailable -> stringResource(R.string.autosync_model_update_available, pack.packVersion)
                         manifest != null -> stringResource(R.string.autosync_model_installed, pack.packVersion)
@@ -326,14 +341,14 @@ private fun ModelRow(
                 }
             }
             when {
-                busy -> Text(
-                    stringResource(R.string.autosync_model_downloading, (progress * 100).toInt()),
-                    color = MaterialTheme.colorScheme.primary,
-                    fontSize = 13.sp,
+                busy -> PanelButton(
+                    stringResource(R.string.action_cancel),
+                    danger = true,
+                    onClick = onCancelDownload,
                 )
-                manifest != null && updateAvailable -> PanelButton(stringResource(R.string.autosync_model_update), onClick = onDownload)
-                manifest != null -> PanelButton(stringResource(R.string.autosync_model_delete), onClick = onDeleteRequest)
-                else -> PanelButton(stringResource(R.string.autosync_model_download), onClick = onDownload)
+                manifest != null && updateAvailable -> PanelButton(stringResource(R.string.autosync_model_update), enabled = !anyBusy, onClick = onDownload)
+                manifest != null -> PanelButton(stringResource(R.string.autosync_model_delete), enabled = !anyBusy, danger = true, onClick = onDeleteRequest)
+                else -> PanelButton(stringResource(R.string.autosync_model_download), enabled = !anyBusy, onClick = onDownload)
             }
         }
         if (deleteConfirming && !busy) {
@@ -345,7 +360,7 @@ private fun ModelRow(
             )
             Row(Modifier.padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 PanelButton(stringResource(R.string.action_cancel), onClick = onCancelDelete)
-                PanelButton(stringResource(R.string.autosync_model_delete), onClick = onDelete)
+                PanelButton(stringResource(R.string.autosync_model_delete), danger = true, onClick = onDelete)
             }
         }
         if (confirming && !busy) {
@@ -381,13 +396,20 @@ private fun ModelRow(
                     )
                 }
                 when {
-                    dictionaryBusy -> Text(
-                        stringResource(R.string.autosync_model_downloading, (progress * 100).toInt()),
-                        color = MaterialTheme.colorScheme.primary,
-                        fontSize = 13.sp,
-                    )
-                    dictionaryInstalled -> PanelButton(stringResource(R.string.autosync_model_delete), onClick = onDictionaryDelete)
-                    else -> PanelButton(stringResource(R.string.autosync_model_download), onClick = onDictionaryDownload)
+                    dictionaryBusy -> Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            stringResource(R.string.autosync_model_downloading, (progress * 100).toInt()),
+                            color = MaterialTheme.colorScheme.primary,
+                            fontSize = 13.sp,
+                        )
+                        PanelButton(
+                            stringResource(R.string.action_cancel),
+                            danger = true,
+                            onClick = onCancelDownload,
+                        )
+                    }
+                    dictionaryInstalled -> PanelButton(stringResource(R.string.autosync_model_delete), enabled = !anyBusy, danger = true, onClick = onDictionaryDelete)
+                    else -> PanelButton(stringResource(R.string.autosync_model_download), enabled = !anyBusy, onClick = onDictionaryDownload)
                 }
             }
             if (dictionaryConfirming && !dictionaryBusy) {
@@ -411,14 +433,14 @@ private fun ModelRow(
                 )
                 Row(Modifier.padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     PanelButton(stringResource(R.string.action_cancel), onClick = onDictionaryDeleteCancel)
-                    PanelButton(stringResource(R.string.autosync_model_delete), onClick = onDictionaryDeleteConfirm)
+                    PanelButton(stringResource(R.string.autosync_model_delete), danger = true, onClick = onDictionaryDeleteConfirm)
                 }
             }
             dictionaryNotice?.let { notice ->
                 Text(
                     stringResource(R.string.autosync_dict_license, "NAIST"),
                     modifier = Modifier.padding(top = 4.dp),
-                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = .46f),
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.62f),
                     fontSize = 10.sp,
                 )
             }
@@ -440,13 +462,20 @@ private fun ModelRow(
                     )
                 }
                 when {
-                    precisionBusy -> Text(
-                        stringResource(R.string.autosync_model_downloading, (progress * 100).toInt()),
-                        color = MaterialTheme.colorScheme.primary,
-                        fontSize = 13.sp,
-                    )
-                    precisionInstalled -> PanelButton(stringResource(R.string.autosync_model_precision_revert), onClick = onPrecisionDelete)
-                    else -> PanelButton(stringResource(R.string.autosync_model_download), onClick = onPrecision)
+                    precisionBusy -> Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            stringResource(R.string.autosync_model_downloading, (progress * 100).toInt()),
+                            color = MaterialTheme.colorScheme.primary,
+                            fontSize = 13.sp,
+                        )
+                        PanelButton(
+                            stringResource(R.string.action_cancel),
+                            danger = true,
+                            onClick = onCancelDownload,
+                        )
+                    }
+                    precisionInstalled -> PanelButton(stringResource(R.string.autosync_model_precision_revert), enabled = !anyBusy, onClick = onPrecisionDelete)
+                    else -> PanelButton(stringResource(R.string.autosync_model_download), enabled = !anyBusy, onClick = onPrecision)
                 }
             }
             if (precisionConfirming && !precisionBusy) {
@@ -476,13 +505,20 @@ private fun languageLabel(language: String): String = when (language) {
 
 /** Local action button: the settings-wide helper is private to its own file. */
 @Composable
-private fun PanelButton(title: String, modifier: Modifier = Modifier, onClick: () -> Unit) {
+private fun PanelButton(
+    title: String,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    danger: Boolean = false,
+    onClick: () -> Unit,
+) {
+    val base = if (danger) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
     Text(
         title,
         modifier = modifier
             .padding(horizontal = 12.dp, vertical = 8.dp)
-            .clickable(onClick = onClick),
-        color = MaterialTheme.colorScheme.primary,
+            .clickable(enabled = enabled, onClick = onClick),
+        color = base.copy(alpha = if (enabled) 1f else 0.38f),
         fontWeight = FontWeight.Medium,
         fontSize = 14.sp,
     )

@@ -45,6 +45,14 @@ object AppleMusicSessionStore {
         musicUserToken: String,
         storefront: String,
     ) {
+        // Switching accounts must not leave the previous account's MusicKit
+        // audio playing under the new identity.
+        val previous = read(context)
+        if (previous.musicUserToken.isNotBlank() &&
+            previous.musicUserToken != musicUserToken.trim()
+        ) {
+            AppleMusicSdkBridge.stopAndRelease()
+        }
         preferences(context)
             .edit()
             .putString(DeveloperTokenKey, developerToken.trim())
@@ -54,6 +62,9 @@ object AppleMusicSessionStore {
     }
 
     fun clear(context: Context) {
+        // Logout stops MusicKit playback immediately; it does not keep
+        // sounding (or double with Media3) after the tokens are gone.
+        AppleMusicSdkBridge.onLogout()
         preferences(context)
             .edit()
             .clear()

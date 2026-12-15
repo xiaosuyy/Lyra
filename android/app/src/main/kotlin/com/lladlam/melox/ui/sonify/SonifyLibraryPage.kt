@@ -55,7 +55,7 @@ fun SonifyLibraryPage(
                             icon = entry.icon,
                             label = entry.label,
                             subtitle = entry.subtitle,
-                            iconTint = Color(0xFFF54047),
+                            iconTint = com.lladlam.melox.ui.glass.MeloXBrandRed,
                             onClick = entry.onClick,
                         )
                         if (index != localEntries.lastIndex) SonifyLibraryDivider()
@@ -73,7 +73,7 @@ fun SonifyLibraryPage(
                                 icon = entry.icon,
                                 label = entry.label,
                                 subtitle = entry.subtitle,
-                                iconTint = Color(0xFFF54047),
+                                iconTint = com.lladlam.melox.ui.glass.MeloXBrandRed,
                                 onClick = entry.onClick,
                             )
                             if (index != onlineEntries.lastIndex) SonifyLibraryDivider()

@@ -45,6 +45,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import androidx.core.graphics.toColorInt
 import com.kyant.backdrop.Backdrop
@@ -70,7 +71,8 @@ import kotlin.math.ceil
 internal fun LiquidTopBarButton(
     onClick: () -> Unit,
     backdrop: Backdrop,
-    icon: Painter,
+    icon: Painter? = null,
+    symbol: com.lladlam.melox.ui.glass.MeloXSymbol? = null,
     contentDescription: String? = null,
     modifier: Modifier = Modifier,
     iconSize: Dp = 24.dp,
@@ -104,7 +106,7 @@ internal fun LiquidTopBarButton(
         InteractiveHighlight(
             animationScope = animationScope,
             onTap = {
-                hapticFeedback.performHapticFeedback(HapticFeedbackType.Confirm)
+                if (com.lladlam.melox.ui.settings.MeloXSettingsRuntime.hapticFeedbackEnabled) hapticFeedback.performHapticFeedback(HapticFeedbackType.Confirm)
                 currentOnClick()
             }
         )
@@ -163,7 +165,7 @@ internal fun LiquidTopBarButton(
                     role = Role.Button,
                     onClick = {
                         if (!draggable) {
-                            hapticFeedback.performHapticFeedback(HapticFeedbackType.Confirm)
+                            if (com.lladlam.melox.ui.settings.MeloXSettingsRuntime.hapticFeedbackEnabled) hapticFeedback.performHapticFeedback(HapticFeedbackType.Confirm)
                             currentOnClick()
                         }
                     }
@@ -222,12 +224,23 @@ internal fun LiquidTopBarButton(
                     }
                 } else Modifier
             )
-        Icon(
-            painter = icon,
-            contentDescription = contentDescription,
-            modifier = iconModifier,
-            tint = if (idleTint != null) Color.White else baseIconTint
-        )
+        if (symbol != null) {
+            // SF glyph path (design audit: no Material ArrowBack beside SF icons).
+            com.lladlam.melox.ui.glass.MeloXSymbolIcon(
+                symbol = symbol,
+                modifier = iconModifier,
+                color = if (idleTint != null) Color.White else baseIconTint,
+                iconSize = iconSize.value.sp,
+                contentDescription = contentDescription,
+            )
+        } else if (icon != null) {
+            Icon(
+                painter = icon,
+                contentDescription = contentDescription,
+                modifier = iconModifier,
+                tint = if (idleTint != null) Color.White else baseIconTint
+            )
+        }
     }
 }
 

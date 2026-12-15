@@ -31,14 +31,17 @@ internal object MeloXTrackJson {
                     put("albumSource", id.sourceId.value)
                     put("albumId", id.value)
                 }
-                album.artworkUrl?.let { put("artworkUrl", it) }
+                album.artworkUrl?.let { put("artworkUrl", sanitizeArtworkUrl(it)) }
             })
         }
-        track.artworkUrl?.let { put("artwork", it) }
+        track.artworkUrl?.let { put("artwork", sanitizeArtworkUrl(it)) }
         track.durationMs?.let { put("durationMs", it) }
         put("availability", track.availability.name)
-        track.bestQuality?.let { put("bestQuality", it.name) }
-        track.bestBitrate?.let { put("bestBitrate", it) }
+        // Kuwo playback only ever delivers ~128 kbps; never persist/sync a
+        // higher claim (legacy tracks advertised catalogue FLAC).
+        val kuwo = track.id.sourceId.builtIn == MusicSource.Kuwo
+        (if (kuwo) AudioQualityTier.Standard else track.bestQuality)?.let { put("bestQuality", it.name) }
+        (if (kuwo) (track.bestBitrate ?: 128_000).coerceAtMost(128_000) else track.bestBitrate)?.let { put("bestBitrate", it) }
         put("metadata", encodeMetadata(track.providerMetadata))
         track.persistenceExtras?.let { raw ->
             val original = JSONObject(raw)
@@ -106,7 +109,7 @@ internal object MeloXTrackJson {
                     SourceId.parse(sourceValue)
                 }?.let { albumSourceValue -> MusicResourceId(albumSourceValue, albumId ?: return@let null) },
                 name = name,
-                artworkUrl = albumValue.optJsonString("artworkUrl"),
+                artworkUrl = albumValue.optJsonString("artworkUrl")?.let(::sanitizeArtworkUrl),
             )
         }
         return MusicTrack(
@@ -114,18 +117,43 @@ internal object MeloXTrackJson {
             title = title,
             artists = artists.ifEmpty { listOf(MusicArtistRef(name = "未知歌手")) },
             album = album,
-            artworkUrl = value.optJsonString("artwork") ?: album?.artworkUrl,
+            artworkUrl = value.optJsonString("artwork")?.let(::sanitizeArtworkUrl) ?: album?.artworkUrl,
             durationMs = value.optLong("durationMs", 0L).takeIf { it > 0L },
             availability = runCatching {
                 TrackAvailability.valueOf(value.optJsonString("availability").orEmpty())
             }.getOrDefault(TrackAvailability.Unknown),
-            bestQuality = runCatching {
-                AudioQualityTier.valueOf(value.optJsonString("bestQuality").orEmpty())
-            }.getOrNull(),
-            bestBitrate = value.optInt("bestBitrate", 0).takeIf { it > 0 },
+            bestQuality = if (source.builtIn == MusicSource.Kuwo) {
+                AudioQualityTier.Standard
+            } else {
+                runCatching {
+                    AudioQualityTier.valueOf(value.optJsonString("bestQuality").orEmpty())
+                }.getOrNull()
+            },
+            bestBitrate = value.optInt("bestBitrate", 0).takeIf { it > 0 }
+                ?.let { if (source.builtIn == MusicSource.Kuwo) it.coerceAtMost(128_000) else it },
             providerMetadata = decodeMetadata(value.optJSONObject("metadata")),
             persistenceExtras = value.toString().takeIf { hasExtensions(value) },
         )
+    }
+
+    /**
+     * Artwork URLs must never carry credentials into storage or sync
+     * payloads (Jellyfin covers used to embed the session token as a query
+     * parameter). Header auth is added at fetch time instead.
+     */
+    internal fun sanitizeArtworkUrl(url: String): String {
+        val queryStart = url.indexOf('?')
+        if (queryStart < 0) return url
+        val fragmentStart = url.indexOf('#', queryStart)
+        val query = url.substring(queryStart + 1, if (fragmentStart < 0) url.length else fragmentStart)
+        val kept = query.split('&').filter { param ->
+            param.substringBefore('=').lowercase() !in setOf("api_key", "access_token", "token")
+        }
+        return buildString {
+            append(url.substring(0, queryStart))
+            if (kept.isNotEmpty()) append('?').append(kept.joinToString("&"))
+            if (fragmentStart >= 0) append(url.substring(fragmentStart))
+        }
     }
 
     private val trackKeys = setOf("source", "id", "title", "artists", "album", "artwork", "durationMs", "availability", "bestQuality", "bestBitrate", "metadata")
@@ -140,7 +168,7 @@ internal object MeloXTrackJson {
         "bilibili" -> setOf("bvid", "cid", "aid", "page")
         "spotify" -> setOf("trackId", "isrc")
         "youtube" -> setOf("videoId", "setVideoId")
-        "local" -> setOf("contentUri", "fileKey")
+        "local" -> setOf("contentUri", "fileKey", "cueStartMs", "cueEndMs")
         else -> emptySet()
     }
     private val metadataTypes = setOf("empty", "netease", "qq", "kugou", "kuwo", "apple", "bilibili", "spotify", "youtube", "local")
@@ -208,6 +236,8 @@ internal object MeloXTrackJson {
                 put("type", "local")
                 put("contentUri", metadata.contentUri)
                 put("fileKey", metadata.fileKey)
+                metadata.cueStartMs?.let { put("cueStartMs", it) }
+                metadata.cueEndMs?.let { put("cueEndMs", it) }
             }
         }
     }
@@ -268,7 +298,12 @@ internal object MeloXTrackJson {
                 val contentUri = value.optJsonString("contentUri")
                 val fileKey = value.optJsonString("fileKey")
                 if (contentUri == null || fileKey == null) ProviderTrackMetadata.Empty else {
-                    ProviderTrackMetadata.Local(contentUri = contentUri, fileKey = fileKey)
+                    ProviderTrackMetadata.Local(
+                        contentUri = contentUri,
+                        fileKey = fileKey,
+                        cueStartMs = value.optLong("cueStartMs", -1L).takeIf { it >= 0L },
+                        cueEndMs = value.optLong("cueEndMs", -1L).takeIf { it >= 0L },
+                    )
                 }
             }
             else -> ProviderTrackMetadata.Empty

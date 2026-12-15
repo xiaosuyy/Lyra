@@ -108,7 +108,8 @@
             android:alwaysRetainTaskState="true"
             android:resizeableActivity="true"
             android:supportsPictureInPicture="true"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden">
+            android:windowSoftInputMode="adjustResize"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|density|fontScale">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -136,16 +137,15 @@
         <activity android:name=".ui.provider.MeloXProviderServicesActivity" android:exported="false" android:theme="@style/Theme.MeloX.Page" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|density|fontScale" />
         <activity android:name=".ui.settings.MeloXSettingsDetailActivity" android:exported="false" android:theme="@style/Theme.MeloX.Page" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|density|fontScale" />
         <activity android:name=".ui.messages.MeloXMessagesActivity" android:exported="false" android:theme="@style/Theme.MeloX.Page" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|density|fontScale" />
-        <!-- SpotifyCallbackActivity 宸查殢涓婃父 0.6.2 绉婚櫎锛氱櫥褰曟敼璧?loopback
-             锛坆ed4a62 宸插垹闄?SpotifyCallbackActivity.kt锛屾澶勫０鏄庡繀椤讳竴骞跺幓鎺夛級銆?-->
+        <!-- SpotifyCallbackActivity was removed upstream (0.6.2); login uses a loopback redirect, so no callback activity is declared here. -->
         <activity android:name=".ui.collection.MeloXCollectionDetailActivity" android:exported="false" android:theme="@style/Theme.MeloX.Page" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|density|fontScale" />
         <activity android:name=".ui.collection.MeloXGenericArtistActivity" android:exported="false" android:theme="@style/Theme.MeloX.Page" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|density|fontScale" />
         <activity android:name=".ui.song.MeloXSongWikiActivity" android:exported="false" android:theme="@style/Theme.MeloX.Page" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|density|fontScale" />
         <activity android:name=".ui.song.MeloXSongDetailActivity" android:exported="false" android:theme="@style/Theme.MeloX.Page" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|density|fontScale" />
-        <!-- 瀵硅瘽妗嗗紡 Activity锛堟暣灞忓彧寮逛竴涓?AlertDialog銆侀〉闈㈡湰浣撲负绌猴級鈬?蹇呴』鍗婇€忔槑璁╀笅灞?
-             App 閫忓嚭鏉ュ綋鑳屾櫙锛屼繚鎸?TransparentActivity锛涗笉瑕佽窡鐫€涓婇潰閭ｆ壒鎹?Page 涓婚銆?-->
+        <!-- Dialog-style activity (full-screen AlertDialog over an empty page): must stay semi-transparent so the app shows through; keep TransparentActivity, do not switch to the Page theme. -->
         <activity android:name=".ui.player.MeloXListenTogetherInviteActivity" android:exported="false" android:theme="@style/Theme.MeloX.TransparentActivity" />
-        <activity android:name=".ui.sharing.MeloXNeteaseResourceShareActivity" android:exported="true" android:theme="@style/Theme.MeloX.Page" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|density|fontScale">
+        <activity android:name=".ui.sharing.MeloXNeteaseResourceShareActivity" android:exported="false" android:theme="@style/Theme.MeloX.Page" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|density|fontScale" />
+        <activity android:name=".ui.sharing.MeloXNeteaseResourceShareSendActivity" android:exported="true" android:theme="@style/Theme.MeloX.Page" android:excludeFromRecents="true" android:noHistory="true">
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -196,7 +196,7 @@
                 android:value="Runs user-requested full-track audio analysis in the background." />
             <intent-filter>
                 <action android:name="androidx.media3.session.MediaSessionService" />
-                <action android:name="android.media.browse.MediaBrowserService" />
+                <!-- No MediaBrowserService: no browse tree is implemented; declaring it made Android Auto/Assistant connect to a dead end. Media resumption is via MediaSession callback. -->
             </intent-filter>
         </service>
 

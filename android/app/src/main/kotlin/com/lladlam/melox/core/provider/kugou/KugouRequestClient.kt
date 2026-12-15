@@ -9,6 +9,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
+import com.lladlam.melox.core.lyrics.readLyricText
 
 internal class KugouAuthException(message: String) : IOException(message)
 internal class KugouApiException(val errorCode: Int, message: String) : IOException(message)
@@ -31,6 +32,7 @@ internal class KugouRequestClient(
         headers: Map<String, String> = emptyMap(),
         includeDefaults: Boolean = true,
         sign: Boolean = true,
+        maxResponseBytes: Int? = null,
     ): JSONObject = execute(
         method = "GET",
         baseUrl = baseUrl,
@@ -40,6 +42,7 @@ internal class KugouRequestClient(
         headers = headers,
         includeDefaults = includeDefaults,
         sign = sign,
+        maxResponseBytes = maxResponseBytes,
     )
 
     fun post(
@@ -144,6 +147,7 @@ internal class KugouRequestClient(
         headers: Map<String, String>,
         includeDefaults: Boolean,
         sign: Boolean,
+        maxResponseBytes: Int? = null,
     ): JSONObject {
         val session = sessionProvider()
         val platform = session.platform
@@ -188,7 +192,13 @@ internal class KugouRequestClient(
         }
 
         httpClient.newCall(request).execute().use { response ->
-            val responseBody = response.body.string()
+            // Callers that know their payload bound (lyrics) cap the read
+            // while streaming instead of after an unbounded string().
+            val responseBody = if (maxResponseBytes != null) {
+                response.body.readLyricText(maxResponseBytes)
+            } else {
+                response.body.string()
+            }
             if (response.code == 401 || response.code == 403) {
                 throw KugouAuthException("酷狗音乐登录状态已失效，请重新登录")
             }

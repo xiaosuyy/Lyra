@@ -12,6 +12,8 @@ package com.lladlam.melox.ui.sonify.library
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -285,6 +287,7 @@ internal fun SonifyDetailIntro(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun SonifyDetailSongRowWide(
     music: SearchSong,
@@ -295,7 +298,7 @@ internal fun SonifyDetailSongRowWide(
         Modifier
             .height(64.dp)
             .fillMaxWidth()
-            .clickable(onClick = itemClick)
+            .combinedClickable(onClick = itemClick, onLongClick = { onMore?.invoke() })
             .padding(horizontal = 22.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -306,7 +309,7 @@ internal fun SonifyDetailSongRowWide(
             SonifyArtwork(
                 url = music.artworkUrl,
                 modifier = Modifier.size(52.dp),
-                cornerRadius = 3.5.dp,
+                cornerRadius = com.lladlam.melox.ui.glass.MeloXRowCover.radius,
             )
             Text(
                 text = music.name,
@@ -349,6 +352,7 @@ internal fun SonifyDetailSongRowWide(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun SonifyAlbumTrackRow(
     music: SearchSong,
@@ -361,7 +365,7 @@ internal fun SonifyAlbumTrackRow(
     Row(
         modifier
             .fillMaxWidth()
-            .clickable(onClick = itemClick)
+            .combinedClickable(onClick = itemClick, onLongClick = { onMore?.invoke() })
             .padding(horizontal = 18.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {

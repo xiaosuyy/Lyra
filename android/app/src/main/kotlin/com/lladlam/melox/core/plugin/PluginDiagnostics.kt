@@ -5,6 +5,9 @@ import android.util.AtomicFile
 import com.lladlam.melox.core.music.model.SourceId
 import java.io.File
 import java.io.FileNotFoundException
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -32,6 +35,7 @@ internal class PluginDiagnostics(context: Context, source: SourceId) {
 
     fun lines(): List<String> = synchronized(lock) {
         val values = read()
+        val timeFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.CHINA)
         buildList {
             for (i in 0 until values.length()) {
                 val value = values.getJSONObject(i)
@@ -39,9 +43,38 @@ internal class PluginDiagnostics(context: Context, source: SourceId) {
                 val code = value.getString("code").takeIf(PluginErrors::known) ?: "PLUGIN_EXECUTION_FAILED"
                 val timestamp = value.getLong("time").coerceAtLeast(0)
                 val elapsed = value.getLong("elapsedMs").coerceIn(0, 3_600_000)
-                add("$timestamp · $method · $code · ${PluginErrors.message(code)} · ${elapsed}ms")
+                val elapsedText = if (elapsed < 1000) "耗时 $elapsed 毫秒"
+                    else "耗时 ${"%.1f".format(Locale.CHINA, elapsed / 1000.0)} 秒"
+                add("${timeFormat.format(Date(timestamp))} · ${methodLabel(method)} · ${PluginErrors.message(code)} · $elapsedText")
             }
         }
+    }
+
+    private fun methodLabel(method: String): String = when (method) {
+        "__validate" -> "启用校验"
+        "search" -> "搜索歌曲"
+        "resolvePlayback" -> "播放地址解析"
+        "lyrics" -> "歌词"
+        "playlists" -> "歌单列表"
+        "searchPlaylists" -> "搜索歌单"
+        "playlistDetail" -> "歌单详情"
+        "searchAlbums" -> "搜索专辑"
+        "albumDetail" -> "专辑详情"
+        "searchArtists" -> "搜索歌手"
+        "artistDetail" -> "歌手详情"
+        "rankings" -> "榜单列表"
+        "rankingTracks" -> "榜单歌曲"
+        "homeFeed" -> "推荐页"
+        "accountSummary" -> "账号信息"
+        "userPlaylists" -> "我的歌单"
+        "savedAlbums" -> "收藏专辑"
+        "followedArtists" -> "关注歌手"
+        "isFavorite" -> "收藏状态"
+        "setFavorite" -> "设置收藏"
+        "authenticationStatus" -> "登录状态"
+        "resolveDownload" -> "下载地址解析"
+        "resolveFallback" -> "第三方回退解析"
+        else -> "未知操作"
     }
 
     fun clear() = synchronized(lock) { file.delete() }

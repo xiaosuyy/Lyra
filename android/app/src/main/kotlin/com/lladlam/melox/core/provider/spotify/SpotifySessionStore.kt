@@ -99,6 +99,8 @@ object SpotifySessionStore {
             val dir = File(context.applicationContext.filesDir, "librespot")
             File(dir, "credentials.json").delete()
             File(dir, "account.id").delete()
+            // Decrypted audio + sidecar metadata; device.id is per-install
+            // (not per-account) and deliberately survives logout.
             File(dir, "tracks").listFiles()?.forEach { it.delete() }
         }
     }

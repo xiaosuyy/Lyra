@@ -144,7 +144,7 @@ object KugouLiteDailyCheckIn {
             result,
             complete = freeListen.completed && concept.completed,
         )
-        runCatching { provider.vipStatus(force = true) }
+        runCatching { provider.vipStatus(force = true) }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
         return@withLock result
     }
 

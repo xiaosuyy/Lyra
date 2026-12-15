@@ -18,6 +18,8 @@
  */
 package com.lladlam.melox.ui.sonify
 
+import com.lladlam.melox.ui.glass.MeloXAsyncImage
+
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color as AndroidColor
@@ -178,7 +180,7 @@ internal fun SonifyHomePage(
                                 stringResource(R.string.melox_state_loading),
                                 Modifier.padding(horizontal = 20.dp),
                                 fontSize = 13.sp,
-                                color = LocalContentColor.current.copy(alpha = 0.45f),
+                                color = LocalContentColor.current.copy(alpha = 0.62f),
                             )
                         } else {
                             val pagerState = rememberPagerState(
@@ -267,7 +269,7 @@ private fun SonifyCollectionCard(item: SonifyHomeCollection) {
             .width(150.dp)
             .clickable(onClick = item.onClick),
     ) {
-        AsyncImage(
+        MeloXAsyncImage(
             model = item.artworkUrl,
             contentDescription = item.title,
             contentScale = ContentScale.Crop,
@@ -310,7 +312,7 @@ private fun SonifyPodcastRail(items: List<SonifyHomePodcast>) {
                     .width(150.dp)
                     .clickable(onClick = item.onClick),
             ) {
-                AsyncImage(
+                MeloXAsyncImage(
                     model = item.artworkUrl,
                     contentDescription = item.title,
                     contentScale = ContentScale.Crop,
@@ -443,7 +445,7 @@ private fun SonifyEntranceCard(
             MeloXSymbolIcon(
                 symbol = entrance.icon,
                 modifier = Modifier.align(Alignment.Center).size(148.dp),
-                color = Color.White.copy(alpha = 0.26f),
+                color = Color.White.copy(alpha = 0.62f),
                 iconSize = 112.sp,
             )
             Column(
@@ -655,7 +657,7 @@ private fun SonifyRecommendCardItem(
                 .clickable(onClick = onClick),
         ) {
             val imgContext = LocalContext.current
-            AsyncImage(
+            MeloXAsyncImage(
                 model = remember(music.artworkUrl) {
                     ImageRequest.Builder(imgContext)
                         .data(music.artworkUrl)
@@ -675,8 +677,7 @@ private fun SonifyRecommendCardItem(
             ) {
                 maskBitmap?.let { bitmap ->
                     val imgContext = LocalContext.current
-                    AsyncImage(
-                        model = remember(bitmap) {
+                    AsyncImage(model = remember(bitmap) {
                             ImageRequest.Builder(imgContext)
                                 .data(bitmap)
                                 .crossfade(true)

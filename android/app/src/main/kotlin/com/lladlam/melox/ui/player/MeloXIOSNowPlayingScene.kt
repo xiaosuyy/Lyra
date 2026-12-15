@@ -1,5 +1,7 @@
 package com.lladlam.melox.ui.player
 
+import com.lladlam.melox.ui.meloXUserMessage
+
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.AnimatedVisibilityScope
@@ -125,6 +127,9 @@ import com.lladlam.melox.core.music.model.MusicSource
 import com.lladlam.melox.core.music.model.MusicTrack
 import com.lladlam.melox.core.music.model.ProviderTrackMetadata
 import com.lladlam.melox.core.music.model.TrackAvailability
+import com.lladlam.melox.core.music.provider.FavoriteCapability
+import com.lladlam.melox.core.music.provider.FavoriteStateCapability
+import com.lladlam.melox.core.music.provider.MeloXMusicProviders
 import com.lladlam.melox.core.music.provider.MeloXUnifiedFavorites
 import com.lladlam.melox.core.network.NeteaseMusicOperationsClient
 import com.lladlam.melox.core.network.NeteaseSearchClient
@@ -2133,6 +2138,7 @@ private fun rememberTrackFavorite(state: MeloXPlaybackUiState): MeloXTrackFavori
     //   放在 State 里以便 LaunchedEffect（拉取服务器真值）也能读，用于「查询期间用户
     //   已 tap 过就不再覆盖」这一判断。
     val seqState = remember { mutableIntStateOf(0) }
+    val favoriteBusyState = remember(mediaId) { mutableStateOf(false) }
 
     // ★ 同步任务句柄：连点时取消上一次「待发的网络请求」，等用户停手后再发最终状态。
     //   既保证 UI 每一次点击都立即响应，又避免对限流接口狂轰（见下方 toggle 防抖）。
@@ -2145,7 +2151,20 @@ private fun rememberTrackFavorite(state: MeloXPlaybackUiState): MeloXTrackFavori
             likedState.value = track?.let { MeloXUnifiedFavorites.contains(app, it) }
             return@LaunchedEffect
         }
-        val id = identity?.takeIf { it.sourceId.builtIn == MusicSource.Netease }
+        val neteaseIdentity = identity?.takeIf { it.sourceId.builtIn == MusicSource.Netease }
+        if (identity != null && neteaseIdentity == null) {
+            // Unified off, non-NetEase: platform state when the provider can
+            // report it, otherwise the local-favorites fallback state.
+            val provider = MeloXMusicProviders.create(app)[identity.sourceId]
+            val stateCapability = provider as? FavoriteStateCapability
+            likedState.value = if (stateCapability != null && track != null) {
+                runCatching { stateCapability.isFavorite(track) }.getOrNull()
+            } else {
+                track?.let { MeloXUnifiedFavorites.contains(app, it) }
+            }
+            return@LaunchedEffect
+        }
+        val id = neteaseIdentity
             ?.value?.toLongOrNull()
             ?: mediaId?.toLongOrNull()
             ?: return@LaunchedEffect
@@ -2165,21 +2184,71 @@ private fun rememberTrackFavorite(state: MeloXPlaybackUiState): MeloXTrackFavori
     val toggle = remember(mediaId, track, unifiedFavoritesEnabled, scope) {
         {
             if (unifiedFavoritesEnabled) {
-                // Local unified playlist + the owning provider must both change;
-                // writing only locally let the next library refresh restore the
-                // server value and visually drop the favorite.
-                val desired = likedState.value != true
-                track?.let { likedState.value = MeloXUnifiedFavorites.toggle(app, it) }
-                val neteaseId = identity?.takeIf { it.sourceId.builtIn == MusicSource.Netease }
-                    ?.value?.toLongOrNull()
-                    ?: mediaId?.toLongOrNull()
-                if (neteaseId != null) {
-                    scope.launch {
-                        runCatching {
-                            com.lladlam.melox.core.network.NeteaseMusicOperationsClient(
-                                cookieProvider = { NeteaseSessionStore.readCookie(app) },
-                            ).setSongLiked(neteaseId, desired)
+                // Single facade: local write + persistent NetEase mirror
+                // outbox. Desired state comes from the toggle result, never a
+                // stale UI snapshot, and a pending mirror is surfaced instead
+                // of silently diverging.
+                val currentTrack = track ?: return@remember
+                val pendingBefore = MeloXUnifiedFavorites.pendingMirrorEntries(app)
+                    .map { it.songId to it.liked }.toSet()
+                likedState.value = MeloXUnifiedFavorites.toggle(app, currentTrack)
+                scope.launch {
+                    MeloXUnifiedFavorites.flushMirrorOutbox(app)
+                    val mirrorPending = MeloXUnifiedFavorites.pendingMirrorEntries(app)
+                        .any { (it.songId to it.liked) !in pendingBefore }
+                    if (mirrorPending) {
+                        MeloXPlaybackNotice.show(
+                            context,
+                            if (likedState.value == true) {
+                                "已收藏，同步到网易云待重试"
+                            } else {
+                                "已取消收藏，同步到网易云待重试"
+                            },
+                        )
+                    }
+                }
+                return@remember
+            }
+            // Unified off + non-NetEase: platform capability when present,
+            // otherwise an explicit local-favorites fallback. The button must
+            // never be dead just because the source is not NetEase.
+            if (identity != null && identity.sourceId.builtIn != MusicSource.Netease) {
+                val currentTrack = track ?: return@remember
+                if (favoriteBusyState.value) return@remember
+                val provider = MeloXMusicProviders.create(app)[identity.sourceId]
+                val capability = provider as? FavoriteCapability
+                if (capability == null) {
+                    likedState.value = MeloXUnifiedFavorites.toggle(app, currentTrack)
+                    MeloXPlaybackNotice.show(
+                        context,
+                        if (likedState.value == true) {
+                            "已收藏到本地「我喜欢」"
+                        } else {
+                            "已取消本地收藏"
+                        },
+                    )
+                    return@remember
+                }
+                favoriteBusyState.value = true
+                scope.launch {
+                    try {
+                        val current = if (capability is FavoriteStateCapability) {
+                            capability.isFavorite(currentTrack)
+                        } else {
+                            likedState.value
                         }
+                        val desired = current != true
+                        capability.setFavorite(currentTrack, desired)
+                        likedState.value = desired
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Exception) {
+                        MeloXPlaybackNotice.show(
+                            context,
+                            failure.meloXUserMessage("收藏失败，请稍后重试"),
+                        )
+                    } finally {
+                        favoriteBusyState.value = false
                     }
                 }
                 return@remember
@@ -2215,7 +2284,7 @@ private fun rememberTrackFavorite(state: MeloXPlaybackUiState): MeloXTrackFavori
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Throwable) {
-                        val msg = e.message ?: ""
+                        val msg = e.meloXUserMessage("")
                         // 网易云限流提示词特征：「操作频繁」/「稍候」/「稍后」。
                         val rateLimited = msg.contains("操作频繁", ignoreCase = true)
                             || msg.contains("稍候") || msg.contains("稍后")

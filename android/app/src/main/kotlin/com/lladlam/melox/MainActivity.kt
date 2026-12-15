@@ -19,6 +19,16 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.SideEffect
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import com.lladlam.melox.ui.theme.MeloXBrandLogo
@@ -37,6 +47,11 @@ import com.lladlam.melox.ui.player.MeloXListenTogetherInviteActivity
 import com.lladlam.melox.ui.player.MeloXFloatingLyricsPip
 import com.lladlam.melox.ui.player.MeloXFloatingLyricsPipScreen
 import com.lladlam.melox.ui.MeloXApp
+import com.lladlam.melox.ui.MeloXDialogArbiter
+import com.lladlam.melox.ui.glass.MeloXGlassButton
+import com.lladlam.melox.ui.glass.MeloXGlassButtonStyle
+import com.lladlam.melox.ui.glass.MeloXGlassDialog
+import com.lladlam.melox.ui.glass.MeloXGlassConfirmDialog
 import com.lladlam.melox.ui.layout.MeloXDetailPageOwner
 import com.lladlam.melox.ui.layout.MeloXDetailPaneState
 import com.lladlam.melox.ui.settings.MeloXSettingsPreferences
@@ -52,8 +67,14 @@ class MainActivity : ComponentActivity(), MeloXDetailPageOwner {
     private var openNowPlayingRequest by mutableIntStateOf(0)
     private var openRecognitionRequest by mutableIntStateOf(0)
     private var clipboardLinkRequest by mutableStateOf<String?>(null)
+    private var pendingTogetherInvite by mutableStateOf<Pair<String, String>?>(null)
+    private var clipboardNoticePending by mutableStateOf(false)
     private var playbackConnectionEnabled by mutableStateOf(false)
     private var lastClipboardText: String? = null
+    // SHA-256 of the clipboard text behind pendingTogetherInvite, recorded
+    // as handled once the user joins/ignores so the same invite is not
+    // re-shown on every foreground / process restart.
+    private var pendingTogetherClipboardHash: String? = null
     private val firstDraw = CompletableDeferred<Unit>()
     private var clipboardScanJob: Job? = null
     private val pipModeState = mutableStateOf(false)
@@ -67,6 +88,11 @@ class MainActivity : ComponentActivity(), MeloXDetailPageOwner {
             moveTaskToBack(true)
             return true
         }
+        // Explicit PiP request wins over the overlay window: never stack both.
+        stopService(
+            Intent(this, com.lladlam.melox.platform.floating.MeloXFloatingLyricsService::class.java),
+        )
+        MeloXFloatingLyricsPip.reportPlaying(service.isPlaybackActive())
         return runCatching {
             enterPictureInPictureMode(
                 MeloXFloatingLyricsPip.params(this, service.isPlaybackActive()),
@@ -76,12 +102,16 @@ class MainActivity : ComponentActivity(), MeloXDetailPageOwner {
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
+        // Overlay and PiP are mutually exclusive presentations of floating
+        // lyrics. Only auto-enter PiP when PiP mode is selected; in overlay
+        // mode the overlay service alone shows lyrics outside the app.
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-            MeloXSettingsRuntime.floatingLyricsEnabled && !isInPictureInPictureMode
+            MeloXSettingsRuntime.floatingLyricsEnabled && !isInPictureInPictureMode &&
+            MeloXFloatingLyricsPip.pipModeSelected(this)
         ) {
             runCatching {
                 enterPictureInPictureMode(
-                    MeloXFloatingLyricsPip.params(this, false),
+                    MeloXFloatingLyricsPip.params(this, MeloXFloatingLyricsPip.lastKnownPlaying),
                 )
             }
         }
@@ -105,6 +135,14 @@ class MainActivity : ComponentActivity(), MeloXDetailPageOwner {
         MeloXSettingsPreferences.initializeCritical(this)
         completeAfterFirstDraw()
         MeloXFloatingLyricsPip.install(floatingLyricsPipHandler)
+        // Keep PiP remote actions (play/pause icon) in sync with playback.
+        MeloXFloatingLyricsPip.onPlayingChanged = { isPlaying ->
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && isInPictureInPictureMode) {
+                runCatching {
+                    setPictureInPictureParams(MeloXFloatingLyricsPip.params(this, isPlaying))
+                }
+            }
+        }
 
         setContent {
             MeloXTheme {
@@ -140,6 +178,143 @@ class MainActivity : ComponentActivity(), MeloXDetailPageOwner {
                             onClipboardLinkConsumed = { clipboardLinkRequest = null },
                             playbackConnectionEnabled = playbackConnectionEnabled,
                          )
+                        }
+                    }
+                    // One-time legal consent (privacy policy + disclaimer),
+                    // restored: shown until the current legal version is
+                    // accepted; declining exits the app.
+                    var legalConsentGiven by remember {
+                        mutableStateOf(
+                            MeloXSettingsPreferences.string(
+                                this@MainActivity, "legal_consent_version", "",
+                            ) == com.lladlam.melox.ui.legal.MELOX_LEGAL_VERSION,
+                        )
+                    }
+                    // Dialog arbiter: legal consent is top priority and
+                    // gates every other app-root dialog; the together
+                    // invite queues behind forced update / account change
+                    // / LAN (published by MeloXApp). See MeloXDialogArbiter.
+                    SideEffect {
+                        MeloXDialogArbiter.setPending(
+                            MeloXDialogArbiter.Slot.Legal,
+                            !legalConsentGiven && !pipModeState.value,
+                        )
+                        MeloXDialogArbiter.setPending(
+                            MeloXDialogArbiter.Slot.ClipboardTogether,
+                            pendingTogetherInvite != null,
+                        )
+                    }
+                    // Legal consent waits for the splash to finish instead
+                    // of covering it; it remains top priority while waiting.
+                    run {
+                        com.lladlam.melox.ui.legal.MeloXFirstLaunchLegalConsent(
+                            visible = !legalConsentGiven && !pipModeState.value && !splashVisible,
+                            onAgree = {
+                                MeloXSettingsPreferences.setString(
+                                    this@MainActivity,
+                                    "legal_consent_version",
+                                    com.lladlam.melox.ui.legal.MELOX_LEGAL_VERSION,
+                                )
+                                legalConsentGiven = true
+                            },
+                            onDecline = {
+                                // Declining must also stop background
+                                // playback/floating services, not just
+                                // close the activity.
+                                runCatching {
+                                    stopService(
+                                        Intent(
+                                            this@MainActivity,
+                                            com.lladlam.melox.playback.MeloXPlaybackService::class.java,
+                                        ),
+                                    )
+                                }
+                                runCatching {
+                                    stopService(
+                                        Intent(
+                                            this@MainActivity,
+                                            com.lladlam.melox.platform.floating.MeloXFloatingLyricsService::class.java,
+                                        ),
+                                    )
+                                }
+                                finish()
+                            },
+                            onOpenProject = {
+                                runCatching {
+                                    startActivity(
+                                        Intent(
+                                            Intent.ACTION_VIEW,
+                                            android.net.Uri.parse(
+                                                "https://github.com/xiaosuyy/Lyra",
+                                            ),
+                                        ),
+                                    )
+                                }
+                            },
+                        )
+                    }
+                    // Clipboard together-invite always needs confirmation
+                    // (this is the single confirmation: the invite activity
+                    // joins directly, it does not ask again); the first
+                    // clipboard detection also explains the feature. Queued
+                    // behind legal / forced update / account change / LAN
+                    // by the dialog arbiter, and held until splash ends.
+                    val togetherInviteTop = pendingTogetherInvite != null &&
+                        legalConsentGiven && !splashVisible &&
+                        !MeloXDialogArbiter.hasHigherPending(
+                            MeloXDialogArbiter.Slot.ClipboardTogether,
+                        )
+                    if (togetherInviteTop) pendingTogetherInvite?.let { (roomId, inviterId) ->
+                        fun dismissTogetherInvite() {
+                            pendingTogetherClipboardHash?.let { hash ->
+                                MeloXSettingsPreferences.setString(
+                                    this@MainActivity, "clipboard_together_handled_hash", hash,
+                                )
+                            }
+                            pendingTogetherInvite = null
+                            pendingTogetherClipboardHash = null
+                            clipboardNoticePending = false
+                        }
+                        MeloXGlassDialog(
+                            visible = true,
+                            onDismiss = { dismissTogetherInvite() },
+                        ) {
+                            Text(
+                                if (clipboardNoticePending) "剪贴板链接识别" else "一起听邀请",
+                                style = MaterialTheme.typography.titleLarge,
+                            )
+                            Text(
+                                (if (clipboardNoticePending) {
+                                    "Lyra 检测到剪贴板中的链接并可帮你打开（可在设置中关闭「剪贴板链接」）。\n\n"
+                                } else "") +
+                                    "检测到一起听邀请链接，是否加入该房间？",
+                                modifier = Modifier.padding(top = 8.dp),
+                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.64f),
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .align(Alignment.CenterHorizontally)
+                                    .padding(top = 18.dp),
+                                horizontalArrangement = Arrangement.Center,
+                            ) {
+                                MeloXGlassButton(
+                                    onClick = { dismissTogetherInvite() },
+                                    modifier = Modifier.widthIn(min = 96.dp),
+                                    style = MeloXGlassButtonStyle.Plain,
+                                ) { Text("忽略", maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                                Spacer(Modifier.width(10.dp))
+                                MeloXGlassButton(
+                                    onClick = {
+                                        dismissTogetherInvite()
+                                        MeloXListenTogetherInviteActivity.launch(
+                                            this@MainActivity, roomId, inviterId,
+                                            alreadyConfirmed = true,
+                                        )
+                                    },
+                                    modifier = Modifier.widthIn(min = 96.dp),
+                                    style = MeloXGlassButtonStyle.BorderedProminent,
+                                ) { Text("加入", maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                            }
                         }
                     }
                     if (splashAlpha > 0f) {
@@ -245,6 +420,11 @@ class MainActivity : ComponentActivity(), MeloXDetailPageOwner {
         lifecycleScope.launch {
             firstDraw.await()
             delay(1200L)
+            // No sync before legal consent is accepted.
+            if (MeloXSettingsPreferences.string(
+                    applicationContext, "legal_consent_version", "",
+                ) != com.lladlam.melox.ui.legal.MELOX_LEGAL_VERSION
+            ) return@launch
             runCatching { com.lladlam.melox.core.sync.webdav.WebDavSyncManager.get(applicationContext).maybeAutoSync() }
                 .onFailure { android.util.Log.w("MeloXStartup", "Skipping WebDAV auto sync", it) }
         }
@@ -254,18 +434,49 @@ class MainActivity : ComponentActivity(), MeloXDetailPageOwner {
             firstDraw.await()
             delay(100L)
             if (!com.lladlam.melox.ui.settings.MeloXSettingsRuntime.clipboardLinksEnabled) return@launch
+            // No clipboard reading before legal consent is accepted.
+            if (MeloXSettingsPreferences.string(
+                    applicationContext, "legal_consent_version", "",
+                ) != com.lladlam.melox.ui.legal.MELOX_LEGAL_VERSION
+            ) return@launch
             val manager = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             val text = manager.primaryClip?.getItemAt(0)?.text?.toString()?.trim().orEmpty()
             if (text.isNotBlank() && text != lastClipboardText) {
                 lastClipboardText = text
                 val together = parseNeteaseListenTogetherInvitation(text)
                 if (together != null) {
-                    MeloXListenTogetherInviteActivity.launch(
-                        this@MainActivity,
-                        together.roomId,
-                        together.inviterId,
-                    )
+                    val hash = clipboardTextHash(text)
+                    // Same invite already joined/ignored (possibly in a
+                    // previous process): never re-show it.
+                    if (hash == MeloXSettingsPreferences.string(
+                            applicationContext, "clipboard_together_handled_hash", "",
+                        )
+                    ) return@launch
+                    pendingTogetherClipboardHash = hash
+                }
+                if (together != null) {
+                    // Never auto-join from the clipboard: confirm first, and
+                    // explain the feature the first time it triggers.
+                    if (!MeloXSettingsPreferences.boolean(
+                            applicationContext, "clipboard_notice_shown", false,
+                        )
+                    ) {
+                        MeloXSettingsPreferences.setBoolean(
+                            applicationContext, "clipboard_notice_shown", true,
+                        )
+                        clipboardNoticePending = true
+                    }
+                    pendingTogetherInvite = together.roomId to together.inviterId
                     return@launch
+                }
+                if (!MeloXSettingsPreferences.boolean(
+                        applicationContext, "clipboard_notice_shown", false,
+                    )
+                ) {
+                    MeloXSettingsPreferences.setBoolean(
+                        applicationContext, "clipboard_notice_shown", true,
+                    )
+                    clipboardNoticePending = true
                 }
                 clipboardLinkRequest = text
             }
@@ -277,6 +488,7 @@ class MainActivity : ComponentActivity(), MeloXDetailPageOwner {
     }
 
     override fun onDestroy() {
+        MeloXFloatingLyricsPip.onPlayingChanged = null
         MeloXFloatingLyricsPip.uninstall(floatingLyricsPipHandler)
         super.onDestroy()
     }
@@ -303,6 +515,11 @@ class MainActivity : ComponentActivity(), MeloXDetailPageOwner {
             ACTION_OPEN_RECOGNITION -> openRecognitionRequest += 1
         }
     }
+
+    private fun clipboardTextHash(text: String): String =
+        java.security.MessageDigest.getInstance("SHA-256")
+            .digest(text.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
 
     companion object {
         const val ACTION_OPEN_NOW_PLAYING =

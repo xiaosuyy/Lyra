@@ -24,6 +24,8 @@ object PlaybackTrackIdentity {
     const val ArtworkExtra = "melox.track.artwork"
     const val IsFavoriteExtra = "melox.track.is_favorite"
     const val TrackJsonExtra = "melox.track.standard_json"
+    const val ClipStartMsExtra = "melox.track.clip_start_ms"
+    const val ClipEndMsExtra = "melox.track.clip_end_ms"
 
     internal fun restoredTrack(item: MediaItem): com.lladlam.melox.core.music.model.MusicTrack? {
         val identity = fromMediaItem(item) ?: return null

@@ -25,12 +25,13 @@ class MeloXCliReceiver : BroadcastReceiver() {
                 intent.extras?.keySet()?.forEach { key ->
                     intent.extras?.get(key)?.let { value -> args.put(key, value) }
                 }
-                withTimeout(8_000) {
+                withTimeout(MeloCliCommands.COMMAND_TIMEOUT_MS) {
                     MeloCliCommands.execute(app, intent.getStringExtra("command") ?: "status", args)
                 }.put("ok", true)
             } catch (error: Exception) {
+                // Never return raw exception text (internal paths/class names).
                 JSONObject().put("ok", false)
-                    .put("error", error.message ?: error.javaClass.simpleName)
+                    .put("error", MeloCliCommands.sanitizedErrorMessage(error))
             }
             try {
                 pending.resultCode = if (reply.optBoolean("ok")) 0 else 1

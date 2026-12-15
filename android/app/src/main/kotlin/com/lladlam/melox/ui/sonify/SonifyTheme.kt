@@ -28,8 +28,8 @@ import com.lladlam.melox.ui.theme.isMeloXDarkTheme
 import kotlin.math.sqrt
 
 // Sonify palette.
-val SonifyPrimary = Color(0xFFF54047)
-val SonifyPrimaryDark = Color(0xFFE64366)
+val SonifyPrimary = com.lladlam.melox.ui.glass.MeloXBrandRed
+val SonifyPrimaryDark = com.lladlam.melox.ui.glass.MeloXBrandRed
 val SonifyHeadline = Color(0xFF88878E)
 val SonifyHeadlineDark = Color(0xFF8E8D93)
 val SonifyBackground = Color.White

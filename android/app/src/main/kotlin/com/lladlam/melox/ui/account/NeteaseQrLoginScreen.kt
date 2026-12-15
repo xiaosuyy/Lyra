@@ -1,5 +1,7 @@
 package com.lladlam.melox.ui.account
 
+import com.lladlam.melox.ui.meloXUserMessage
+
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.ContentValues
@@ -41,7 +43,7 @@ import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.CircularProgressIndicator
+import com.lladlam.melox.ui.glass.MeloXLoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -79,12 +81,10 @@ import com.lladlam.melox.R
 import com.lladlam.melox.core.account.NeteaseSessionStore
 import com.lladlam.melox.core.music.provider.PlaybackAccountSlot
 import com.lladlam.melox.core.network.NeteaseQrDiag
-import com.lladlam.melox.ui.glass.MeloXGlassIconButton
 import com.lladlam.melox.ui.glass.MeloXSymbol
 import com.lladlam.melox.ui.glass.MeloXSymbolIcon
 import com.lladlam.melox.ui.glass.MeloXShapes
 import com.lladlam.melox.ui.glass.MeloXTypography
-import com.lladlam.melox.ui.glass.MeloXIosTopBar
 import com.lladlam.melox.ui.legal.MeloXLegalLinks
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -260,7 +260,10 @@ fun NeteaseQrLoginScreen(
             )
             verifying = false
             verified.fold(
-                onSuccess = {
+                onSuccess = { profile ->
+                    if (targetSlot == PlaybackAccountSlot.Main) {
+                        noteNeteaseMainLogin(context, profile.userId)
+                    }
                     if (targetSlot == PlaybackAccountSlot.Playback) {
                         NeteaseSessionStore.writePlaybackCookie(context, cookie)
                     }
@@ -345,7 +348,7 @@ fun NeteaseQrLoginScreen(
             val created = NeteaseQrSession(key, content)
             qrSession = created
             qrBitmap = runCatchingQr { createNeteaseQrBitmap(content, QR_PIXELS) }
-                .onFailure { failure -> error = failure.message ?: loadingText }
+                .onFailure { failure -> error = failure.meloXUserMessage(loadingText) }
                 .getOrNull()
             stateText = waitingText
             NeteaseQrDiag.log("qrParsed", "key=${key.take(8)}…")
@@ -429,7 +432,10 @@ fun NeteaseQrLoginScreen(
                         verifying = false
                         // 授权成功与校验失败都要终止整个轮询：前者离场，后者留给用户手动刷新。
                         val finished = verified.fold(
-                            onSuccess = {
+                            onSuccess = { profile ->
+                                if (targetSlot == PlaybackAccountSlot.Main) {
+                                    noteNeteaseMainLogin(context, profile.userId)
+                                }
                                 if (targetSlot == PlaybackAccountSlot.Playback) {
                                     NeteaseSessionStore.writePlaybackCookie(context, cookie)
                                 }
@@ -489,21 +495,10 @@ fun NeteaseQrLoginScreen(
                 .background(MaterialTheme.colorScheme.background)
                 .statusBarsPadding(),
         ) {
-            MeloXIosTopBar(
+            // Shared login header (17sp): QR code stays the page's focus.
+            MeloXLoginHeader(
                 title = stringResource(R.string.account_netease_qr_title),
-                contentPadding = PaddingValues(horizontal = 10.dp),
-                // 34sp 的大标题在这页太抢戏（标题本身也偏长会挤到返回键），
-                // 降到 22sp：与返回键同一视觉层级，二维码才是这页的主角。
-                titleStyle = MeloXTypography.title2,
-                navigation = {
-                    // 与全站返回键统一：液态玻璃圆钮（艺人详情 / 置顶页同款），
-                    // 不再自己排 44dp 靶 + 28dp 图标。
-                    MeloXGlassIconButton(
-                        symbol = MeloXSymbol.ChevronLeft,
-                        onClick = onDismiss,
-                        contentDescription = stringResource(R.string.player_back),
-                    )
-                },
+                onBack = onDismiss,
             )
 
             // 与 QQ 音乐登录页同一套骨架：外层 Box 吃掉剩余高度，内容列可滚动并居中，
@@ -532,7 +527,7 @@ fun NeteaseQrLoginScreen(
                                 .background(MaterialTheme.colorScheme.surfaceVariant),
                             contentAlignment = Alignment.Center,
                         ) {
-                            CircularProgressIndicator(color = NETEASE_ACCENT)
+                            MeloXLoadingIndicator(color = NETEASE_ACCENT)
                         }
                     } else {
                         // 二维码本体正方形，宽度撑满可用宽度 ⇒ 视觉上「铺满框」。
@@ -678,7 +673,7 @@ fun NeteaseQrLoginScreen(
                     .background(Color.Black.copy(alpha = 0.18f)),
                 contentAlignment = Alignment.Center,
             ) {
-                CircularProgressIndicator(color = NETEASE_ACCENT)
+                MeloXLoadingIndicator(color = NETEASE_ACCENT)
             }
         }
 

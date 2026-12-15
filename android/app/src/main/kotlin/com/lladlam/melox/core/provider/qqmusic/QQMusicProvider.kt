@@ -20,6 +20,7 @@ import com.lladlam.melox.core.music.model.PlaybackResolution
 import com.lladlam.melox.core.music.provider.AlbumCapability
 import com.lladlam.melox.core.music.provider.ArtistCapability
 import com.lladlam.melox.core.music.provider.CatalogSearchCapability
+import com.lladlam.melox.core.music.provider.DownloadCapability
 import com.lladlam.melox.core.music.provider.FavoriteCapability
 import com.lladlam.melox.core.music.provider.HomeFeedCapability
 import com.lladlam.melox.core.music.provider.LyricsCapability
@@ -42,6 +43,7 @@ class QQMusicProvider(
     CatalogSearchCapability,
     LyricsCapability,
     PlaybackCapability,
+    DownloadCapability,
     FavoriteCapability,
     HomeFeedCapability,
     UserLibraryCapability,
@@ -56,6 +58,7 @@ class QQMusicProvider(
     override val capabilities: Set<MusicCapability> = setOf(
         MusicCapability.Search,
         MusicCapability.Playback,
+        MusicCapability.Download,
         MusicCapability.Lyrics,
         MusicCapability.Library,
         MusicCapability.Playlists,
@@ -108,7 +111,7 @@ class QQMusicProvider(
         catalog.searchArtists(query, page, pageSize)
 
     override suspend fun lyrics(track: MusicTrack): LyricsDocument {
-        val rich = runCatching { richLyrics.lyrics(track) }
+        val rich = runCatching { richLyrics.lyrics(track) }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
             .onFailure {
                 android.util.Log.w("MeloXLyricsAuto", "QQ QRC unavailable mid=${track.id.value}: ${it.message}")
             }.getOrNull()
@@ -124,7 +127,7 @@ class QQMusicProvider(
         // field is empty. The ordinary lyric endpoint can still contain the
         // translation. Keep the QRC syllable timeline and only fill missing
         // annotations from the line-timed response.
-        val fallback = runCatching { api.lyrics(track) }.getOrNull() ?: return rich
+        val fallback = runCatching { api.lyrics(track) }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrNull() ?: return rich
         return mergeFallbackAnnotations(rich, fallback)
     }
 
@@ -152,6 +155,18 @@ class QQMusicProvider(
         quality: AudioQualityTier,
     ): PlaybackResolution = playback.resolve(track, quality)
 
+    /**
+     * Downloads resolve through this provider instance's session. The
+     * download store builds providers from the main registry, so this is the
+     * main account — matching the settings copy that the separate playback
+     * account "doesn't affect downloads". The playback registry's instance
+     * (playback-account session) is never used for downloads.
+     */
+    override suspend fun resolveDownload(
+        track: MusicTrack,
+        quality: AudioQualityTier,
+    ): PlaybackResolution = playback.resolve(track, quality)
+
     override suspend fun setFavorite(track: MusicTrack, favorite: Boolean) {
         favorites.setFavorite(track, favorite)
     }
@@ -174,7 +189,7 @@ class QQMusicProvider(
     override suspend fun aggregationTracks(page: Int, pageSize: Int): MusicPage<MusicTrack> {
         val playlists = api.userPlaylists(page = 1, pageSize = 20).items
         val tracks = playlists.flatMap { playlist ->
-            runCatching { this@QQMusicProvider.playlistDetail(playlist, page = 1, pageSize = pageSize).tracks }
+            runCatching { this@QQMusicProvider.playlistDetail(playlist, page = 1, pageSize = pageSize).tracks }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
                 .getOrDefault(emptyList())
         }.distinctBy { it.id.value }
         return MusicPage(tracks, page, pageSize, tracks.size.toLong())
@@ -215,9 +230,9 @@ class QQMusicProvider(
                     .minByOrNull { candidate -> kotlin.math.abs(candidate.timeMs - line.timeMs) }
                     ?.takeIf { candidate -> kotlin.math.abs(candidate.timeMs - line.timeMs) <= AnnotationToleranceMs }
                 line.copy(
-                    translation = line.translation
+                    translation = line.translation?.takeIf(String::isNotBlank)
                         ?: annotation?.translation?.takeIf(String::isNotBlank),
-                    romanization = line.romanization
+                    romanization = line.romanization?.takeIf(String::isNotBlank)
                         ?: annotation?.romanization?.takeIf(String::isNotBlank),
                     romanizationSyllables = line.romanizationSyllables.ifEmpty {
                         annotation?.romanizationSyllables.orEmpty()

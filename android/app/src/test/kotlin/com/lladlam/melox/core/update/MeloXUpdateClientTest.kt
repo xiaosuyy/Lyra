@@ -37,13 +37,13 @@ class MeloXUpdateClientTest {
 
     @Test
     fun supportedFormatsCompareAsTheSameVersion() {
-        listOf(
-            "android-0.4.4-Beta",
-            "0.4.4-Beta",
-            "0.4.4",
-            "android-0.4.4",
-        ).forEach { latest ->
+        // Same-core prerelease tags are not newer than the installed beta,
+        // but the plain release supersedes its own prerelease (semver).
+        listOf("android-0.4.4-Beta", "0.4.4-Beta").forEach { latest ->
             assertFalse("Expected $latest to match the installed version", client.isNewer(latest, "0.4.4-Beta"))
+        }
+        listOf("0.4.4", "android-0.4.4").forEach { latest ->
+            assertTrue("Expected $latest to supersede the installed beta", client.isNewer(latest, "0.4.4-Beta"))
         }
     }
 
@@ -65,14 +65,24 @@ class MeloXUpdateClientTest {
             ]""".trimIndent(),
         )
 
+        // Stable channel: the higher prerelease (and the draft) are
+        // filtered out, so the highest stable release wins.
         requireNotNull(release)
-        assertEquals("android-0.5.0-Beta", release.version)
-        assertEquals("MeloX.apk", release.apkName)
+        assertEquals("0.4.9", release.version)
+        assertEquals(null, release.apkName)
     }
 
     @Test
     fun releasesAcceptEverySupportedTagShape() {
-        listOf("android-0.5.0-Beta", "0.5.0-Beta", "0.5.0", "android-0.5.0").forEach { tag ->
+        // Stable tag shapes are accepted; prerelease shapes are filtered
+        // by the stable channel even when they are the only release.
+        listOf("android-0.5.0-Beta", "0.5.0-Beta").forEach { tag ->
+            val release = client.parseReleases(
+                """[{"tag_name":"$tag","draft":false,"html_url":"https://github.com/MeloX-Third/MeloX-Android/releases/tag/$tag","assets":[]}]""",
+            )
+            assertEquals(null, release)
+        }
+        listOf("0.5.0", "android-0.5.0").forEach { tag ->
             val release = client.parseReleases(
                 """[{"tag_name":"$tag","draft":false,"html_url":"https://github.com/MeloX-Third/MeloX-Android/releases/tag/$tag","assets":[]}]""",
             )
@@ -85,10 +95,12 @@ class MeloXUpdateClientTest {
     fun securitySuffixIsParsedByBaseVersionAndCanBeDetected() {
         // The suffix is accepted by VERSION_PATTERN and stripped for comparison.
         assertTrue(client.isNewer("0.7.4-security", "0.7.3"))
-        // A security rebuild of the same version is not a new version.
-        assertFalse(client.isNewer("0.7.3-security", "0.7.3"))
-        // The installed security build (0.7.4) must not update in a loop.
-        assertFalse(client.isNewer("0.7.4-security", "0.7.4"))
+        // A -security respin updates the plain build of the same version.
+        assertTrue(client.isNewer("0.7.3-security", "0.7.3"))
+        assertTrue(client.isNewer("0.7.4-security", "0.7.4"))
+        // But it never loops on itself, and plain never replaces it back.
+        assertFalse(client.isNewer("0.7.4-security", "0.7.4-security"))
+        assertFalse(client.isNewer("0.7.4", "0.7.4-security"))
     }
 
     @Test
@@ -118,5 +130,30 @@ class MeloXUpdateClientTest {
 
         assertEquals("0.5.0", release.version)
         assertEquals("MeloX.apk", release.apkName)
+    }
+
+    @Test
+    fun digestParsingIsTolerantButFailClosed() {
+        val hex = "a".repeat(64)
+        assertEquals(hex, client.normalizeDigest("sha256:$hex"))
+        assertEquals(hex, client.normalizeDigest("SHA-256=${hex.uppercase()}"))
+        assertEquals(hex, client.normalizeDigest(" $hex "))
+        assertEquals(null, client.normalizeDigest("sha512:$hex"))
+        assertEquals(null, client.normalizeDigest("not-a-digest"))
+    }
+
+    @Test
+    fun manifestPrereleaseIsFlaggedForStableChannelFilter() {
+        val release = client.parseManifest(
+            """{
+                "version":"0.6.0-beta.1",
+                "pageUrl":"https://github.com/MeloX-Third/MeloX-Android/releases/tag/0.6.0-beta.1",
+                "channel":"beta"
+            }""".trimIndent(),
+        )
+        assertTrue(release.prerelease)
+        assertTrue(client.isPrereleaseVersion("0.6.0-foo"))
+        assertFalse(client.isPrereleaseVersion("0.6.0-security"))
+        assertFalse(client.isPrereleaseVersion("android-0.6.0"))
     }
 }

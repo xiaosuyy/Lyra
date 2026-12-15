@@ -1,5 +1,6 @@
 package com.lladlam.melox.core.provider.kuwo
 
+import com.lladlam.melox.core.network.readBoundedBytes
 import java.io.IOException
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -47,6 +48,7 @@ internal class KuwoRequestClient(
         path: String = "",
         params: Map<String, String> = emptyMap(),
         headers: Map<String, String> = emptyMap(),
+        maxBytes: Int? = null,
     ): ByteArray {
         val url = buildUrl(baseUrl, path, params)
         val request = Request.Builder()
@@ -60,7 +62,11 @@ internal class KuwoRequestClient(
             if (!response.isSuccessful) {
                 throw IOException("酷我音乐请求失败：HTTP ${response.code}")
             }
-            return response.body.bytes()
+            return if (maxBytes != null) {
+                response.body.byteStream().use { it.readBoundedBytes(maxBytes) }
+            } else {
+                response.body.bytes()
+            }
         }
     }
 

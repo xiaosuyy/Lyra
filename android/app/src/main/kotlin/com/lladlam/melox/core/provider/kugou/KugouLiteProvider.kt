@@ -18,6 +18,7 @@ import com.lladlam.melox.core.music.model.PlaybackResolution
 import com.lladlam.melox.core.music.provider.AlbumCapability
 import com.lladlam.melox.core.music.provider.ArtistCapability
 import com.lladlam.melox.core.music.provider.CatalogSearchCapability
+import com.lladlam.melox.core.music.provider.DownloadCapability
 import com.lladlam.melox.core.music.provider.HomeFeedCapability
 import com.lladlam.melox.core.music.provider.LyricsCapability
 import com.lladlam.melox.core.music.provider.MusicCapability
@@ -52,6 +53,7 @@ class KugouLiteProvider(
     CatalogSearchCapability,
     LyricsCapability,
     PlaybackCapability,
+    DownloadCapability,
     HomeFeedCapability,
     UserLibraryCapability,
     PlaylistCapability,
@@ -64,6 +66,7 @@ class KugouLiteProvider(
     override val capabilities: Set<MusicCapability> = setOf(
         MusicCapability.Search,
         MusicCapability.Playback,
+        MusicCapability.Download,
         MusicCapability.Lyrics,
         MusicCapability.Library,
         MusicCapability.Playlists,
@@ -111,14 +114,20 @@ class KugouLiteProvider(
         quality: AudioQualityTier,
     ): PlaybackResolution = api.resolvePlayback(track, quality)
 
+    /** Same resolution as playback; Preview results are never downloaded as full audio. */
+    override suspend fun resolveDownload(
+        track: MusicTrack,
+        quality: AudioQualityTier,
+    ): PlaybackResolution = api.resolvePlayback(track, quality)
+
     override suspend fun homeFeed(
         playlistLimit: Int,
         newSongLimit: Int,
         rankingLimit: Int,
     ): MusicHomeFeed {
-        val newSongs = runCatching { api.homeFeedNewSongs(newSongLimit) }.getOrDefault(emptyList())
-        val playlists = runCatching { api.recommendedPlaylists(playlistLimit) }.getOrDefault(emptyList())
-        val rankings = runCatching { api.rankings(rankingLimit) }.getOrDefault(emptyList())
+        val newSongs = runCatching { api.homeFeedNewSongs(newSongLimit) }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrDefault(emptyList())
+        val playlists = runCatching { api.recommendedPlaylists(playlistLimit) }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrDefault(emptyList())
+        val rankings = runCatching { api.rankings(rankingLimit) }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrDefault(emptyList())
         return MusicHomeFeed(
             recommendedPlaylists = playlists,
             newSongs = newSongs,

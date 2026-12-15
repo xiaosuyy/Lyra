@@ -22,12 +22,23 @@ internal object MeloXLanSession {
         private set
     var busy by mutableStateOf(false)
         private set
+    /** Detail of the last failed connect (legacy_required, locked, …). */
+    var lastConnectError by mutableStateOf<String?>(null)
+        private set
     private val operations = Mutex()
     @Volatile private var restartingCast = false
+    @Volatile private var tearingDown = false
 
     suspend fun connect(context: Context, target: MeloXLanDevice, pin: String?): MeloXLanConnectResult =
         operations.withLock {
-            val existing = connections.firstOrNull { it.device.deviceId == target.deviceId && it.isConnected }
+            val existing = connections.firstOrNull {
+                it.isConnected && (
+                    it.device.deviceId == target.deviceId ||
+                        (it.remoteDeviceId.isNotEmpty() &&
+                            (it.remoteDeviceId == target.deviceId ||
+                                it.remoteDeviceId == target.stableDeviceId))
+                    )
+            }
             if (existing != null) {
                 if (client !== existing && mode == MeloXLanOutputMode.Cast) client?.let { endOutput(it) }
                 client = existing
@@ -43,6 +54,9 @@ internal object MeloXLanSession {
                 created = MeloXLanRuntime.newClient(
                     context.applicationContext, target,
                     onEvent = { event ->
+                        if (event.optString("event") == "trust.issued") {
+                            created.handleTrustIssued(event)
+                        }
                         MeloXLanRuntime.onPeerEvent(created, event)
                         if (client === created && mode == MeloXLanOutputMode.Cast && !restartingCast &&
                             event.optString("event") == "cast.stopped") {
@@ -55,30 +69,61 @@ internal object MeloXLanSession {
                         }
                     },
                     onRequest = { request ->
-                        if (request.optString("action") == "control") {
-                            JSONObject().put("ok", MeloXLanRuntime.hostControl(
-                                request.optString("command"),
-                                request.optLong("positionMs", -1L).takeIf { it >= 0L },
-                            ))
-                        } else null
+                        // Together guest relay renewal (410/429): only an
+                        // established peer with audio relay gets a token.
+                        if (request.optString("action") == "together.relay.renew") {
+                            val fresh = MeloXLanRuntime.renewRelayForPeer(created)
+                            if (fresh != null) {
+                                JSONObject().put("ok", true).put("relay", fresh.toJson())
+                            } else {
+                                JSONObject().put("ok", false).put("error", "relay_renew_denied")
+                            }
+                        } else
+                        {
+                            // Guest command whitelist, enforced on this
+                            // device: a Together host may only drive
+                            // basic playback.
+                            val command = request.optString("command")
+                            if (request.optString("action") == "control" &&
+                                command in MELOX_LAN_GUEST_COMMANDS
+                            ) {
+                                JSONObject().put("ok", MeloXLanRuntime.hostControl(
+                                    command,
+                                    request.optLong("positionMs", -1L).takeIf { it >= 0L },
+                                ))
+                            } else null
+                        }
                     },
                     onDisconnected = {
-                        MeloXLanTogetherCoordinator.remove(created)
-                        connections.remove(created)
-                        if (client === created) {
-                            client = null
-                            device = null
-                            mode = MeloXLanOutputMode.Local
-                            if (MeloXLanRuntime.activeSessionClient() === created) MeloXLanRuntime.stopCastSender()
+                        if (!tearingDown && MeloXLanTogetherCoordinator.contains(created)) {
+                            // Together peer dropped: coordinator reconnects
+                            // with backoff and catches the peer up.
+                            MeloXLanTogetherCoordinator.peerDisconnected(created)
+                        } else {
+                            MeloXLanTogetherCoordinator.remove(created)
+                            connections.remove(created)
+                            if (client === created) {
+                                client = null
+                                device = null
+                                mode = MeloXLanOutputMode.Local
+                                if (MeloXLanRuntime.activeSessionClient() === created) MeloXLanRuntime.stopCastSender()
+                            }
                         }
                     },
                 )
                 val result = created.connect(pin)
+                lastConnectError = if (result == MeloXLanConnectResult.Connected) {
+                    null
+                } else {
+                    created.lastError ?: created.lastAuthFailureReason
+                }
                 if (result == MeloXLanConnectResult.Connected) {
                     if (mode == MeloXLanOutputMode.Cast) client?.let { endOutput(it) }
                     connections.add(created)
                     client = created
-                    device = target
+                    device = target.copy(
+                        stableDeviceId = created.remoteDeviceId.ifBlank { target.stableDeviceId },
+                    )
                     mode = MeloXLanOutputMode.Local
                 } else created.close()
                 result
@@ -167,7 +212,20 @@ internal object MeloXLanSession {
         }
     }
 
+    /** Coordinator gave up reconnecting: drop the dead connection. */
+    fun onPeerGone(connection: MeloXLanClient) {
+        connections.remove(connection)
+        if (client === connection) {
+            client = null
+            device = null
+            mode = MeloXLanOutputMode.Local
+            if (MeloXLanRuntime.activeSessionClient() === connection) MeloXLanRuntime.stopCastSender()
+        }
+        connection.close()
+    }
+
     fun disconnect() {
+        tearingDown = true
         client = null
         device = null
         mode = MeloXLanOutputMode.Local
@@ -175,5 +233,6 @@ internal object MeloXLanSession {
         MeloXLanRuntime.stopHostTogether()
         connections.toList().forEach { it.close() }
         connections.clear()
+        tearingDown = false
     }
 }

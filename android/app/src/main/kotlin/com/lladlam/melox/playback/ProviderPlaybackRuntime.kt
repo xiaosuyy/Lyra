@@ -7,7 +7,6 @@ import com.lladlam.melox.core.music.provider.MeloXMusicProviders
 import com.lladlam.melox.core.music.provider.PlaybackAccountStore
 import com.lladlam.melox.core.music.provider.MusicProviderRegistry
 import com.lladlam.melox.core.provider.applemusic.AppleMusicSessionStore
-import com.lladlam.melox.core.provider.kugou.KugouSessionStore
 import com.lladlam.melox.core.provider.qqmusic.QQMusicSessionStore
 import com.lladlam.melox.core.provider.bilibili.BilibiliSessionStore
 import com.lladlam.melox.core.provider.bilibili.BilibiliPlaybackAssociationStore
@@ -47,7 +46,7 @@ object ProviderPlaybackRuntime {
             MusicSource.Kugou -> PlaybackAccountStore.kugouSession(context).let { session ->
                 listOf(session.userId, session.token, session.vipToken, session.dfid).joinToString("|")
             }
-            MusicSource.KugouLite -> KugouSessionStore.readLite(context).let { session ->
+            MusicSource.KugouLite -> PlaybackAccountStore.kugouLiteSession(context).let { session ->
                 listOf(session.userId, session.token, session.vipToken, session.dfid, session.auth).joinToString("|")
             }
             MusicSource.AppleMusic -> AppleMusicSessionStore.read(context).let { session ->
@@ -62,7 +61,9 @@ object ProviderPlaybackRuntime {
                 listOf(session.accountId, session.expiresAtEpochMs).joinToString("|")
             }
             MusicSource.YouTubeMusic -> YouTubeSessionStore.authFingerprint(context)
-            MusicSource.Kuwo -> ""
+            MusicSource.Kuwo -> PlaybackAccountStore.kuwoSession(context).let { session ->
+                listOf(session.userId, session.token).joinToString("|")
+            }
             MusicSource.Jellyfin -> com.lladlam.melox.core.provider.jellyfin.JellyfinSessionStore.read(context).let { session ->
                 listOf(session.serverUrl, session.accessToken, session.userId).joinToString("|")
             }

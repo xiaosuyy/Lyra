@@ -4,6 +4,7 @@ import android.content.Context
 import com.lladlam.melox.core.account.NeteaseSessionStore
 import com.lladlam.melox.core.music.model.MusicSource
 import com.lladlam.melox.core.provider.applemusic.AppleMusicSessionStore
+import com.lladlam.melox.core.provider.applemusic.AppleMusicValidation
 import com.lladlam.melox.core.provider.kugou.KugouSessionStore
 import com.lladlam.melox.core.provider.kuwo.KuwoSessionStore
 import com.lladlam.melox.core.provider.qqmusic.QQMusicSessionStore
@@ -29,6 +30,8 @@ class ProviderAccountManager(
         val source: MusicSource,
         val loggedIn: Boolean,
         val accountId: String? = null,
+        /** Credentials saved but not yet validated (Apple Music tokens). */
+        val unverified: Boolean = false,
     )
 
     fun state(source: MusicSource): AccountState = when (source) {
@@ -77,10 +80,14 @@ class ProviderAccountManager(
 
         MusicSource.AppleMusic -> {
             val session = AppleMusicSessionStore.read(appContext)
+            // 仅保存 Token 不算登录：验证通过才 loggedIn，未验证单独标记，
+            // UI 引导重新验证而不是假装已登录后处处请求失败。
+            val verified = session.isConfigured && AppleMusicValidation.isVerified(appContext)
             AccountState(
                 source = source,
-                loggedIn = session.isConfigured,
+                loggedIn = verified,
                 accountId = session.storefront.uppercase(),
+                unverified = session.isConfigured && !verified,
             )
         }
         MusicSource.Bilibili -> BilibiliSessionStore.read(appContext).let { session ->
@@ -108,6 +115,14 @@ class ProviderAccountManager(
      * Kugou device identity deliberately survives logout.
      */
     fun logout(source: MusicSource) {
+        // Capture the playback account identity BEFORE clearing: resolved
+        // URLs recorded under it (LastPlayableSourceStore) must not be
+        // reused by the anonymous/next account after logout or switch
+        // (prepareAccountSwitch delegates here).
+        val playbackAccountKey = runCatching {
+            com.lladlam.melox.playback.ProviderPlaybackRuntime.initialize(appContext)
+            com.lladlam.melox.playback.ProviderPlaybackRuntime.authKey(source)
+        }.getOrNull()
         when (source) {
             MusicSource.Netease -> {
                 (neteaseSessionStore ?: NeteaseSessionStore(appContext)).clear()
@@ -117,7 +132,13 @@ class ProviderAccountManager(
             MusicSource.Kugou -> KugouSessionStore.clearLogin(appContext)
             MusicSource.KugouLite -> KugouSessionStore.clearLiteLogin(appContext)
             MusicSource.Kuwo -> KuwoSessionStore.clear(appContext)
-            MusicSource.AppleMusic -> AppleMusicSessionStore.clear(appContext)
+            MusicSource.AppleMusic -> {
+                AppleMusicSessionStore.clear(appContext)
+                AppleMusicValidation.markUnverified(appContext)
+                // MusicKit audio of the previous account must not keep
+                // playing after logout.
+                com.lladlam.melox.core.provider.applemusic.AppleMusicSdkBridge.onLogout()
+            }
             MusicSource.Bilibili -> BilibiliSessionStore.clear(appContext, clearWebCookies = true)
             MusicSource.Spotify -> {
                 SpotifySessionStore.clear(appContext)
@@ -134,6 +155,11 @@ class ProviderAccountManager(
             MusicSource.Jellyfin -> JellyfinSessionStore.clear(appContext)
             MusicSource.Local -> Unit
             MusicSource.Qishui -> QishuiSessionStore.clear(appContext)
+        }
+        // Drop every resolved URL recorded under the outgoing account.
+        runCatching {
+            com.lladlam.melox.playback.LastPlayableSourceStore
+                .clearAccount(playbackAccountKey)
         }
     }
 

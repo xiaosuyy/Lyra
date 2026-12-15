@@ -15,7 +15,9 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -157,7 +159,19 @@ fun YouTubeLoginScreen(
         if (canGoBack) view?.goBack() else complete(abandonIfMissing = true)
     }
 
-    Column(Modifier.fillMaxSize()) {
+    Column(
+        Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).statusBarsPadding(),
+    ) {
+        MeloXLoginHeader(
+            title = stringResource(R.string.account_login_service, "YouTube Music"),
+            // Chevron mirrors system back: walk Google's flow first.
+            onBack = {
+                val view = webView
+                val canGoBack = runCatching { view?.canGoBack() == true }.getOrDefault(false)
+                if (canGoBack) view?.goBack() else complete(abandonIfMissing = true)
+            },
+            onCancel = { complete(abandonIfMissing = true) },
+        )
         loginError?.let { message ->
             Text(message, Modifier.fillMaxWidth().padding(16.dp), color = MaterialTheme.colorScheme.error)
             MeloXGlassButton(

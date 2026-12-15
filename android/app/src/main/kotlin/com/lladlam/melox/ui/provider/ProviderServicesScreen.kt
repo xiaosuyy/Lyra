@@ -1,5 +1,9 @@
 package com.lladlam.melox.ui.provider
 
+import com.lladlam.melox.ui.meloXUserMessage
+
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+
 import android.Manifest
 import android.content.Context
 import android.content.Intent
@@ -8,6 +12,8 @@ import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,7 +31,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -35,6 +40,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
@@ -57,6 +63,9 @@ import com.lladlam.melox.core.provider.local.LocalMusicRepository
 import com.lladlam.melox.core.provider.local.LocalScanRoot
 import com.lladlam.melox.ui.MeloXBottomContentClearance
 import com.lladlam.melox.ui.account.KugouLoginScreen
+import com.lladlam.melox.ui.account.MeloXAccountSessionActions
+import com.lladlam.melox.ui.account.RetainedInvalidation
+import com.lladlam.melox.ui.account.SessionExpiry
 import com.lladlam.melox.ui.account.KuwoLoginScreen
 import com.lladlam.melox.ui.account.QQMusicLoginScreen
 import com.lladlam.melox.ui.account.AppleMusicLoginScreen
@@ -65,7 +74,12 @@ import com.lladlam.melox.ui.account.SpotifyLoginScreen
 import com.lladlam.melox.ui.account.YouTubeLoginScreen
 import com.lladlam.melox.ui.glass.MeloXGlassButton
 import com.lladlam.melox.ui.glass.MeloXGlassButtonStyle
+import com.lladlam.melox.ui.glass.MeloXDialogButtonTier
 import com.lladlam.melox.ui.glass.MeloXGlassDialog
+import com.lladlam.melox.ui.glass.MeloXGlassDialogScaffold
+import com.lladlam.melox.ui.glass.MeloXInlineMessage
+import com.lladlam.melox.ui.glass.MeloXInlineMessageText
+import com.lladlam.melox.ui.glass.rememberLastNonNull
 import com.lladlam.melox.ui.glass.MeloXGlassToggle
 import com.lladlam.melox.ui.glass.MeloXIosGroupedList
 import com.lladlam.melox.ui.glass.MeloXIosListRow
@@ -81,7 +95,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-private enum class ServicesAccountAction { Logout, Switch }
+private enum class ServicesAccountAction { Logout, LogoutAll, LogoutPlaybackOnly, Switch }
 
 @Composable
 fun ProviderServicesScreen(
@@ -92,7 +106,7 @@ fun ProviderServicesScreen(
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
-    val sourceRevision by MusicProviderSelectionStore.changes.collectAsState()
+    val sourceRevision by MusicProviderSelectionStore.changes.collectAsStateWithLifecycle()
     val selectedId = remember(sourceRevision) { MusicProviderSelectionStore.selectedSourceId(context) }
     val accountManager = remember(neteaseSession) {
         ProviderAccountManager(context, neteaseSessionStore = neteaseSession)
@@ -106,6 +120,8 @@ fun ProviderServicesScreen(
     var showSpotifyLogin by remember(currentSource) { mutableStateOf(false) }
     var showYouTubeLogin by remember(currentSource) { mutableStateOf(false) }
     var loginRevision by remember(currentSource) { mutableStateOf(0) }
+    // 退出/过期标记变化时账号区重组（retained 缓存失效信号）。
+    val retainedRevision = RetainedInvalidation.version
     var pendingAction by remember { mutableStateOf<Pair<MusicSource, ServicesAccountAction>?>(null) }
     var unifiedEnabled by remember { mutableStateOf(MusicProviderSelectionStore.unifiedEnabled(context)) }
     var unifiedSources by remember { mutableStateOf(MusicProviderSelectionStore.unifiedSources(context)) }
@@ -116,7 +132,11 @@ fun ProviderServicesScreen(
     var lxSources by remember { mutableStateOf(LxUserSourceStore.list(context)) }
     var showLxImportDialog by remember { mutableStateOf(false) }
     var lxImportUrl by remember { mutableStateOf("") }
-    var lxImportError by remember { mutableStateOf<String?>(null) }
+    var lxImportMessage by remember { mutableStateOf<MeloXInlineMessage?>(null) }
+    var lxImportBusy by remember { mutableStateOf(false) }
+    var pendingLxDelete by remember {
+        mutableStateOf<com.lladlam.melox.core.provider.lxuser.LxUserSourceRecord?>(null)
+    }
     var showJellyfinDialog by remember { mutableStateOf(false) }
     var jellyfinServerUrl by remember { mutableStateOf(JellyfinSessionStore.read(context).serverUrl) }
     var jellyfinUsername by remember { mutableStateOf(JellyfinSessionStore.read(context).userName) }
@@ -124,12 +144,15 @@ fun ProviderServicesScreen(
     var jellyfinError by remember { mutableStateOf<String?>(null) }
     var jellyfinBusy by remember { mutableStateOf(false) }
     var jellyfinTrustServer by remember { mutableStateOf(false) }
+    var jellyfinForceTranscode by remember {
+        mutableStateOf(com.lladlam.melox.core.provider.jellyfin.JellyfinPreferences.forceTranscode(context))
+    }
     val localRepository = remember(context) { LocalMusicRepository(context) }
     var localTrackCount by remember { mutableStateOf(0) }
     var localScanRoots by remember { mutableStateOf(emptyList<LocalScanRoot>()) }
     var localStateRevision by remember { mutableIntStateOf(0) }
     var localScanBusy by remember { mutableStateOf(false) }
-    var localScanMessage by remember { mutableStateOf<String?>(null) }
+    var localScanMessage by remember { mutableStateOf<MeloXInlineMessage?>(null) }
     val scope = rememberCoroutineScope()
     val localScanner = remember(context) { LocalMediaScanner(context, localRepository) }
     fun scanLocalMusic() {
@@ -140,10 +163,16 @@ fun ProviderServicesScreen(
             runCatching { localScanner.scanAll() }
                 .onSuccess { records ->
                     localTrackCount = records.size
-                    localScanMessage = context.getString(R.string.provider_scanned_count, records.size)
+                    localScanMessage = MeloXInlineMessage.success(
+                        context.getString(R.string.provider_scanned_count, records.size),
+                    )
                     localStateRevision++
                 }
-                .onFailure { localScanMessage = it.message ?: context.getString(R.string.provider_scan_failed) }
+                .onFailure {
+                    localScanMessage = MeloXInlineMessage.error(
+                        it.meloXUserMessage(context.getString(R.string.provider_scan_failed)),
+                    )
+                }
             localScanBusy = false
         }
     }
@@ -157,7 +186,9 @@ fun ProviderServicesScreen(
     val localPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
-        if (granted) scanLocalMusic() else localScanMessage = context.getString(R.string.provider_audio_permission)
+        if (granted) scanLocalMusic() else localScanMessage = MeloXInlineMessage.error(
+            context.getString(R.string.provider_audio_permission),
+        )
     }
     val localTreeLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocumentTree(),
@@ -166,7 +197,11 @@ fun ProviderServicesScreen(
         val saved = runCatching {
             val flags = persistableTreeFlags(context, uri)
             localRepository.addScanRoot(LocalScanRoot(uri.toString(), flags))
-        }.onFailure { localScanMessage = it.message ?: context.getString(R.string.provider_folder_auth_failed) }
+        }.onFailure {
+            localScanMessage = MeloXInlineMessage.error(
+                it.meloXUserMessage(context.getString(R.string.provider_folder_auth_failed)),
+            )
+        }
         if (saved.isSuccess) scanLocalMusic()
     }
     fun requestLocalScan() {
@@ -218,14 +253,23 @@ fun ProviderServicesScreen(
                 }.onSuccess {
                     imported++
                 }.onFailure {
-                    failures += context.getString(R.string.provider_file_import_failed, index + 1, it.message ?: context.getString(R.string.provider_import_generic_failed))
+                    failures += context.getString(R.string.provider_file_import_failed, index + 1, it.meloXUserMessage(context.getString(R.string.provider_import_generic_failed)))
                 }
             }
             lxSources = LxUserSourceStore.list(context)
-            lxImportError = when {
-                failures.isEmpty() -> context.getString(R.string.provider_imported_count, imported)
-                imported > 0 -> context.getString(R.string.provider_imported_partial, imported, failures.size, failures.joinToString("\n"))
-                else -> failures.joinToString("\n")
+            lxImportMessage = when {
+                failures.isEmpty() -> MeloXInlineMessage.success(
+                    context.getString(R.string.provider_imported_count, imported),
+                )
+                imported > 0 -> MeloXInlineMessage.error(
+                    context.getString(
+                        R.string.provider_imported_partial,
+                        imported,
+                        failures.size,
+                        failures.joinToString("\n"),
+                    ),
+                )
+                else -> MeloXInlineMessage.error(failures.joinToString("\n"))
             }
             showLxImportDialog = true
         }
@@ -289,7 +333,14 @@ fun ProviderServicesScreen(
         return
     }
 
-    val currentAccount = remember(loginRevision, currentSource) {
+    LaunchedEffect(loginRevision) {
+        if (loginRevision > 0 &&
+            accountManager.state(currentSource).loggedIn
+        ) {
+            SessionExpiry.clear(context, currentSource)
+        }
+    }
+    val currentAccount = remember(loginRevision, currentSource, retainedRevision) {
         accountManager.state(currentSource)
     }
     Column(
@@ -326,11 +377,11 @@ fun ProviderServicesScreen(
                         MeloXSymbolIcon(
                             MeloXSymbol.MusicNote,
                             Modifier.size(25.dp),
-                            if (source == selectedId.builtIn) MeloXSystemColors.Red else MaterialTheme.colorScheme.onSurface.copy(alpha = .70f),
+                            if (source == selectedId.builtIn) com.lladlam.melox.ui.glass.MeloXBrandRed else MaterialTheme.colorScheme.onSurface.copy(alpha = .70f),
                         )
                     },
                     trailing = if (source == selectedId.builtIn) {
-                        { MeloXSymbolIcon(MeloXSymbol.Check, Modifier.size(21.dp), MeloXSystemColors.Red) }
+                        { MeloXSymbolIcon(MeloXSymbol.Check, Modifier.size(21.dp), com.lladlam.melox.ui.glass.MeloXBrandRed) }
                     } else null,
                     onClick = { onSourceSelected(source) },
                     showTopSeparator = index > 0,
@@ -345,13 +396,22 @@ fun ProviderServicesScreen(
                 MeloXIosListRow(
                     title = currentSource.displayName,
                     subtitle = when {
+                        currentSource != MusicSource.Local &&
+                            remember(currentSource, retainedRevision, loginRevision) {
+                                SessionExpiry.isExpired(context, currentSource)
+                            } -> SessionExpiry.message(currentSource)
                         currentSource == MusicSource.Local -> stringResource(R.string.provider_local_no_login)
+                        currentAccount.unverified -> "Token 已保存但未验证，点按重新验证"
                         currentAccount.loggedIn && !currentAccount.accountId.isNullOrBlank() -> stringResource(R.string.provider_logged_in_id, currentAccount.accountId!!)
                     currentAccount.loggedIn -> stringResource(R.string.provider_logged_in)
                     else -> stringResource(R.string.provider_logged_out_tap)
                 },
-                leading = { MeloXSymbolIcon(MeloXSymbol.Person, Modifier.size(25.dp), MeloXSystemColors.Red) },
-                onClick = if (currentAccount.loggedIn) null else {
+                leading = { MeloXSymbolIcon(MeloXSymbol.Person, Modifier.size(25.dp), com.lladlam.melox.ui.glass.MeloXBrandRed) },
+                // Expired/unverified sessions stay clickable to re-login
+                // even though a stored credential makes loggedIn true.
+                onClick = if (currentAccount.loggedIn && !currentAccount.unverified &&
+                    !SessionExpiry.isExpired(context, currentSource)
+                ) null else {
                     {
                         when (currentSource) {
                             MusicSource.Netease -> onNeteaseLogin()
@@ -375,15 +435,29 @@ fun ProviderServicesScreen(
                 MeloXIosListRow(
                     title = stringResource(R.string.provider_switch_account),
                     subtitle = stringResource(R.string.provider_switch_relogin_subtitle),
-                    leading = { MeloXSymbolIcon(MeloXSymbol.Refresh, Modifier.size(24.dp), MeloXSystemColors.Red) },
+                    leading = { MeloXSymbolIcon(MeloXSymbol.Refresh, Modifier.size(24.dp), com.lladlam.melox.ui.glass.MeloXBrandRed) },
                     onClick = { pendingAction = currentSource to ServicesAccountAction.Switch },
                 )
                 MeloXIosListRow(
                     title = stringResource(R.string.provider_logout_title, currentSource.displayName),
                     subtitle = stringResource(R.string.provider_logout_this),
-                    leading = { MeloXSymbolIcon(MeloXSymbol.Xmark, Modifier.size(24.dp), MeloXSystemColors.Red) },
+                    leading = { MeloXSymbolIcon(MeloXSymbol.Xmark, Modifier.size(24.dp), com.lladlam.melox.ui.glass.MeloXBrandRed) },
                     onClick = { pendingAction = currentSource to ServicesAccountAction.Logout },
                 )
+                if (MeloXAccountSessionActions.hasPlaybackAccount(context, currentSource)) {
+                    MeloXIosListRow(
+                        title = "仅退出播放账号",
+                        subtitle = "主账号保持登录，只清除独立播放账号",
+                        leading = { MeloXSymbolIcon(MeloXSymbol.Xmark, Modifier.size(24.dp), com.lladlam.melox.ui.glass.MeloXBrandRed) },
+                        onClick = { pendingAction = currentSource to ServicesAccountAction.LogoutPlaybackOnly },
+                    )
+                    MeloXIosListRow(
+                        title = "全部退出（主账号 + 播放账号）",
+                        subtitle = "独立的播放账号也会一并退出，不再继续用于播放",
+                        leading = { MeloXSymbolIcon(MeloXSymbol.Xmark, Modifier.size(24.dp), com.lladlam.melox.ui.glass.MeloXBrandRed) },
+                        onClick = { pendingAction = currentSource to ServicesAccountAction.LogoutAll },
+                    )
+                }
             }
         }
 
@@ -398,22 +472,20 @@ fun ProviderServicesScreen(
                 MeloXIosListRow(
                     title = if (localScanBusy) stringResource(R.string.provider_scanning_local) else stringResource(R.string.provider_scan_device),
                     subtitle = stringResource(R.string.provider_scan_subtitle, localTrackCount),
-                    leading = { MeloXSymbolIcon(MeloXSymbol.Search, Modifier.size(24.dp), MeloXSystemColors.Red) },
+                    leading = { MeloXSymbolIcon(MeloXSymbol.Search, Modifier.size(24.dp), com.lladlam.melox.ui.glass.MeloXBrandRed) },
                     onClick = { requestLocalScan() },
                     showTopSeparator = false,
                 )
                 MeloXIosListRow(
                     title = stringResource(R.string.provider_add_folder),
-                    leading = { MeloXSymbolIcon(MeloXSymbol.Storage, Modifier.size(24.dp), MeloXSystemColors.Red) },
+                    leading = { MeloXSymbolIcon(MeloXSymbol.Storage, Modifier.size(24.dp), com.lladlam.melox.ui.glass.MeloXBrandRed) },
                     onClick = { localTreeLauncher.launch(null) },
                     showTopSeparator = true,
                 )
                 localScanMessage?.let { message ->
-                    MeloXIosListRow(
-                        title = message,
-                        leading = { Spacer(Modifier.width(25.dp)) },
-                        onClick = null,
-                        showTopSeparator = true,
+                    MeloXInlineMessageText(
+                        message,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
                     )
                 }
                 localScanRoots.forEach { root ->
@@ -441,14 +513,14 @@ fun ProviderServicesScreen(
             MeloXIosListRow(
                 title = "Jellyfin",
                 subtitle = if (accountManager.state(MusicSource.Jellyfin).loggedIn) stringResource(R.string.provider_jellyfin_connected) else stringResource(R.string.provider_jellyfin_connect_hint),
-                leading = { MeloXSymbolIcon(MeloXSymbol.Devices, Modifier.size(24.dp), MeloXSystemColors.Red) },
+                leading = { MeloXSymbolIcon(MeloXSymbol.Devices, Modifier.size(24.dp), com.lladlam.melox.ui.glass.MeloXBrandRed) },
                 onClick = { jellyfinError = null; showJellyfinDialog = true },
                 showTopSeparator = false,
             )
             MeloXIosListRow(
                 title = stringResource(R.string.provider_enable_third_party),
                 subtitle = stringResource(R.string.provider_third_party_consent_hint),
-                leading = { MeloXSymbolIcon(MeloXSymbol.Info, Modifier.size(24.dp), MeloXSystemColors.Red) },
+                leading = { MeloXSymbolIcon(MeloXSymbol.Info, Modifier.size(24.dp), com.lladlam.melox.ui.glass.MeloXBrandRed) },
                 trailing = {
                     MeloXGlassToggle(
                         checked = thirdPartySourcesEnabled,
@@ -497,8 +569,8 @@ fun ProviderServicesScreen(
                 MeloXIosListRow(
                     title = stringResource(R.string.provider_add_source),
                     subtitle = stringResource(R.string.provider_add_source_subtitle),
-                    leading = { MeloXSymbolIcon(MeloXSymbol.Plus, Modifier.size(24.dp), MeloXSystemColors.Red) },
-                    onClick = { showLxImportDialog = true; lxImportError = null },
+                    leading = { MeloXSymbolIcon(MeloXSymbol.Plus, Modifier.size(24.dp), com.lladlam.melox.ui.glass.MeloXBrandRed) },
+                    onClick = { showLxImportDialog = true; lxImportMessage = null },
                     showTopSeparator = false,
                 )
                 lxSources.forEach { source ->
@@ -511,10 +583,7 @@ fun ProviderServicesScreen(
                         ).joinToString(" · "),
                         detail = stringResource(R.string.provider_delete),
                         leading = { Spacer(Modifier.width(25.dp)) },
-                        onClick = {
-                            LxUserSourceStore.remove(context, source.id)
-                            lxSources = LxUserSourceStore.list(context)
-                        },
+                        onClick = { pendingLxDelete = source },
                     )
                 }
             }
@@ -526,7 +595,7 @@ fun ProviderServicesScreen(
             MeloXIosListRow(
                 title = stringResource(R.string.provider_unified_title),
                 subtitle = stringResource(R.string.provider_unified_subtitle),
-                leading = { MeloXSymbolIcon(MeloXSymbol.Apps, Modifier.size(24.dp), MeloXSystemColors.Red) },
+                leading = { MeloXSymbolIcon(MeloXSymbol.Apps, Modifier.size(24.dp), com.lladlam.melox.ui.glass.MeloXBrandRed) },
                 trailing = {
                     MeloXGlassToggle(
                         checked = unifiedEnabled,
@@ -558,20 +627,35 @@ fun ProviderServicesScreen(
         }
     }
 
-    pendingAction?.let { (source, action) ->
-        val isLogout = action == ServicesAccountAction.Logout
-        MeloXGlassDialog(visible = true, onDismiss = { pendingAction = null }) {
-            Text(if (isLogout) stringResource(R.string.provider_logout_confirm, source.displayName) else stringResource(R.string.provider_switch_confirm, source.displayName), style = MaterialTheme.typography.titleLarge)
-            Text(
-                if (isLogout) stringResource(R.string.provider_logout_short_body) else stringResource(R.string.provider_switch_short_body),
-                modifier = Modifier.padding(top = 8.dp),
-                color = MaterialTheme.colorScheme.onSurface.copy(alpha = .62f),
-            )
-            Row(Modifier.fillMaxWidth().padding(top = 18.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                MeloXGlassButton(onClick = { pendingAction = null }, modifier = Modifier.weight(1f), style = MeloXGlassButtonStyle.Plain) { Text(stringResource(R.string.action_cancel)) }
-                MeloXGlassButton(
-                    onClick = {
-                        if (isLogout) accountManager.logout(source) else accountManager.prepareAccountSwitch(source)
+    val lastPendingAction = rememberLastNonNull(pendingAction)
+    MeloXGlassDialog(visible = pendingAction != null, onDismiss = { pendingAction = null }) {
+        lastPendingAction?.let { (source, action) ->
+        val isLogout = action != ServicesAccountAction.Switch
+        val isLogoutAll = action == ServicesAccountAction.LogoutAll
+        MeloXGlassDialogScaffold(
+            title = if (isLogout) stringResource(R.string.provider_logout_confirm, source.displayName) else stringResource(R.string.provider_switch_confirm, source.displayName),
+            body = if (isLogout) {
+                MeloXAccountSessionActions.logoutCopy(context, source) +
+                    if (isLogoutAll) "\n\n将同时退出主账号与播放账号。" else ""
+            } else stringResource(R.string.provider_switch_short_body),
+            cancelText = stringResource(R.string.action_cancel),
+            onCancel = { pendingAction = null },
+            confirmText = if (isLogoutAll) "全部退出" else if (isLogout) stringResource(R.string.provider_logout) else stringResource(R.string.provider_continue),
+            confirmTier = if (isLogout) MeloXDialogButtonTier.Destructive else MeloXDialogButtonTier.BorderedProminent,
+            onConfirm = {
+                        when (action) {
+                            ServicesAccountAction.Logout ->
+                                MeloXAccountSessionActions.logoutMain(context, source, neteaseSession)
+                            ServicesAccountAction.LogoutAll ->
+                                MeloXAccountSessionActions.logoutAll(context, source, neteaseSession)
+                            ServicesAccountAction.LogoutPlaybackOnly ->
+                                MeloXAccountSessionActions.logoutPlaybackOnly(context, source)
+                            ServicesAccountAction.Switch -> {
+                                accountManager.prepareAccountSwitch(source)
+                                SessionExpiry.clear(context, source)
+                                RetainedInvalidation.bump()
+                            }
+                        }
                         loginRevision++
                         pendingAction = null
                         if (!isLogout) {
@@ -595,15 +679,13 @@ fun ProviderServicesScreen(
                             }
                         }
                     },
-                    modifier = Modifier.weight(1f),
-                    style = if (isLogout) MeloXGlassButtonStyle.Destructive else MeloXGlassButtonStyle.BorderedProminent,
-                ) { Text(if (isLogout) stringResource(R.string.provider_logout) else stringResource(R.string.provider_continue)) }
-            }
+        )
         }
     }
 
-    if (showThirdPartySourceConsent) {
+    run {
         MeloXThirdPartyMusicSourceConsentDialog(
+            visible = showThirdPartySourceConsent,
             onReject = { showThirdPartySourceConsent = false },
             onAccept = {
                 ThirdPartyMusicSourceConsentStore.accept(context)
@@ -618,41 +700,10 @@ fun ProviderServicesScreen(
             onDismiss = { showThirdPartySourceAgreement = false },
         )
     }
-    if (showLxImportDialog) {
-        MeloXGlassDialog(visible = true, onDismiss = { showLxImportDialog = false }) {
-            Text(stringResource(R.string.provider_import_lx), style = MaterialTheme.typography.titleLarge)
-            Text(
-                stringResource(R.string.provider_import_lx_hint),
-                modifier = Modifier.padding(top = 8.dp),
-                color = MaterialTheme.colorScheme.onSurface.copy(alpha = .62f),
-                fontSize = 13.sp,
-                lineHeight = 19.sp,
-            )
-            MeloXGlassButton(
-                // Android file providers often label .js as application/javascript,
-                // octet-stream, or provide no MIME type at all.
-                onClick = { lxFileLauncher.launch(arrayOf("*/*")) },
-                modifier = Modifier.fillMaxWidth().padding(top = 14.dp),
-                style = MeloXGlassButtonStyle.BorderedProminent,
-            ) { Text(stringResource(R.string.provider_import_local)) }
-            MeloXGlassTextField(
-                value = lxImportUrl,
-                onValueChange = { lxImportUrl = it },
-                modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
-                placeholder = { Text("https://.../source.js") },
-                singleLine = true,
-            )
-            lxImportError?.let {
-                Text(it, modifier = Modifier.padding(top = 7.dp), color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
-            }
-            Row(Modifier.fillMaxWidth().padding(top = 14.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                MeloXGlassButton(
-                    onClick = { showLxImportDialog = false },
-                    modifier = Modifier.weight(1f),
-                    style = MeloXGlassButtonStyle.Plain,
-                ) { Text(stringResource(R.string.action_cancel)) }
-                MeloXGlassButton(
-                    onClick = {
+    fun importLxFromUrl() {
+                        if (lxImportBusy) return
+                        lxImportBusy = true
+                        lxImportMessage = null
                         val url = lxImportUrl.trim()
                         scope.launch {
                             runCatching {
@@ -681,46 +732,58 @@ fun ProviderServicesScreen(
                             }.onSuccess {
                                 lxSources = LxUserSourceStore.list(context)
                                 lxImportUrl = ""
+                                lxImportBusy = false
                                 showLxImportDialog = false
-                            }.onFailure { lxImportError = it.message ?: context.getString(R.string.provider_import_failed) }
+                            }.onFailure {
+                                lxImportBusy = false
+                                lxImportMessage = MeloXInlineMessage.error(
+                                    it.meloXUserMessage(context.getString(R.string.provider_import_failed)),
+                                )
+                            }
                         }
-                    },
-                    modifier = Modifier.weight(1f),
-                    style = MeloXGlassButtonStyle.BorderedProminent,
-                ) { Text(stringResource(R.string.provider_import)) }
+    }
+    MeloXGlassDialog(
+        visible = showLxImportDialog,
+        onDismiss = { if (!lxImportBusy) showLxImportDialog = false },
+        busy = lxImportBusy,
+    ) {
+        MeloXGlassDialogScaffold(
+            title = stringResource(R.string.provider_import_lx),
+            body = stringResource(R.string.provider_import_lx_hint),
+            cancelText = stringResource(R.string.action_cancel),
+            onCancel = { showLxImportDialog = false },
+            confirmText = if (lxImportBusy) "导入中…" else stringResource(R.string.provider_import),
+            busy = lxImportBusy,
+            onConfirm = { importLxFromUrl() },
+        ) {
+            MeloXGlassButton(
+                // Android file providers often label .js as application/javascript,
+                // octet-stream, or provide no MIME type at all.
+                onClick = { lxFileLauncher.launch(arrayOf("*/*")) },
+                enabled = !lxImportBusy,
+                modifier = Modifier.fillMaxWidth().padding(top = 14.dp),
+                style = MeloXGlassButtonStyle.BorderedProminent,
+            ) { Text(stringResource(R.string.provider_import_local)) }
+            MeloXGlassTextField(
+                value = lxImportUrl,
+                onValueChange = { lxImportUrl = it },
+                modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+                placeholder = { Text("https://.../source.js") },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { importLxFromUrl() }),
+            )
+            lxImportMessage?.let {
+                MeloXInlineMessageText(it, modifier = Modifier.padding(top = 7.dp), fontSizeSp = 12)
             }
         }
     }
-    if (showJellyfinDialog) {
-        MeloXGlassDialog(visible = true, onDismiss = { if (!jellyfinBusy) showJellyfinDialog = false }) {
-            Text(stringResource(R.string.provider_connect_jellyfin), style = MaterialTheme.typography.titleLarge)
-            Text(stringResource(R.string.provider_jellyfin_hint), modifier = Modifier.padding(top = 8.dp), color = MaterialTheme.colorScheme.onSurface.copy(alpha = .62f), fontSize = 13.sp, lineHeight = 19.sp)
-            MeloXGlassTextField(jellyfinServerUrl, { jellyfinServerUrl = it }, Modifier.fillMaxWidth().padding(top = 12.dp), placeholder = { Text("https://music.example.com") }, singleLine = true)
-            MeloXGlassTextField(jellyfinUsername, { jellyfinUsername = it }, Modifier.fillMaxWidth().padding(top = 10.dp), placeholder = { Text(stringResource(R.string.provider_username)) }, singleLine = true)
-            MeloXGlassTextField(jellyfinPassword, { jellyfinPassword = it }, Modifier.fillMaxWidth().padding(top = 10.dp), placeholder = { Text(stringResource(R.string.provider_password)) }, singleLine = true)
-            Row(
-                Modifier.fillMaxWidth().padding(top = 10.dp).clickable { jellyfinTrustServer = !jellyfinTrustServer },
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                MeloXGlassToggle(checked = jellyfinTrustServer, onCheckedChange = { jellyfinTrustServer = it })
-                Text(
-                    stringResource(R.string.provider_jellyfin_insecure),
-                    modifier = Modifier.padding(start = 10.dp).weight(1f),
-                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = .72f),
-                    fontSize = 13.sp,
-                    lineHeight = 18.sp,
-                )
-            }
-            jellyfinError?.let { Text(it, Modifier.padding(top = 7.dp), color = MaterialTheme.colorScheme.error, fontSize = 12.sp) }
-            Row(Modifier.fillMaxWidth().padding(top = 14.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                MeloXGlassButton(onClick = { JellyfinSessionStore.clear(context); showJellyfinDialog = false }, modifier = Modifier.weight(1f), style = MeloXGlassButtonStyle.Plain) { Text(stringResource(R.string.provider_logout)) }
-                MeloXGlassButton(
-                    onClick = {
+    fun connectJellyfin() {
                         // Only one connection attempt at a time, and the
                         // credentials are captured here: editing the fields
                         // while the request runs must not change (or let an
                         // older response overwrite) the stored session.
-                        if (jellyfinBusy) return@MeloXGlassButton
+                        if (jellyfinBusy) return
                         jellyfinBusy = true
                         val requestUrl = jellyfinServerUrl.trim()
                         val requestUser = jellyfinUsername.trim()
@@ -734,16 +797,109 @@ fun ProviderServicesScreen(
                                     JellyfinApiClient(
                                         com.lladlam.melox.core.network.MeloXHttpClient.shared,
                                         trustUserServer = requestTrust,
+                                        deviceId = com.lladlam.melox.core.provider.jellyfin
+                                            .JellyfinPreferences.deviceId(context),
                                     ).authenticate(requestUrl, requestUser, requestPassword)
                                         .also { JellyfinSessionStore.write(context, it) }
                                 }
                             }.onSuccess { jellyfinPassword = ""; jellyfinBusy = false; loginRevision++; showJellyfinDialog = false }
-                                .onFailure { jellyfinBusy = false; jellyfinError = it.message ?: context.getString(R.string.provider_jellyfin_failed) }
+                                .onFailure { jellyfinBusy = false; jellyfinError = it.meloXUserMessage(context.getString(R.string.provider_jellyfin_failed)) }
                         }
-                    },
-                    modifier = Modifier.weight(1f), style = MeloXGlassButtonStyle.BorderedProminent,
-                ) { Text(if (jellyfinBusy) stringResource(R.string.provider_connecting) else stringResource(R.string.provider_connect)) }
+    }
+    MeloXGlassDialog(
+        visible = showJellyfinDialog,
+        onDismiss = { showJellyfinDialog = false },
+        busy = jellyfinBusy,
+    ) {
+        MeloXGlassDialogScaffold(
+            title = stringResource(R.string.provider_connect_jellyfin),
+            body = stringResource(R.string.provider_jellyfin_hint),
+            cancelText = stringResource(R.string.action_cancel),
+            onCancel = { showJellyfinDialog = false },
+            confirmText = if (jellyfinBusy) stringResource(R.string.provider_connecting) else stringResource(R.string.provider_connect),
+            onConfirm = { connectJellyfin() },
+            busy = jellyfinBusy,
+        ) {
+            MeloXGlassTextField(jellyfinServerUrl, { jellyfinServerUrl = it }, Modifier.fillMaxWidth().padding(top = 12.dp), placeholder = { Text("https://music.example.com") }, singleLine = true)
+            MeloXGlassTextField(jellyfinUsername, { jellyfinUsername = it }, Modifier.fillMaxWidth().padding(top = 10.dp), placeholder = { Text(stringResource(R.string.provider_username)) }, singleLine = true)
+            MeloXGlassTextField(jellyfinPassword, { jellyfinPassword = it }, Modifier.fillMaxWidth().padding(top = 10.dp), placeholder = { Text(stringResource(R.string.provider_password)) }, singleLine = true,
+                visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { connectJellyfin() }))
+            Row(
+                Modifier.fillMaxWidth().padding(top = 10.dp).clickable { jellyfinTrustServer = !jellyfinTrustServer },
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                MeloXGlassToggle(checked = jellyfinTrustServer, onCheckedChange = { jellyfinTrustServer = it }, contentDescription = stringResource(R.string.provider_jellyfin_insecure))
+                Text(
+                    stringResource(R.string.provider_jellyfin_insecure),
+                    modifier = Modifier.padding(start = 10.dp).weight(1f),
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = .72f),
+                    fontSize = 13.sp,
+                    lineHeight = 18.sp,
+                )
             }
+            Row(
+                Modifier.fillMaxWidth().padding(top = 10.dp).clickable {
+                    jellyfinForceTranscode = !jellyfinForceTranscode
+                    com.lladlam.melox.core.provider.jellyfin.JellyfinPreferences
+                        .setForceTranscode(context, jellyfinForceTranscode)
+                },
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                MeloXGlassToggle(
+                    checked = jellyfinForceTranscode,
+                    onCheckedChange = {
+                        jellyfinForceTranscode = it
+                        com.lladlam.melox.core.provider.jellyfin.JellyfinPreferences
+                            .setForceTranscode(context, it)
+                    },
+                )
+                Text(
+                    "强制转码（ALAC/APE/DSD 等格式由服务器转成 MP3）",
+                    modifier = Modifier.padding(start = 10.dp).weight(1f),
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = .72f),
+                    fontSize = 13.sp,
+                    lineHeight = 18.sp,
+                )
+            }
+            jellyfinError?.let {
+                MeloXInlineMessageText(
+                    MeloXInlineMessage.error(it),
+                    modifier = Modifier.padding(top = 7.dp),
+                    fontSizeSp = 12,
+                )
+            }
+            MeloXGlassButton(
+                onClick = {
+                    MeloXAccountSessionActions.logoutMain(context, MusicSource.Jellyfin, neteaseSession)
+                    jellyfinPassword = ""
+                    loginRevision++
+                    showJellyfinDialog = false
+                },
+                enabled = !jellyfinBusy,
+                modifier = Modifier.fillMaxWidth().padding(top = 14.dp),
+                style = MeloXGlassButtonStyle.Destructive,
+            ) { Text(stringResource(R.string.provider_logout)) }
+        }
+    }
+
+    val lastPendingLxDelete = rememberLastNonNull(pendingLxDelete)
+    MeloXGlassDialog(visible = pendingLxDelete != null, onDismiss = { pendingLxDelete = null }) {
+        lastPendingLxDelete?.let { source ->
+            MeloXGlassDialogScaffold(
+                title = "删除音乐源？",
+                body = "将删除「${source.metadata.name ?: source.id}」的脚本，删除后需重新导入才能恢复。",
+                cancelText = stringResource(R.string.action_cancel),
+                onCancel = { pendingLxDelete = null },
+                confirmText = stringResource(R.string.provider_delete),
+                confirmTier = MeloXDialogButtonTier.Destructive,
+                onConfirm = {
+                    LxUserSourceStore.remove(context, source.id)
+                    lxSources = LxUserSourceStore.list(context)
+                    pendingLxDelete = null
+                },
+            )
         }
     }
 }
@@ -766,7 +922,7 @@ private fun ServicesSectionLabel(text: String) {
     Text(
         text,
         modifier = Modifier.padding(start = 8.dp, bottom = 8.dp),
-        color = MaterialTheme.colorScheme.onBackground.copy(alpha = .48f),
+        color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.68f),
         fontSize = 13.sp,
         fontWeight = FontWeight.Medium,
     )

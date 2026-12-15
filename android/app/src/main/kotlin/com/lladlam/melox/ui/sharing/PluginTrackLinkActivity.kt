@@ -1,5 +1,7 @@
 package com.lladlam.melox.ui.sharing
 
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -31,7 +33,7 @@ class PluginTrackLinkActivity : ComponentActivity() {
         enableEdgeToEdge(); prepareMeloXPageWindow()
         val registry = MeloXMusicProviders.create(applicationContext)
         setContent { MeloXPageHost { MeloXTheme {
-            val generation by registry.changes.collectAsState()
+            val generation by registry.changes.collectAsStateWithLifecycle()
             val provider = remember(generation) { registry[track.id.sourceId] }
             var message by remember { mutableStateOf<String?>(null) }
             Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().padding(20.dp)) {

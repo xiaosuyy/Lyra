@@ -41,6 +41,7 @@ data class MeloXProviderDownloadedSong(
     val format: String? = null,
     val bitrate: Int? = null,
     val downloadedAt: Long,
+    val lyricsFileName: String? = null,
 )
 
 /** Persistent download store for provider-native IDs. Legacy NetEase downloads stay untouched. */
@@ -175,6 +176,7 @@ class MeloXProviderDownloadStore private constructor(context: Context) {
         }
         recordsByKey.remove(idKey)?.let { record ->
             File(directory, record.fileName).delete()
+            record.lyricsFileName?.let { File(directory, it).delete() }
             downloads.removeAll { key(it.track.id) == idKey }
         }
         scope.launch(Dispatchers.IO) {
@@ -185,12 +187,28 @@ class MeloXProviderDownloadStore private constructor(context: Context) {
         }
     }
 
+    /** Lyrics saved at download time (download_lyrics setting), for offline use. */
+    fun localLyrics(id: MusicResourceId): com.lladlam.melox.core.lyrics.LyricsDocument? {
+        val fileName = recordsByKey[key(id)]?.lyricsFileName ?: return null
+        val file = File(directory, fileName)
+        if (!file.isFile) return null
+        return runCatching {
+            DownloadLyricsCodec.decode(org.json.JSONObject(file.readText()))
+        }.getOrNull()?.takeIf { it.lines.isNotEmpty() }
+    }
+
     fun localPlaybackUri(id: MusicResourceId): Uri? = recordsByKey[key(id)]
         ?.let { File(directory, it.fileName) }
         ?.takeIf(File::isFile)
         ?.let(Uri::fromFile)
 
-    fun start(track: MusicTrack, quality: AudioQualityTier = AudioQualityTier.Standard) = start(track, quality, null)
+    /**
+     * Null quality = the user's persisted download quality (batch sheet
+     * choice), capped to the mobile tier on metered networks (incl. hotspot
+     * Wi-Fi) when the network-aware quality policy is on.
+     */
+    fun start(track: MusicTrack, quality: AudioQualityTier? = null) =
+        start(track, quality ?: DownloadQualityPreferences.readEffective(app).toProviderTier(), null)
 
     private fun start(track: MusicTrack, quality: AudioQualityTier, expectedAccountScope: String?) {
         val idKey = key(track.id)
@@ -275,6 +293,34 @@ class MeloXProviderDownloadStore private constructor(context: Context) {
                         artworkUrl = track.artworkUrl,
                     ),
                 )
+                // Save lyrics alongside the audio when the setting is on, same
+                // as NetEase downloads; failure never fails the download.
+                if (MeloXSettingsPreferences.boolean(app, "download_lyrics", true)) {
+                    val lyricsFileName = runCatching {
+                        val document = (provider as? com.lladlam.melox.core.music.provider.LyricsCapability)
+                            ?.lyrics(track)
+                        if (document == null || document.lines.isEmpty()) {
+                            null
+                        } else {
+                            val name = "${digest(idKey)}.lyrics.json"
+                            File(directory, name).writeText(
+                                DownloadLyricsCodec.encode(document).toString(),
+                            )
+                            name
+                        }
+                    }.getOrNull()
+                    if (lyricsFileName != null) {
+                        withContext(Dispatchers.Main.immediate) {
+                            recordsByKey[idKey]?.let { current ->
+                                val updated = current.copy(lyricsFileName = lyricsFileName)
+                                recordsByKey[idKey] = updated
+                                val index = downloads.indexOfFirst { key(it.track.id) == idKey }
+                                if (index >= 0) downloads[index] = updated
+                            }
+                        }
+                        runCatching { writeIndex() }
+                    }
+                }
                 val removed = runCatching { taskStore.remove(track.id, attempt.revision) }.isSuccess
                 if (!removed) withContext(Dispatchers.Main.immediate) { taskRecoveryError = "下载已保存，但任务记录清理失败；下次启动会重新核对。" }
                 withContext(Dispatchers.Main.immediate) { if (attempts[idKey]?.revision == attempt.revision) attempts.remove(idKey) }
@@ -342,14 +388,15 @@ class MeloXProviderDownloadStore private constructor(context: Context) {
     }
 
     private fun clearPartialFiles(idKey: String) {
-        for (extension in listOf("mp3", "m4a", "ogg", "audio")) PluginDownloadTransfer.clear(File(directory, "${digest(idKey)}.$extension"))
+        for (extension in AUDIO_EXTENSIONS) PluginDownloadTransfer.clear(File(directory, "${digest(idKey)}.$extension"))
     }
 
     private fun clearUncommittedFiles(idKey: String) {
         val committed = recordsByKey[idKey]?.fileName
-        for (extension in listOf("mp3", "m4a", "ogg", "audio")) {
+        for (extension in AUDIO_EXTENSIONS) {
             val file = File(directory, "${digest(idKey)}.$extension")
             if (file.name != committed) file.delete()
+            File(directory, "${digest(idKey)}.$extension.part").delete()
         }
     }
 
@@ -370,15 +417,30 @@ class MeloXProviderDownloadStore private constructor(context: Context) {
             // 原生下载接口/官方播放取链都拿不到时，再走与播放完全相同的兜底链
             // （跨源 B 站/酷我… + Meting/LX 脚本）：播放能出完整音频的歌，
             // 下载也应该能拿到同一份音源，而不是直接 DOWNLOAD_FAILED。
+            // Spotify audio is playback-only: its export refusal must not
+            // be bypassed by LastPlayable reuse or the cross-source shop
+            // (which would tag another source's audio as a Spotify download).
+            if (track.id.sourceId.builtIn == MusicSource.Spotify &&
+                resolution !is PlaybackResolution.Playable) {
+                error("SPOTIFY_DOWNLOAD_FORBIDDEN")
+            }
             val playable = resolution as? PlaybackResolution.Playable
                 // 播放时已经解析成功的那条地址（例如兜底到 B 站的完整音频）优先复用，
                 // 避免下载时重新解析因为匿名态/风控/匹配失败而拿不到链接。
-                ?: com.lladlam.melox.playback.LastPlayableSourceStore.find(track.id, requireFull = true)?.let { entry ->
+                ?: com.lladlam.melox.playback.LastPlayableSourceStore.find(
+                    track.id,
+                    requireFull = true,
+                    requestedQuality = quality,
+                    accountKey = track.id.sourceId.builtIn
+                        ?.let { com.lladlam.melox.playback.ProviderPlaybackRuntime.authKey(it) }
+                        ?.takeIf { it.isNotBlank() },
+                )?.let { entry ->
                     PlaybackResolution.Playable(
                         url = entry.url,
                         requestHeaders = entry.headers,
                         requestedQuality = quality,
-                        actualQuality = quality,
+                        // Honest actual from the entry; unknown stays null.
+                        actualQuality = entry.actualQuality,
                         expiresAtEpochMs = entry.expiresAtMs,
                     )
                 }
@@ -387,7 +449,9 @@ class MeloXProviderDownloadStore private constructor(context: Context) {
                     track,
                     quality,
                     membershipFailure = resolution is PlaybackResolution.SubscriptionRequired ||
-                        resolution is PlaybackResolution.CopyrightRestricted,
+                        resolution is PlaybackResolution.CopyrightRestricted ||
+                        resolution is PlaybackResolution.RegionRestricted ||
+                        resolution is PlaybackResolution.Preview,
                 )
                 ?: error(
                     if (resolution == PlaybackResolution.LoginRequired) "LOGIN_REQUIRED" else "DOWNLOAD_FAILED",
@@ -408,16 +472,25 @@ class MeloXProviderDownloadStore private constructor(context: Context) {
                 }
                 // 把封面 / 标题 / 歌手写进音频文件本身：文件管理器和系统媒体库
                 // （以及 App 的「歌曲」页）才有封面，否则只有 app 内缓存图。
-                runCatching { DownloadArtworkLoader.load(track.artworkUrl) }.getOrNull()?.let { (bytes, mime) ->
-                    DownloadArtworkTagger.embed(
-                        file = destination,
-                        title = track.title,
-                        artist = track.artists.joinToString(" / ") { it.name },
-                        album = track.album?.name.orEmpty(),
-                        artworkBytes = bytes,
-                        artworkMime = mime,
-                    )
-                }
+                // B 站歌词对齐换源后，实际音频来自替代投稿，标签必须跟着
+                // 实际音源走，不能打原曲的标题/歌手/封面。
+                val actualSource = (provider as? com.lladlam.melox.core.provider.bilibili.BilibiliProvider)
+                    ?.let { runCatching { it.actualSourceMetadata(track) }.getOrNull() }
+                val tagTitle = actualSource?.title ?: track.title
+                val tagArtist = actualSource?.artist
+                    ?: track.artists.joinToString(" / ") { it.name }
+                val tagArtworkUrl = actualSource?.artworkUrl ?: track.artworkUrl
+                // Embed text tags even when the cover fetch fails, and use
+                // the actual (replacement) source's album, never blank it.
+                val artwork = runCatching { DownloadArtworkLoader.load(tagArtworkUrl) }.getOrNull()
+                DownloadArtworkTagger.embed(
+                    file = destination,
+                    title = tagTitle,
+                    artist = tagArtist,
+                    album = actualSource?.album ?: track.album?.name.orEmpty(),
+                    artworkBytes = artwork?.first,
+                    artworkMime = artwork?.second,
+                )
                 return playable to destination
             } catch (rejected: PluginDownloadTransfer.AccessRejected) {
                 val plugin = provider as? com.lladlam.melox.core.plugin.PluginMusicProvider ?: throw rejected
@@ -448,20 +521,31 @@ class MeloXProviderDownloadStore private constructor(context: Context) {
             require(plugin == null && privateRoots.any { root ->
                 source.path == root.path || source.path.startsWith(root.path + File.separator)
             }) { "拒绝下载应用私有目录之外的本地文件" }
+            val part = File(destination.path + ".part")
             source.inputStream().use { input ->
-                destination.outputStream().use { output -> input.copyTo(output) }
+                part.outputStream().use { output -> input.copyTo(output) }
             }
+            check(part.length() > 0L) { "下载得到空文件" }
+            destination.delete()
+            check(part.renameTo(destination)) { "PERSISTENCE_FAILED" }
             return
         }
+        val safeHeaders = com.lladlam.melox.core.network.SsrfGuard
+            .stripSensitiveHeaders(resolution.url, resolution.requestHeaders)
         val request = Request.Builder().url(resolution.url).apply {
-            resolution.requestHeaders.forEach(::header)
+            safeHeaders.forEach(::header)
         }.build()
         val broker = plugin?.mediaBroker(accountScope)
         try {
         broker?.authorizeMediaUrl(resolution.url)
         val registry = MeloXMusicProviders.create(app)
         val generation = registry.generation
-        val client = broker?.mediaClient(resolution.credentialReference == "active") ?: com.lladlam.melox.core.network.MeloXHttpClient.shared
+        val client = broker?.mediaClient(resolution.credentialReference == "active")
+            ?: if (provider.sourceId.builtIn == MusicSource.Jellyfin) {
+                DownloadHttpClient.lanClient
+            } else {
+                DownloadHttpClient.client
+            }
         if (plugin != null) {
             PluginDownloadTransfer.run(client, request, destination,
                 scope = { plugin.downloadResumeScope()?.let { digest(it + ":" + quality.name) } },
@@ -469,28 +553,154 @@ class MeloXProviderDownloadStore private constructor(context: Context) {
                 discard = { !isActive() })
             return
         }
-        client.newCall(request).execute().use { response ->
-            check(response.isSuccessful) { "下载失败: HTTP ${response.code}" }
-            val body = requireNotNull(response.body) { "下载响应为空" }
-            val expected = body.contentLength().takeIf { it > 0L }
-            body.byteStream().use { input -> destination.outputStream().use { output ->
-                val buffer = ByteArray(8192)
-                var received = 0L
-                var lastEmit = 0L
-                while (true) {
-                    check(isActive() && !Thread.currentThread().isInterrupted) { "download cancelled" }
-                    val count = input.read(buffer)
-                    if (count < 0) break
-                    received += count
-                    output.write(buffer, 0, count)
-                    if (received - lastEmit >= 256L * 1024L) {
-                        lastEmit = received
-                        onProgress(received, expected)
+        // Write to .part first and only promote after verification, so an
+        // HTML error page / empty body / truncated transfer never becomes a
+        // "downloaded" song. Equivalent backup URLs (e.g. Bilibili backup
+        // CDNs) fail over mid-download: an exception, a truncated EOF
+        // (received < expected), an HTTP/error-page response, or a
+        // Range-ignored 200 where a 206 resume was requested all move to
+        // the next candidate, resuming from the bytes already in .part
+        // via Range instead of restarting (or silently concatenating a
+        // full body onto the partial). Only the last candidate may
+        // restart from zero on a Range-ignored 200, using that body as a
+        // fresh download rather than as a resume.
+        val part = File(destination.path + ".part")
+        part.delete()
+        val candidates = (listOf(resolution.url) + resolution.backupUrls)
+            .map(String::trim)
+            .filter { it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true) }
+            .distinct()
+            .ifEmpty { listOf(resolution.url) }
+        var expectedTotal: Long? = null
+        var lastError: Throwable? = null
+        for ((index, candidate) in candidates.withIndex()) {
+            val isLastCandidate = index == candidates.lastIndex
+            try {
+                val resumeFrom = part.takeIf(File::isFile)?.length() ?: 0L
+                // Credential headers are scoped to the primary host (and
+                // never travel over cleartext); backups on another host
+                // must not inherit them.
+                val candidateHeaders = com.lladlam.melox.core.network.SsrfGuard
+                    .stripSensitiveHeaders(
+                        candidate,
+                        com.lladlam.melox.core.network.SsrfGuard.stripCrossHostHeaders(
+                            resolution.url, candidate, resolution.requestHeaders,
+                        ),
+                    )
+                val candidateRequest = Request.Builder().url(candidate).apply {
+                    candidateHeaders.forEach(::header)
+                    if (resumeFrom > 0L) header("Range", "bytes=$resumeFrom-")
+                }.build()
+                client.newCall(candidateRequest).execute().use { response ->
+                    val body = requireNotNull(response.body) { "下载响应为空" }
+                    var append = false
+                    var received = 0L
+                    when {
+                        resumeFrom > 0L && response.code == 200 -> {
+                            // Range ignored: this body starts at byte 0, so
+                            // appending it would corrupt the file and
+                            // treating it as a resume would truncate it.
+                            if (!isLastCandidate) {
+                                throw java.io.IOException(
+                                    "下载续传被忽略（HTTP 200 而非 206），切换备用地址",
+                                )
+                            }
+                            // Last candidate: fall through as a fresh
+                            // download from zero (append stays false).
+                            expectedTotal = body.contentLength().takeIf { it > 0L }
+                        }
+                        resumeFrom > 0L -> {
+                            check(response.code == 206) { "下载失败: HTTP ${response.code}" }
+                            val range = requireNotNull(
+                                Regex("bytes ([0-9]+)-([0-9]+)/([0-9]+|\\*)")
+                                    .matchEntire(response.header("Content-Range").orEmpty()),
+                            ) { "下载续传范围不匹配，切换备用地址" }
+                            check(range.groupValues[1].toLong() == resumeFrom) {
+                                "下载续传范围不匹配，切换备用地址"
+                            }
+                            val total = range.groupValues[3].toLongOrNull()
+                            if (total != null) {
+                                check(expectedTotal == null || expectedTotal == total) {
+                                    "下载续传总长度不一致，切换备用地址"
+                                }
+                                expectedTotal = total
+                            } else if (expectedTotal == null) {
+                                expectedTotal = body.contentLength().takeIf { it > 0L }
+                                    ?.plus(resumeFrom)
+                            }
+                            append = true
+                            received = resumeFrom
+                        }
+                        else -> {
+                            check(response.isSuccessful) { "下载失败: HTTP ${response.code}" }
+                            if (response.code == 206) {
+                                val range = Regex("bytes ([0-9]+)-")
+                                    .find(response.header("Content-Range").orEmpty())
+                                check(range?.groupValues?.get(1)?.toLongOrNull() == 0L) {
+                                    "下载范围不从 0 开始，切换备用地址"
+                                }
+                            }
+                            expectedTotal = body.contentLength().takeIf { it > 0L }
+                        }
+                    }
+                    val expected = expectedTotal
+                    check(expected == null || expected <= MAX_SINGLE_DOWNLOAD_BYTES) { "下载文件超过大小限制" }
+                    val contentType = body.contentType()?.toString()
+                    body.byteStream().use { input -> java.io.FileOutputStream(part, append).use { output ->
+                        val buffer = ByteArray(8192)
+                        var lastEmit = received
+                        var firstChunk = true
+                        while (true) {
+                            check(isActive() && !Thread.currentThread().isInterrupted) { "download cancelled" }
+                            val count = input.read(buffer)
+                            if (count < 0) break
+                            if (firstChunk) {
+                                firstChunk = false
+                                check(append || !isProbablyErrorPage(contentType, buffer.copyOf(count))) {
+                                    "下载地址返回了错误页面，不是音频文件"
+                                }
+                            }
+                            received += count
+                            check(received <= MAX_SINGLE_DOWNLOAD_BYTES) { "下载文件超过大小限制" }
+                            output.write(buffer, 0, count)
+                            if (received - lastEmit >= 256L * 1024L) {
+                                lastEmit = received
+                                onProgress(received, expected)
+                            }
+                        }
+                        if (received != lastEmit) onProgress(received, expected)
+                    } }
+                    check(received > 0L) { "下载得到空文件" }
+                    // Truncated EOF is a failover trigger, not a success:
+                    // .part keeps the received prefix for Range resume on
+                    // the next candidate.
+                    check(expected == null || received >= expected) {
+                        "下载不完整：$received / $expected 字节"
                     }
                 }
-                if (received != lastEmit) onProgress(received, expected)
-            } }
+                destination.delete()
+                check(part.renameTo(destination)) { "PERSISTENCE_FAILED" }
+                return
+            } catch (error: Throwable) {
+                lastError = error
+                val cancelled = !isActive() || Thread.currentThread().isInterrupted
+                val oversized = error.message?.contains("超过大小限制") == true
+                if (cancelled || oversized || isLastCandidate) {
+                    part.delete()
+                    throw error
+                }
+                // Keep .part only as a resumable prefix: a prefix at or
+                // beyond the known total cannot be resumed (it failed
+                // verification for another reason), so restart clean.
+                val partial = part.takeIf(File::isFile)?.length() ?: 0L
+                if (partial <= 0L || (expectedTotal != null && partial >= expectedTotal)) {
+                    part.delete()
+                    expectedTotal = null
+                }
+            }
         }
+        part.delete()
+        throw lastError ?: java.io.IOException("下载失败")
         } catch (error: Throwable) { if (plugin != null) destination.delete(); throw error }
         finally { broker?.close() }
     }
@@ -504,7 +714,7 @@ class MeloXProviderDownloadStore private constructor(context: Context) {
                 val source = json.optJsonString("source")?.let(com.lladlam.melox.core.music.model.SourceId::parse) ?: continue
                 val id = json.optJsonString("id") ?: continue
                 val fileName = json.optJsonString("fileName") ?: continue
-                if (!fileName.matches(Regex("[a-f0-9]{64}\\.(mp3|m4a|ogg|audio)"))) continue
+                if (!fileName.matches(INDEX_FILE_NAME_REGEX)) continue
                 val track = json.optJSONObject("track")?.let { com.lladlam.melox.core.music.model.MeloXTrackJson.decode(it) } ?: MusicTrack(
                     id = MusicResourceId(source, id),
                     title = json.optJsonString("title") ?: "未知歌曲",
@@ -530,6 +740,7 @@ class MeloXProviderDownloadStore private constructor(context: Context) {
                         format = json.optJsonString("format"),
                         bitrate = json.optInt("bitrate").takeIf { it > 0 },
                         downloadedAt = json.optLong("downloadedAt"),
+                        lyricsFileName = json.optJsonString("lyricsFileName"),
                     ),
                 )
                 } catch (_: Exception) { /* Preserve opaque row in readRawIndex; other records remain usable. */ }
@@ -556,6 +767,7 @@ class MeloXProviderDownloadStore private constructor(context: Context) {
                 put("format", record.format.orEmpty())
                 put("bitrate", record.bitrate ?: 0)
                 put("downloadedAt", record.downloadedAt)
+                put("lyricsFileName", record.lyricsFileName.orEmpty())
             })
         }
         val merged = ProviderDownloadIndexCodec.merge(readRawIndex(), array, removedIndexKeys.toSet())
@@ -592,7 +804,10 @@ class MeloXProviderDownloadStore private constructor(context: Context) {
         return when (normalized) {
             "mp3", "mpeg", "mpeg3" -> "mp3"
             "m4a", "mp4", "aac", "x-m4a", "mp4a-latm" -> "m4a"
-            "opus", "ogg", "vorbis" -> "ogg"
+            // Opus (e.g. YouTube Music) keeps its own extension; only
+            // Vorbis-in-Ogg is ".ogg".
+            "opus" -> "opus"
+            "ogg", "vorbis" -> "ogg"
             "flac", "x-flac" -> "flac"
             "wav", "x-wav", "wave" -> "wav"
             else -> "audio"
@@ -608,6 +823,12 @@ class MeloXProviderDownloadStore private constructor(context: Context) {
     companion object {
         /** Host-level cap for completed downloads; plugins cannot raise it. */
         private const val MAX_COMPLETED_DOWNLOAD_BYTES = 8L * 1024L * 1024L * 1024L
+        private const val MAX_SINGLE_DOWNLOAD_BYTES = 512L * 1024L * 1024L
+        /** Every extension [extensionFor] can produce; index restore and
+         *  cleanup must agree or lossless downloads vanish after restart. */
+        private val AUDIO_EXTENSIONS = listOf("mp3", "m4a", "ogg", "opus", "flac", "wav", "audio")
+        private val INDEX_FILE_NAME_REGEX =
+            Regex("[a-f0-9]{64}\\.(mp3|m4a|ogg|opus|flac|wav|audio)")
         @Volatile private var instance: MeloXProviderDownloadStore? = null
 
         fun get(context: Context): MeloXProviderDownloadStore =

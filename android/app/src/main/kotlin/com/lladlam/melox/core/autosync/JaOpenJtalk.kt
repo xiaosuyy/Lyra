@@ -42,7 +42,7 @@ internal object JaOpenJtalk {
             nativeOpen(dictionaryDirectory.absolutePath)
         }.onFailure { Log.w(TAG, "OpenJTalk open failed", it) }.getOrDefault(0L)
         handle = opened
-        if (opened == 0L) Log.w(TAG, "OpenJTalk cannot load dictionary at ${dictionaryDirectory.absolutePath}")
+        if (opened == 0L) Log.w(TAG, "OpenJTalk cannot load dictionary")
         return opened != 0L
     }
 

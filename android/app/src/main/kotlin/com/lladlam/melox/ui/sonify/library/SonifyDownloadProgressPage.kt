@@ -1,5 +1,7 @@
 package com.lladlam.melox.ui.sonify.library
 
+import com.lladlam.melox.ui.glass.MeloXAsyncImage
+
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
@@ -34,10 +36,11 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.sp
-import coil3.compose.AsyncImage
 import com.lladlam.melox.core.download.MeloXActiveDownload
 import com.lladlam.melox.core.download.MeloXDownloadStore
+import com.lladlam.melox.core.download.MeloXProviderDownloadStore
 import com.lladlam.melox.ui.MeloXBottomContentClearance
 import com.lladlam.melox.ui.glass.MeloXIosGroupedList
 import com.lladlam.melox.ui.glass.MeloXPinnedListPage
@@ -53,13 +56,18 @@ internal fun SonifyDownloadProgressPage(
 ) {
     val active = downloads.activeDownloads.values.toList()
     val paused = downloads.pausedDownloads.values.toList()
+    val context = LocalContext.current.applicationContext
+    val providerDownloads = androidx.compose.runtime.remember(context) {
+        MeloXProviderDownloadStore.get(context)
+    }
+    val providerAttempts = providerDownloads.attempts.entries.toList()
     MeloXPinnedListPage(
         title = "下载",
         onNavigateBack = onBack,
         bottomPadding = MeloXBottomContentClearance,
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        if (active.isEmpty() && paused.isEmpty()) {
+        if (active.isEmpty() && paused.isEmpty() && providerAttempts.isEmpty()) {
             item("empty") {
                 MeloXIosGroupedList(surfaceColor = MaterialTheme.colorScheme.surface) {
                     Text(
@@ -108,6 +116,101 @@ internal fun SonifyDownloadProgressPage(
                 }
             }
         }
+        if (providerAttempts.isNotEmpty()) {
+            item("provider-header") {
+                SectionLabel("其他服务下载 · ${providerAttempts.size} 首")
+            }
+            item("provider-group") {
+                MeloXIosGroupedList(surfaceColor = MaterialTheme.colorScheme.surface) {
+                    providerAttempts.forEachIndexed { index, (key, attempt) ->
+                        val failure = providerDownloads.downloadErrors[key]
+                        val running = providerDownloads.activeDownloads[key] == true
+                        val progress = providerDownloads.downloadProgress[key]
+                        Column(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                MeloXAsyncImage(
+                                    model = attempt.track.artworkUrl,
+                                    contentDescription = null,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.size(46.dp).clip(RoundedCornerShape(7.dp)),
+                                )
+                                Column(Modifier.weight(1f).padding(start = 12.dp)) {
+                                    Text(
+                                        attempt.track.title,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        fontSize = 16.sp,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                    Text(
+                                        "${attempt.track.artistText} · ${attempt.track.id.sourceId.displayName}",
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = .5f),
+                                        fontSize = 12.sp,
+                                    )
+                                }
+                                Text(
+                                    when {
+                                        failure != null -> "失败"
+                                        !running -> "完成中"
+                                        progress == null || progress < 0f -> "…"
+                                        progress <= 0f -> "排队中"
+                                        else -> "${(progress.coerceIn(0f, 1f) * 100).toInt()}%"
+                                    },
+                                    color = if (failure != null) {
+                                        MaterialTheme.colorScheme.error
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurface.copy(alpha = .58f)
+                                    },
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            }
+                            if (failure == null && running) {
+                                AppleProgressBar(
+                                    // -1f = 大小未知 -> 不确定进度。
+                                    fraction = progress?.takeIf { it in 0f..1f },
+                                    paused = false,
+                                    modifier = Modifier.padding(start = 58.dp, end = 1.dp, top = 9.dp),
+                                )
+                            }
+                            failure?.let { message ->
+                                Text(
+                                    message,
+                                    color = MaterialTheme.colorScheme.error,
+                                    fontSize = 12.sp,
+                                    modifier = Modifier.padding(start = 58.dp, top = 6.dp),
+                                )
+                            }
+                            Row(
+                                Modifier.padding(start = 58.dp, top = 3.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Box(Modifier.weight(1f))
+                                if (running) {
+                                    ActionText("取消", MaterialTheme.colorScheme.error) {
+                                        providerDownloads.cancel(attempt.track.id)
+                                    }
+                                } else if (failure != null) {
+                                    ActionText("重试", MaterialTheme.colorScheme.primary) {
+                                        providerDownloads.retry(attempt.track.id)
+                                    }
+                                    ActionText("移除", MaterialTheme.colorScheme.error) {
+                                        providerDownloads.dismissError(attempt.track.id)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -141,7 +244,7 @@ private fun DownloadProgressSection(
             .padding(horizontal = 16.dp, vertical = 12.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            AsyncImage(
+            MeloXAsyncImage(
                 model = item.song.artworkUrl,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
@@ -166,14 +269,18 @@ private fun DownloadProgressSection(
             }
             val fraction = item.fractionCompleted
             Text(
-                if (fraction == null) "…" else "${(fraction * 100).toInt()}%",
+                when {
+                    item.queued && !paused -> "排队中"
+                    fraction == null -> "…"
+                    else -> "${(fraction * 100).toInt()}%"
+                },
                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = .58f),
                 fontSize = 13.sp,
                 fontWeight = FontWeight.Medium,
             )
         }
         AppleProgressBar(
-            fraction = item.fractionCompleted,
+            fraction = if (item.queued && !paused) 0f else item.fractionCompleted,
             paused = paused,
             modifier = Modifier.padding(start = 58.dp, end = 1.dp, top = 9.dp),
         )
@@ -191,7 +298,7 @@ private fun DownloadProgressSection(
                     }
                 },
                 modifier = Modifier.weight(1f),
-                color = MaterialTheme.colorScheme.onSurface.copy(alpha = .4f),
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.62f),
                 fontSize = 10.sp,
             )
             if (onPause != null) ActionText(if (paused) "继续" else "暂停", MaterialTheme.colorScheme.primary, onPause)

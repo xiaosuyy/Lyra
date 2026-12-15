@@ -33,7 +33,7 @@ internal fun qqMusicQualityHint(item: JSONObject): QQMusicQualityHint? {
     }
 
     val legacy = listOf(
-        "size_hires" to AudioQualityTier.HiResolution,
+        "size_hires" to AudioQualityTier.Lossless,
         "size_flac" to AudioQualityTier.Lossless,
         "size_320mp3" to AudioQualityTier.High,
         "size_128mp3" to AudioQualityTier.Standard,
@@ -45,7 +45,6 @@ internal fun qqMusicQualityHint(item: JSONObject): QQMusicQualityHint? {
             consider(
                 tier,
                 when (tier) {
-                    AudioQualityTier.HiResolution -> 1_411_200
                     AudioQualityTier.Lossless -> 1_000_000
                     AudioQualityTier.High -> 320_000
                     else -> null
@@ -80,8 +79,12 @@ internal fun qqMusicQualityHint(item: JSONObject): QQMusicQualityHint? {
         val tier = when {
             format.contains("master") -> AudioQualityTier.Master
             format.contains("atmos") || format.contains("spatial") -> AudioQualityTier.Immersive
+            // QQ advertises a Hi-Res file variant, but the vkey playback
+            // path cannot actually deliver it (see qqPlaybackCandidates).
+            // Cap the advertised tier at Lossless so no Hi-Res badge is
+            // shown for a quality playback will never produce.
             format.contains("hires") || format.contains("hi_res") || format.contains("hi-res") ->
-                AudioQualityTier.HiResolution
+                AudioQualityTier.Lossless
             format.contains("flac") || format.contains("lossless") -> AudioQualityTier.Lossless
             format.contains("320") || (bitrate ?: 0) >= 256_000 -> AudioQualityTier.High
             else -> AudioQualityTier.Standard
@@ -100,7 +103,7 @@ private fun directQuality(value: JSONObject): QQMusicQualityHint? {
     val tier = when {
         format.contains("master") -> AudioQualityTier.Master
         format.contains("atmos") || format.contains("spatial") -> AudioQualityTier.Immersive
-        format.contains("hires") -> AudioQualityTier.HiResolution
+        format.contains("hires") -> AudioQualityTier.Lossless
         format.contains("flac") -> AudioQualityTier.Lossless
         (bitrate ?: 0) >= 256_000 -> AudioQualityTier.High
         bitrate != null -> AudioQualityTier.Standard

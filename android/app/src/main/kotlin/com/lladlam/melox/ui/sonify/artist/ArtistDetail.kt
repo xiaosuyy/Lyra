@@ -59,8 +59,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalContentColor
@@ -633,7 +631,7 @@ fun ArtistDetail(
                                                 else R.string.sonify_artist_follow
                                             ),
                                             iconTint = if (followed == true) {
-                                                if (isDark) Color(0xFFFF453A) else Color(0xFFE53935)
+                                                com.lladlam.melox.ui.glass.MeloXDestructiveRed
                                             } else contentColor,
                                             highlighted = false,
                                             iconSize = 28.dp,
@@ -642,7 +640,7 @@ fun ArtistDetail(
                                             containerColor = roundContainer,
                                             enabled = !loading,
                                             variant = if (followed == true) {
-                                                MeloXSymbolVariant.Fill
+                                                MeloXSymbolVariant.Emphasized
                                             } else MeloXSymbolVariant.Regular,
                                             onClick = onToggleFollow
                                         )
@@ -843,7 +841,7 @@ fun ArtistDetail(
                                 LiquidTopBarButton(
                                     onClick = onBack,
                                     backdrop = barGlassBackdrop,
-                                    icon = rememberVectorPainter(Icons.AutoMirrored.Filled.ArrowBack),
+                                    symbol = MeloXSymbol.ChevronLeft,
                                     contentDescription = androidx.compose.ui.res.stringResource(R.string.sonify_back),
                                     iconSize = 18.dp,
                                     iconOffset = DpOffset((-2).dp, 0.dp),
@@ -861,11 +859,12 @@ fun ArtistDetail(
                                     ),
                                     contentAlignment = Alignment.Center
                                 ) {
-                                    Icon(
-                                        painter = rememberVectorPainter(Icons.AutoMirrored.Filled.ArrowBack),
-                                        contentDescription = androidx.compose.ui.res.stringResource(R.string.sonify_back),
+                                    com.lladlam.melox.ui.glass.MeloXSymbolIcon(
+                                        symbol = MeloXSymbol.ChevronLeft,
                                         modifier = Modifier.size(18.dp),
-                                        tint = contentColor
+                                        color = contentColor,
+                                        iconSize = 18.sp,
+                                        contentDescription = androidx.compose.ui.res.stringResource(R.string.sonify_back),
                                     )
                                 }
                             }
@@ -1009,7 +1008,7 @@ private fun ArtistTabletLandscapeHeader(
                                 else R.string.sonify_artist_follow
                             ),
                             iconTint = if (isFollowed) {
-                                if (isDark) Color(0xFFFF453A) else Color(0xFFE53935)
+                                com.lladlam.melox.ui.glass.MeloXDestructiveRed
                             } else contentColor,
                             highlighted = false,
                             iconSize = 28.dp,
@@ -1017,7 +1016,7 @@ private fun ArtistTabletLandscapeHeader(
                             dimWhenDisabled = false,
                             containerColor = roundContainer,
                             enabled = followEnabled,
-                            variant = if (isFollowed) MeloXSymbolVariant.Fill else MeloXSymbolVariant.Regular,
+                            variant = if (isFollowed) MeloXSymbolVariant.Emphasized else MeloXSymbolVariant.Regular,
                             onClick = onFollow
                         )
                     }

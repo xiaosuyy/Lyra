@@ -39,6 +39,11 @@ internal data class SonifyArtistData(
     val artist: com.lladlam.melox.core.network.MeloXArtistDetail,
     val allSongs: List<SearchSong>,
     val canFollow: Boolean,
+    /** provider 专辑：artist.albums 里的条目 id 是此 map 的键（负哈希），点击时还原。 */
+    val providerAlbums: Map<Long, com.lladlam.melox.core.music.model.MusicAlbumSummary> =
+        emptyMap(),
+    /** 同名/仅名字匹配等身份不确定性说明；非空时必须展示，不能静默当作本人。 */
+    val identityNotice: String? = null,
 )
 
 internal data class SonifyPlaylistData(
@@ -66,6 +71,8 @@ internal data class SonifyArtistTarget(
     val providerArtist: MusicArtistSummary? = null,
     /** WebDAV 同步落库的来源标识（neteaseArtist/tencentArtist/…），用于跨平台匹配真实艺人档案。 */
     val syncSource: String? = null,
+    /** 同步库里的平台艺人 id；有 id 时按 id 匹配，绝不退回同名猜测。 */
+    val syncResourceId: String? = null,
 )
 
 internal data class SonifyLocalAlbum(
@@ -88,7 +95,35 @@ internal data class SonifyPlaylistTarget(
     val isLikedSongs: Boolean = false,
     /** 自建本地歌单的仓库 id（UUID）；非空表示可重命名/删除。 */
     val localPlaylistKey: String? = null,
-)
+    /**
+     * WebDAV 云端歌单 id（正数，与网易云歌单 id 同域，必须显式区分）；
+     * 非空表示云端镜像歌单，可经 WebDavCloudPlaylistsStore 改名/删除/删歌，
+     * 绝不能把 summary.id 当网易云歌单 id 请求订阅/心动/分析接口。
+     */
+    val cloudPlaylistId: Long? = null,
+    /** 域徽标文案（本地/云端/WebDAV/平台名）；null 时按字段推导。 */
+    val domainLabel: String? = null,
+) {
+    /** 列表行域徽标：本地 / 云端 · WebDAV / 平台名 / 网易云。 */
+    val resolvedDomainLabel: String
+        get() = domainLabel ?: when {
+            cloudPlaylistId != null -> "云端 · WebDAV"
+            localPlaylistKey != null -> "本地"
+            isLikedSongs -> "本地"
+            summary.isMeloXLocal -> "本地"
+            summary.providerPlaylist != null ->
+                summary.providerPlaylist.id.sourceId.displayName
+            else -> "网易云"
+        }
+
+    val isCloudPlaylist: Boolean get() = cloudPlaylistId != null
+    val isLocalPlaylist: Boolean get() = localPlaylistKey != null
+
+    /** 真·网易云在线歌单（可走网易云订阅/删除接口）。 */
+    val isNeteaseOnlinePlaylist: Boolean
+        get() = cloudPlaylistId == null && localPlaylistKey == null &&
+            !summary.isMeloXLocal && summary.providerPlaylist == null && summary.id > 0L
+}
 
 internal sealed interface SonifyLibraryRoute {
     data object Hub : SonifyLibraryRoute
@@ -113,19 +148,34 @@ internal val SonifyLibraryRoute.contentKey: String
         SonifyLibraryRoute.Hub -> "hub"
         SonifyLibraryRoute.DailyRecommendations -> "daily"
         SonifyLibraryRoute.CollectedAlbums -> "collected-albums"
-        is SonifyLibraryRoute.Album ->
-            "album:${target.neteaseAlbumId ?: target.providerAlbum?.id?.value ?: "${target.title}|${target.artistText}"}"
+        is SonifyLibraryRoute.Album -> when {
+            target.neteaseAlbumId != null -> "album:netease:${target.neteaseAlbumId}"
+            target.providerAlbum != null ->
+                "album:${target.providerAlbum.id.sourceId.value}:${target.providerAlbum.id.value}"
+            else -> "album:local:${target.title}|${target.artistText}"
+        }
         SonifyLibraryRoute.OnlineArtists -> "online-artists"
         SonifyLibraryRoute.LibraryArtists -> "library-artists"
-        is SonifyLibraryRoute.Artist ->
-            "artist:${target.providerArtist?.id?.value ?: target.name}|${target.neteaseArtistId.orEmpty()}"
+        is SonifyLibraryRoute.Artist -> when {
+            target.providerArtist != null ->
+                "artist:${target.providerArtist.id.sourceId.value}:${target.providerArtist.id.value}"
+            target.neteaseArtistId != null -> "artist:netease:${target.neteaseArtistId}"
+            else -> "artist:sync:${target.syncSource.orEmpty()}:${target.syncResourceId ?: target.name}"
+        }
         SonifyLibraryRoute.Playlists -> "playlists"
         SonifyLibraryRoute.OnlinePlaylists -> "online-playlists"
         SonifyLibraryRoute.LocalSongs -> "local-songs"
         SonifyLibraryRoute.RecentSongs -> "recent-songs"
         SonifyLibraryRoute.DownloadProgress -> "download-progress"
-        is SonifyLibraryRoute.Playlist ->
-            "playlist:${target.localPlaylistKey ?: target.summary.id}"
+        is SonifyLibraryRoute.Playlist -> when {
+            target.cloudPlaylistId != null -> "playlist:cloud:${target.cloudPlaylistId}"
+            target.localPlaylistKey != null -> "playlist:local:${target.localPlaylistKey}"
+            target.summary.providerPlaylist != null ->
+                "playlist:${target.summary.providerPlaylist.id.sourceId.value}:" +
+                    target.summary.providerPlaylist.id.value
+            target.summary.isMeloXLocal -> "playlist:local-favorites:${target.summary.id}"
+            else -> "playlist:netease:${target.summary.id}"
+        }
     }
 
 private fun Long?.orEmpty(): String = this?.toString().orEmpty()

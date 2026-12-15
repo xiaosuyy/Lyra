@@ -6,10 +6,18 @@ import android.media.AudioManager
 import android.os.Build
 import android.provider.Settings
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import com.lladlam.melox.R
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /** The cold-start entry point must not reference any MediaRouter2 platform types. */
 @Composable
@@ -20,16 +28,48 @@ internal fun MeloXAudioOutputDialog(
 ) {
     // The root screen composes this even while closed. Do not create routing
     // callbacks, discover nearby devices or resolve new platform classes then.
-    if (!visible) return
+    // 关闭时先播面板退出动画再真正 onDismiss：closing 期间保持组合，
+    // visible 传 false 让面板走 exit；代次计数防止退出途中重开被旧延迟误关。
+    var closing by remember { mutableStateOf(false) }
+    var closeGeneration by remember { mutableIntStateOf(0) }
+    val scope = rememberCoroutineScope()
+    LaunchedEffect(visible) {
+        if (visible) {
+            closing = false
+            closeGeneration++
+        }
+    }
+    if (!visible && !closing) return
+    val dismissWithExit: () -> Unit = {
+        if (!closing) {
+            closing = true
+            val generation = ++closeGeneration
+            scope.launch {
+                delay(240L)
+                if (generation == closeGeneration) {
+                    closing = false
+                    onDismiss()
+                }
+            }
+        }
+    }
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-        MeloXModernAudioOutputDialog(visible = true, onDismiss = onDismiss, state = state)
+        MeloXModernAudioOutputDialog(
+            visible = visible && !closing,
+            onDismiss = dismissWithExit,
+            state = state,
+        )
     } else {
-        MeloXLegacyAudioOutputDialog(onDismiss, state)
+        MeloXLegacyAudioOutputDialog(visible && !closing, dismissWithExit, state)
     }
 }
 
 @Composable
-private fun MeloXLegacyAudioOutputDialog(onDismiss: () -> Unit, state: MeloXPlaybackUiState) {
+private fun MeloXLegacyAudioOutputDialog(
+    visible: Boolean,
+    onDismiss: () -> Unit,
+    state: MeloXPlaybackUiState,
+) {
     val context = LocalContext.current
     val deviceName = remember(context) {
         runCatching {
@@ -43,7 +83,7 @@ private fun MeloXLegacyAudioOutputDialog(onDismiss: () -> Unit, state: MeloXPlay
         }.getOrNull()
     }
     MeloXLanOutputPanel(
-        visible = true,
+        visible = visible,
         state = state,
         outputName = deviceName ?: stringResource(R.string.player_output_local),
         onLocalOptions = {

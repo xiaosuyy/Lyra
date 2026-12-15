@@ -22,7 +22,11 @@ import com.lladlam.melox.core.provider.local.LocalMusicRepository
 import com.lladlam.melox.core.sync.webdav.WebDavLyraCodec
 import kotlin.math.abs
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 
@@ -45,11 +49,19 @@ object MeloXUnifiedFavorites {
     private const val KeyLyraTombstones = "deleted_lyra_keys"
     private const val KeyAddedAt = "added_keys"
     private const val KeyLyraAddedAt = "added_lyra_keys"
+    private const val KeyMirrorOutbox = "netease_mirror_outbox"
+    private const val KeySourceAccounts = "source_accounts"
+    private const val KeyCurrentNeteaseAccount = "current_netease_account"
+    private const val KeyMirrorNotice = "netease_mirror_notice"
+    private const val KeyMigrationPendingSources = "migration_pending_sources"
     private const val DurationToleranceMs = 10_000L
     private const val PageSize = 100
 
     private val revisionState = mutableIntStateOf(0)
     private val writeLock = Any()
+    /** Serializes outbox flushes; a second concurrent flush is a no-op. */
+    private val flushMutex = Mutex()
+    private val flushScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val snapshotCache = java.util.WeakHashMap<Context, FavoriteSnapshot>()
 
     private data class FavoriteSnapshot(
@@ -62,7 +74,12 @@ object MeloXUnifiedFavorites {
     val revision: Int get() = revisionState.intValue
 
     data class Failure(val source: MusicSource, val message: String)
-    data class Report(val total: Int, val failures: List<Failure>)
+    data class Report(
+        val total: Int,
+        val failures: List<Failure>,
+        /** Sources still needing migration (partial failure / not attempted). */
+        val pendingSources: Set<MusicSource> = emptySet(),
+    )
 
     /**
      * 统一收藏（本地「我喜欢」）是否启用。
@@ -75,22 +92,41 @@ object MeloXUnifiedFavorites {
      * 则保持关闭，不打扰其选择。
      */
     fun enabled(context: Context): Boolean {
+        // Pure read, no write side-effect: legacy installs that never wrote
+        // the flags default to enabled; an explicit user choice wins. The
+        // old implementation wrote initialized/enabled=true on read, which
+        // resurrected unified favorites the user had turned off.
         val preferences = prefs(context)
-        if (!preferences.getBoolean(KeyInitialized, false)) {
-            preferences.edit()
-                .putBoolean(KeyInitialized, true)
-                .putBoolean(KeyEnabled, true)
-                .apply()
+        return if (preferences.contains(KeyEnabled)) {
+            preferences.getBoolean(KeyEnabled, true)
+        } else {
+            true
         }
-        return preferences.getBoolean(KeyEnabled, true)
     }
 
-    fun initialized(context: Context): Boolean =
-        prefs(context).getBoolean(KeyInitialized, false)
+    fun initialized(context: Context): Boolean {
+        val preferences = prefs(context)
+        // Tracks alone do not prove initialization: a partial migration
+        // keeps the sources that loaded, and must stay retryable instead of
+        // looking finished just because some favorites exist.
+        return preferences.getBoolean(KeyInitialized, false) ||
+            preferences.contains(KeyEnabled)
+    }
 
     fun setEnabled(context: Context, enabled: Boolean) {
-        if (enabled && !initialized(context)) return
-        prefs(context).edit().putBoolean(KeyEnabled, enabled).apply()
+        val preferences = prefs(context)
+        // Toggling must not launder a partial migration into "initialized":
+        // while sources are still pending, re-enabling has to offer the
+        // migration retry instead of silently skipping the missing sources.
+        val initialized = when {
+            migrationPendingSources(context).isNotEmpty() -> false
+            enabled -> true
+            else -> preferences.getBoolean(KeyInitialized, false)
+        }
+        preferences.edit()
+            .putBoolean(KeyEnabled, enabled)
+            .putBoolean(KeyInitialized, initialized)
+            .apply()
         bumpRevision()
     }
 
@@ -103,7 +139,7 @@ object MeloXUnifiedFavorites {
             artworkUrl = tracks.firstNotNullOfOrNull { it.artworkUrl?.takeIf(String::isNotBlank) },
             creatorName = "Lyra",
             description = "Lyra本地收藏，不依赖任何音源账号",
-            trackCount = tracks.size,
+            trackCount = distinctLogicalCount(tracks),
             isEditable = false,
         )
     }
@@ -113,10 +149,75 @@ object MeloXUnifiedFavorites {
     fun contains(context: Context, track: MusicTrack): Boolean =
         readSnapshot(context).index.contains(track)
 
-    /** Toggles one logical song and returns its new favorite state. */
-    fun toggle(context: Context, track: MusicTrack): Boolean = synchronized(writeLock) {
+    /**
+     * Toggles one logical song and returns its new favorite state. The
+     * desired state is computed from the store and applied under the same
+     * lock hold, so a double-tap (or a concurrent toggle from another
+     * surface) cannot compute both desired states from one stale snapshot
+     * and land on the wrong final state.
+     */
+    fun toggle(
+        context: Context,
+        track: MusicTrack,
+        neteaseAccountId: Long? = null,
+    ): Boolean = synchronized(writeLock) {
         val favorite = !contains(context, track)
+        setFavorite(context, track, favorite, neteaseAccountId = neteaseAccountId)
+    }
+
+    /** Sources whose migration failed or was not attempted yet. */
+    fun migrationPendingSources(context: Context): Set<MusicSource> {
+        val raw = prefs(context).getString(KeyMigrationPendingSources, null).orEmpty()
+        if (raw.isBlank()) return emptySet()
+        val values = raw.split(',').map(String::trim).toSet()
+        return MusicSource.entries.filter { it.storageValue in values }.toSet()
+    }
+
+    /** One-shot user-visible notice from the mirror outbox (legacy binding). */
+    fun consumeMirrorNotice(context: Context): String? = synchronized(writeLock) {
+        val notice = prefs(context).getString(KeyMirrorNotice, null)?.takeIf(String::isNotBlank)
+        if (notice != null) prefs(context).edit().remove(KeyMirrorNotice).apply()
+        notice
+    }
+
+    /** External wholesale replacement (local backup import): drop caches. */
+    fun notifyExternalChange(context: Context) {
+        synchronized(writeLock) { snapshotCache.remove(context.applicationContext) }
+        bumpRevision()
+    }
+
+    /**
+     * Single favorite write facade: local unified favorites + persistent
+     * NetEase mirror outbox. Every entry point should call this (or [toggle])
+     * instead of writing local and mirroring ad hoc, so a failed/offline
+     * mirror is retried instead of silently diverging.
+     *
+     * [neteaseAccountId] is the account the user is acting as, when known.
+     * Mirror entries are bound to that account and only flush while the same
+     * account is signed in. Legacy entries without an account are bound to
+     * the signed-in account at flush time with a user-visible notice
+     * ([consumeMirrorNotice]), never silently. Returns the favorite state.
+     */
+    fun setFavorite(
+        context: Context,
+        track: MusicTrack,
+        favorite: Boolean,
+        mirrorToNetease: Boolean = true,
+        neteaseAccountId: Long? = null,
+    ): Boolean = synchronized(writeLock) {
+        // Local write + outbox enqueue + account binding are one atomic
+        // step: a flush interleaving between them could otherwise send a
+        // stale mirror state or miss the entry it should have sent.
         set(context, track, favorite)
+        if (mirrorToNetease) {
+            neteaseSongIdOf(track)?.let { songId ->
+                enqueueMirror(context, songId, favorite, neteaseAccountId)
+            }
+        }
+        if (neteaseAccountId != null && neteaseAccountId > 0L) {
+            recordSourceAccount(context, track, neteaseAccountId)
+            noteCurrentNeteaseAccount(context, neteaseAccountId)
+        }
         favorite
     }
 
@@ -157,6 +258,271 @@ object MeloXUnifiedFavorites {
 
     fun remove(context: Context, track: MusicTrack) = set(context, track, false)
 
+    /** Count of logical songs (cross-channel duplicates counted once). */
+    fun distinctLogicalCount(tracks: List<MusicTrack>): Int =
+        tracks.distinctBy { logicalKeyOf(it) }.size
+
+    internal fun logicalKeyOf(track: MusicTrack): String {
+        val durationBucket = track.durationMs?.takeIf { it > 0L }?.let { it / 10_000L } ?: -1L
+        return listOf(
+            track.title.trim().lowercase(),
+            track.artists.joinToString("/") { it.name.trim().lowercase() },
+            durationBucket.toString(),
+        ).joinToString("|")
+    }
+
+    /** Account switch (replace/clear): wipe favorites state, keep enabled. */
+    fun clearForAccountChange(context: Context) = synchronized(writeLock) {
+        prefs(context).edit()
+            .putString(KeyTracks, "[]")
+            .putString(KeyTombstones, "{}")
+            .putString(KeyLyraTombstones, "{}")
+            .putString(KeyAddedAt, "{}")
+            .putString(KeyLyraAddedAt, "{}")
+            .putString(KeyMirrorOutbox, "[]")
+            .putString(KeySourceAccounts, "{}")
+            .remove(KeyMirrorNotice)
+            .remove(KeyMigrationPendingSources)
+            .putBoolean(KeyInitialized, true)
+            .apply()
+        snapshotCache.remove(context.applicationContext)
+        bumpRevision()
+    }
+
+    // —— NetEase mirror outbox ——
+
+    data class MirrorEntry(
+        val songId: Long,
+        val liked: Boolean,
+        /** Account that requested the mirror; 0 = legacy/unknown. */
+        val accountId: Long,
+        val attempts: Int,
+        val updatedAt: Long,
+    )
+
+    fun pendingMirrorEntries(context: Context): List<MirrorEntry> = readMirrorOutbox(context)
+
+    /** Record which NetEase account is currently signed in (login/UI hook). */
+    fun noteCurrentNeteaseAccount(context: Context, accountId: Long) {
+        if (accountId <= 0L) return
+        prefs(context).edit().putLong(KeyCurrentNeteaseAccount, accountId).apply()
+    }
+
+    fun currentNeteaseAccount(context: Context): Long =
+        prefs(context).getLong(KeyCurrentNeteaseAccount, 0L)
+
+    /** Account a favorite was recorded under, if known. */
+    fun sourceAccountOf(context: Context, track: MusicTrack): Long? {
+        val raw = prefs(context).getString(KeySourceAccounts, null) ?: return null
+        val value = runCatching { org.json.JSONObject(raw) }.getOrNull() ?: return null
+        return value.optLong(identityKeyOf(track), 0L).takeIf { it > 0L }
+    }
+
+    private fun recordSourceAccount(context: Context, track: MusicTrack, accountId: Long) {
+        val raw = prefs(context).getString(KeySourceAccounts, null)
+        val value = raw?.let { runCatching { org.json.JSONObject(it) }.getOrNull() }
+            ?: org.json.JSONObject()
+        value.put(identityKeyOf(track), accountId)
+        prefs(context).edit().putString(KeySourceAccounts, value.toString()).apply()
+    }
+
+    private fun neteaseSongIdOf(track: MusicTrack): Long? {
+        (track.providerMetadata as? ProviderTrackMetadata.Netease)?.let { return it.numericId }
+        return if (track.id.sourceId.builtIn == MusicSource.Netease) {
+            track.id.value.toLongOrNull()?.takeIf { it > 0L }
+        } else {
+            null
+        }
+    }
+
+    private fun enqueueMirror(
+        context: Context,
+        songId: Long,
+        liked: Boolean,
+        accountId: Long?,
+    ) = synchronized(writeLock) {
+        val boundAccount = accountId?.takeIf { it > 0L } ?: currentNeteaseAccount(context)
+        val entries = readMirrorOutbox(context)
+            .filterNot { it.songId == songId && it.accountId == boundAccount }
+            .toMutableList()
+        entries += MirrorEntry(songId, liked, boundAccount, 0, System.currentTimeMillis())
+        writeMirrorOutbox(context, entries)
+    }
+
+    private fun readMirrorOutbox(context: Context): List<MirrorEntry> {
+        val raw = prefs(context).getString(KeyMirrorOutbox, null) ?: return emptyList()
+        val array = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
+        return buildList {
+            for (index in 0 until array.length()) {
+                val value = array.optJSONObject(index) ?: continue
+                val songId = value.optLong("songId", 0L)
+                if (songId <= 0L) continue
+                add(
+                    MirrorEntry(
+                        songId = songId,
+                        liked = value.optBoolean("liked", true),
+                        accountId = value.optLong("accountId", 0L),
+                        attempts = value.optInt("attempts", 0),
+                        updatedAt = value.optLong("updatedAt", 0L),
+                    ),
+                )
+            }
+        }
+    }
+
+    private fun writeMirrorOutbox(context: Context, entries: List<MirrorEntry>) {
+        val array = JSONArray()
+        entries.forEach { entry ->
+            array.put(
+                org.json.JSONObject()
+                    .put("songId", entry.songId)
+                    .put("liked", entry.liked)
+                    .put("accountId", entry.accountId)
+                    .put("attempts", entry.attempts)
+                    .put("updatedAt", entry.updatedAt),
+            )
+        }
+        prefs(context).edit().putString(KeyMirrorOutbox, array.toString()).apply()
+    }
+
+    /**
+     * Fire-and-forget flush on our own IO scope. Callers that hold another
+     * lock (e.g. the WebDAV sync mutex) must use this instead of awaiting
+     * [flushMirrorOutbox], so mirror network I/O never blocks that lock.
+     */
+    fun scheduleMirrorFlush(context: Context) {
+        val app = context.applicationContext
+        flushScope.launch { runCatching { flushMirrorOutbox(app) } }
+    }
+
+    /**
+     * Flush pending NetEase mirror writes. Only entries bound to the
+     * currently signed-in account are sent; entries from a previous account
+     * stay queued instead of being written into the wrong account's
+     * "我喜欢". Legacy unbound entries (accountId=0, written before account
+     * binding existed) are first bound to the signed-in account and a
+     * user-visible notice is recorded ([consumeMirrorNotice]) — they are
+     * never silently written into whatever account happens to be signed in.
+     *
+     * Concurrency: flushes are serialized by [flushMutex] (a concurrent
+     * flush returns 0 immediately; the running one covers the queue), the
+     * network call itself holds no lock, and each entry is removed /
+     * attempt-counted individually under [writeLock] only if it is still
+     * the exact entry that was sent — an entry enqueued or re-enqueued
+     * (newer desired state) during the flush is never lost or overwritten
+     * by the flush's bookkeeping. Failures stay queued with an attempt
+     * count. Returns how many entries were delivered.
+     */
+    suspend fun flushMirrorOutbox(context: Context): Int {
+        val app = context.applicationContext
+        if (readMirrorOutbox(app).isEmpty()) return 0
+        if (!flushMutex.tryLock()) return 0
+        try {
+            val cookie = NeteaseSessionStore.readCookie(app)
+            if (!NeteaseSessionStore.containsMusicU(cookie)) return 0
+            val accountId = try {
+                NeteaseSearchClient(cookieProvider = { cookie }).accountProfile().userId
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                return 0
+            }
+            if (accountId <= 0L) return 0
+            noteCurrentNeteaseAccount(app, accountId)
+            bindLegacyMirrorEntries(app, accountId)
+            val client = com.lladlam.melox.core.network.NeteaseMusicOperationsClient(
+                cookieProvider = { cookie },
+            )
+            var delivered = 0
+            for (entry in readMirrorOutbox(app)) {
+                if (entry.accountId != accountId) continue
+                val ok = try {
+                    client.setSongLiked(entry.songId, entry.liked)
+                    true
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    false
+                }
+                synchronized(writeLock) {
+                    val current = readMirrorOutbox(app)
+                    // Only touch the entry if it is unchanged since it was
+                    // sent; a re-enqueue during the network call carries a
+                    // newer updatedAt/desired state and must survive.
+                    val unchanged = current.any {
+                        it.songId == entry.songId &&
+                            it.accountId == entry.accountId &&
+                            it.liked == entry.liked &&
+                            it.updatedAt == entry.updatedAt
+                    }
+                    if (unchanged) {
+                        writeMirrorOutbox(
+                            app,
+                            if (ok) {
+                                current.filterNot {
+                                    it.songId == entry.songId && it.accountId == entry.accountId
+                                }
+                            } else {
+                                current.map {
+                                    if (it.songId == entry.songId &&
+                                        it.accountId == entry.accountId
+                                    ) {
+                                        it.copy(attempts = it.attempts + 1)
+                                    } else {
+                                        it
+                                    }
+                                }
+                            },
+                        )
+                    }
+                }
+                if (ok) delivered++
+            }
+            return delivered
+        } finally {
+            flushMutex.unlock()
+        }
+    }
+
+    /**
+     * Binds legacy unbound entries to [accountId] and records an explicit
+     * notice for the UI. Binding happens before sending, so a failed send
+     * retries as a normal account-bound entry (and cannot later leak into
+     * yet another account).
+     */
+    private fun bindLegacyMirrorEntries(context: Context, accountId: Long) {
+        var bound = 0
+        synchronized(writeLock) {
+            val entries = readMirrorOutbox(context)
+            if (entries.none { it.accountId == 0L }) return
+            val boundIds = entries.filter { it.accountId == accountId }
+                .mapTo(HashSet()) { it.songId }
+            val updated = entries.mapNotNull { entry ->
+                when {
+                    entry.accountId != 0L -> entry
+                    // A newer bound entry for the same song supersedes the
+                    // legacy one; dropping the stale copy is not silent —
+                    // it is counted in the notice below.
+                    entry.songId in boundIds -> {
+                        bound++
+                        null
+                    }
+                    else -> {
+                        bound++
+                        entry.copy(accountId = accountId)
+                    }
+                }
+            }
+            writeMirrorOutbox(context, updated)
+            prefs(context).edit().putString(
+                KeyMirrorNotice,
+                "有 $bound 条旧版收藏同步记录未绑定网易云账号，已按当前账号绑定并同步；" +
+                    "如非本人操作，请检查网易云「我喜欢」",
+            ).apply()
+        }
+        if (bound > 0) bumpRevision()
+    }
+
     /** WebDAV 恢复：把远端收藏一次性并入本地（按歌曲身份去重，单次落盘）。 */
     fun merge(context: Context, incoming: List<MusicTrack>) = synchronized(writeLock) {
         if (incoming.isEmpty()) return@synchronized
@@ -181,24 +547,64 @@ object MeloXUnifiedFavorites {
      * Lyra 身份的删除墓碑（stableKey → deletedAt），写 WebDAV 快照的
      * playlistSongDeletions（歌单 id=-1001）用。与内部墓碑同刻：取消收藏时双写。
      */
-    fun lyraTombstones(context: Context): Map<String, Long> {
+    fun lyraTombstones(context: Context): Map<String, Long> =
+        lyraTombstoneRecords(context).mapValues { it.value.first }
+
+    /** Lyra tombstones with deleting device preserved: stableKey -> (deletedAt, deviceId). */
+    fun lyraTombstoneRecords(context: Context): Map<String, Pair<Long, String>> {
         val raw = prefs(context).getString(KeyLyraTombstones, null) ?: return emptyMap()
         val value = runCatching { org.json.JSONObject(raw) }.getOrNull() ?: return emptyMap()
         return buildMap {
-            value.keys().forEach { key -> put(key, value.optLong(key)) }
+            value.keys().forEach { key ->
+                val entry = value.optJSONObject(key)
+                if (entry != null) {
+                    put(key, entry.optLong("deletedAt") to entry.optString("deviceId"))
+                } else {
+                    put(key, value.optLong(key) to "")
+                }
+            }
         }
     }
 
     fun restoreLyraTombstones(context: Context, incoming: Map<String, Long>) {
+        restoreLyraTombstoneRecords(context, incoming.mapValues { (_, at) -> at to "" })
+    }
+
+    fun restoreLyraTombstoneRecords(
+        context: Context,
+        incoming: Map<String, Pair<Long, String>>,
+    ) {
         if (incoming.isEmpty()) return
-        val merged = lyraTombstones(context).toMutableMap()
-        incoming.forEach { (key, at) -> merged[key] = maxOf(merged[key] ?: 0L, at) }
-        writeLyraTombstones(context, merged)
+        val merged = lyraTombstoneRecords(context).toMutableMap()
+        incoming.forEach { (key, record) ->
+            val existing = merged[key]
+            merged[key] = when {
+                existing == null -> record
+                record.first > existing.first -> record
+                record.first == existing.first && existing.second.isBlank() -> record
+                else -> existing
+            }
+        }
+        writeLyraTombstoneRecords(context, merged)
     }
 
     private fun writeLyraTombstones(context: Context, tombstones: Map<String, Long>) {
+        writeLyraTombstoneRecords(context, tombstones.mapValues { (_, at) -> at to "" })
+    }
+
+    private fun writeLyraTombstoneRecords(
+        context: Context,
+        tombstones: Map<String, Pair<Long, String>>,
+    ) {
         val value = org.json.JSONObject()
-        tombstones.forEach { (key, at) -> value.put(key, at) }
+        tombstones.forEach { (key, record) ->
+            value.put(
+                key,
+                org.json.JSONObject()
+                    .put("deletedAt", record.first)
+                    .put("deviceId", record.second),
+            )
+        }
         prefs(context).edit().putString(KeyLyraTombstones, value.toString()).apply()
     }
 
@@ -226,7 +632,11 @@ object MeloXUnifiedFavorites {
                     (track.id.sourceId.builtIn == MusicSource.Local ||
                         WebDavLyraCodec.stableKeyOf(track) == null)
             }
-            val effectiveTracks = tracks + preserved
+            // Cross-channel duplicates (QQ + NetEase + local file copies of
+            // one logical song) collapse to a single entry; syncable copies
+            // win over preserved local copies.
+            val effectiveTracks = (tracks + preserved)
+                .distinctBy { logicalKeyOf(it) }
             // Tombstoned keys must also drop the stored record, otherwise
             // mergeFavoriteRecords would keep custom-provider copies alive.
             val removed = (current.map { it.id }.toSet() - effectiveTracks.map { it.id }.toSet()) +
@@ -254,11 +664,18 @@ object MeloXUnifiedFavorites {
         writeTombstones(context, tombstones)
         // Lyra 身份墓碑双写：取消收藏需要以 Lyra stableKey 的形式进快照
         // （歌单 -1001 的 playlistSongDeletions），否则另一台 Lyra 不会删。
-        WebDavLyraCodec.stableKeyOf(track)?.let { lyraKey ->
-            val lyra = lyraTombstones(context).toMutableMap()
-            lyra[lyraKey] = System.currentTimeMillis()
-            writeLyraTombstones(context, lyra)
+        // Tombstone every channel variant of the same logical song currently
+        // stored, so deleting the QQ copy also kills the NetEase copy on
+        // other devices instead of resurrecting through the other channel.
+        val now = System.currentTimeMillis()
+        val records = lyraTombstoneRecords(context).toMutableMap()
+        val variants = readTracks(context).filter { sameSong(it, track) } + track
+        variants.forEach { variant ->
+            WebDavLyraCodec.stableKeyOf(variant)?.let { lyraKey ->
+                records[lyraKey] = now to (records[lyraKey]?.second ?: "")
+            }
         }
+        if (records.isNotEmpty()) writeLyraTombstoneRecords(context, records)
         val added = readAddedAt(context)
         if (key in added) writeAddedAt(context, added - key)
         val lyraAddedAt = readLyraAddedAt(context)
@@ -278,8 +695,8 @@ object MeloXUnifiedFavorites {
             lyraAdded[lyraKey] = System.currentTimeMillis()
             writeLyraAddedAt(context, lyraAdded)
             // 重加清掉 Lyra 墓碑（重加晚于删除则复活）。
-            val lyra = lyraTombstones(context).toMutableMap()
-            if (lyra.remove(lyraKey) != null) writeLyraTombstones(context, lyra)
+            val lyra = lyraTombstoneRecords(context).toMutableMap()
+            if (lyra.remove(lyraKey) != null) writeLyraTombstoneRecords(context, lyra)
         }
     }
 
@@ -290,6 +707,12 @@ object MeloXUnifiedFavorites {
         if (incoming.isEmpty()) return
         val merged = readLyraAddedAt(context).toMutableMap()
         incoming.forEach { (key, at) -> merged[key] = maxOf(merged[key] ?: 0L, at) }
+        // Prune keys for songs no longer favorited (and legacy wrong-space
+        // keys that can never match a stableKey).
+        val present = readTracks(context)
+            .mapNotNull { WebDavLyraCodec.stableKeyOf(it) }
+            .toSet() + incoming.keys
+        merged.keys.retainAll { it in present }
         writeLyraAddedAt(context, merged)
     }
 
@@ -383,7 +806,8 @@ object MeloXUnifiedFavorites {
     suspend fun initialize(context: Context, sources: Set<MusicSource>): Report {
         val report = withContext(Dispatchers.IO) {
             val app = context.applicationContext
-            val existing = readTracks(app)
+            val existingAtStart = readTracks(app)
+            val startKeys = existingAtStart.mapTo(HashSet()) { identityKeyOf(it) }
             val migrated = mutableListOf<MusicTrack>()
             val failures = mutableListOf<Failure>()
             for (source in sources) {
@@ -394,18 +818,82 @@ object MeloXUnifiedFavorites {
                         failures += Failure(source, error.message ?: "${source.displayName} 收藏读取失败")
                     }
             }
-            val merged = TrackAggregation.aggregate(existing + migrated)
-                .mapNotNull { it.recommendation?.track }
-            writeTracks(app, merged, notify = false)
-            val added = readAddedAt(app).toMutableMap()
-            val now = System.currentTimeMillis()
-            merged.forEach { added[identityKeyOf(it)] = maxOf(added[identityKeyOf(it)] ?: 0L, now) }
-            writeAddedAt(app, added)
-            prefs(app).edit()
-                .putBoolean(KeyInitialized, true)
-                .putBoolean(KeyEnabled, true)
-                .apply()
-            Report(merged.size, failures)
+            // The whole read-merge-write runs under writeLock: toggles that
+            // land during the (slow) source loading are re-read here and
+            // cannot be overwritten by the migration result, and no toggle
+            // can slip between this read and the write either.
+            synchronized(writeLock) {
+                val current = readTracks(app)
+                val currentKeys = current.mapTo(HashSet()) { identityKeyOf(it) }
+                val removedDuringMigration = startKeys - currentKeys
+                val tombstones = readTombstones(app)
+                val lyraTombstones = lyraTombstones(app)
+                val addedAt = readAddedAt(app)
+                val acceptable = migrated.filter { track ->
+                    val key = identityKeyOf(track)
+                    if (key in removedDuringMigration) return@filter false
+                    // Respect delete tombstones: a song the user unfavorited
+                    // must not be resurrected by re-running migration. Only
+                    // a re-add newer than the tombstone revives it.
+                    val deletedAt = maxOf(
+                        tombstones[key] ?: 0L,
+                        WebDavLyraCodec.stableKeyOf(track)?.let { lyraTombstones[it] } ?: 0L,
+                    )
+                    deletedAt == 0L || (addedAt[key] ?: 0L) > deletedAt
+                }
+                val merged = TrackAggregation.aggregate(current + acceptable)
+                    .mapNotNull { it.recommendation?.track }
+                writeTracks(app, merged, notify = false)
+                // Preserve existing addedAt exactly (sorting + tombstone
+                // comparisons): refreshing it to now would resurrect songs
+                // against newer delete tombstones from other devices. Only
+                // genuinely new entries (not present before this migration)
+                // are stamped now; pre-existing entries that lack a stamp
+                // stay unstamped rather than looking freshly re-added.
+                val now = System.currentTimeMillis()
+                val mergedAdded = readAddedAt(app).toMutableMap()
+                val mergedLyraAdded = readLyraAddedAt(app).toMutableMap()
+                merged.forEach { track ->
+                    val key = identityKeyOf(track)
+                    if (key !in currentKeys && key !in mergedAdded) {
+                        mergedAdded[key] = now
+                    }
+                    val lyraKey = WebDavLyraCodec.stableKeyOf(track)
+                    if (lyraKey != null && key !in currentKeys && lyraKey !in mergedLyraAdded) {
+                        mergedLyraAdded[lyraKey] = now
+                    }
+                }
+                val presentKeys = merged.mapTo(HashSet()) { identityKeyOf(it) }
+                mergedAdded.keys.retainAll { it in presentKeys }
+                writeAddedAt(app, mergedAdded)
+                val presentLyraKeys = merged
+                    .mapNotNull { WebDavLyraCodec.stableKeyOf(it) }
+                    .toSet()
+                mergedLyraAdded.keys.retainAll { it in presentLyraKeys }
+                writeLyraAddedAt(app, mergedLyraAdded)
+                // Partial failure stays retryable: failed (and previously
+                // pending but unattempted) sources are persisted, and the
+                // playlist is NOT marked initialized until every pending
+                // source has migrated. What did load is kept.
+                val pending = (migrationPendingSources(app) - sources) +
+                    failures.map { it.source }.toSet()
+                val editor = prefs(app).edit()
+                if (pending.isEmpty()) {
+                    editor.putBoolean(KeyInitialized, true)
+                        .putBoolean(KeyEnabled, true)
+                        .remove(KeyMigrationPendingSources)
+                } else {
+                    editor.putString(
+                        KeyMigrationPendingSources,
+                        pending.joinToString(",") { it.storageValue },
+                    )
+                    // Explicitly not initialized, even if an older build
+                    // left the flag set while sources were still missing.
+                    editor.putBoolean(KeyInitialized, false)
+                }
+                editor.apply()
+                Report(merged.size, failures, pending)
+            }
         }
         bumpRevision()
         return report

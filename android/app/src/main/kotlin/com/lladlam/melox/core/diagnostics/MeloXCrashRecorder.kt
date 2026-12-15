@@ -82,7 +82,7 @@ object MeloXCrashRecorder {
         val files = reportFiles(context).takeLast(limit.coerceAtLeast(0))
         if (files.isEmpty()) return ""
         return files.joinToString(separator = "\n") { file ->
-            runCatching { file.readText() }.getOrElse { "（无法读取 ${file.name}）" }
+            runCatching { MeloXLogRedactor.redact(file.readText()) }.getOrElse { "（无法读取 ${file.name}）" }
         }
     }
 
@@ -136,7 +136,8 @@ object MeloXCrashRecorder {
             append(writer.toString())
         }
 
-        target.writeText(text)
+        // Exception messages can embed signed URLs / cookies; store redacted.
+        target.writeText(MeloXLogRedactor.redact(text))
         prune(dir)
     }
 

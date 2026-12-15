@@ -22,8 +22,18 @@ class PluginManager(
 
     data class LoadedProvider(val provider: MusicProvider, val resources: Closeable)
     enum class Status { Disabled, Enabled, Failed }
-    data class State(val manifest: PluginManifest, val status: Status, val error: String? = null,
-        val publisher: PluginPackageTrust.Publisher? = null, val archiveSha256: String = "", val integrityChecked: Boolean = false)
+    data class State(
+        val manifest: PluginManifest,
+        val status: Status,
+        val error: String? = null,
+        val publisher: PluginPackageTrust.Publisher? = null,
+        val archiveSha256: String = "",
+        val integrityChecked: Boolean = false,
+        /** Consecutive enable/restore failures; reset by a successful enable or explicit clearing. */
+        val failureCount: Int = 0,
+        /** True once the circuit breaker tripped: restore skips this plugin until the user acts. */
+        val autoDisabled: Boolean = false,
+    )
 
     private val lock = Any()
     private val loaded = mutableMapOf<SourceId, LoadedProvider>()
@@ -33,29 +43,80 @@ class PluginManager(
     val damagedPackages = damaged.asStateFlow()
     private val recoveryIssue = MutableStateFlow<String?>(null)
     val recoveryError = recoveryIssue.asStateFlow()
+    // In-memory overlay of the persisted counters, so the breaker still works
+    // within this process even if a counter write fails.
+    private val failureCounts = mutableMapOf<SourceId, Int>()
+    private val autoDisabledSources = mutableSetOf<SourceId>()
+    // Set by resetEnabledState so a failed counter-file clear cannot resurrect
+    // stale counts from disk later in this process.
+    private var failureCountsCleared = false
+
     fun resetEnabledState() = synchronized(lock) {
         checkOpen()
         store.setEnabledSources(emptySet())
+        runCatching { store.clearFailureCounts() }
+        failureCounts.clear()
+        failureCountsCleared = true
+        autoDisabledSources.clear()
         loaded.forEach { (source, item) -> registry.unregisterDynamic(source); runCatching { item.resources.close() } }
         loaded.clear()
         recoveryIssue.value = null
         restore()
     }
     fun publisherFingerprint(source: SourceId): String? = synchronized(lock) { store.publisherFingerprint(source) }
-    fun dismissDamaged(storageKey: String) = synchronized(lock) {
-        store.dismissDamaged(storageKey)
+    fun trustRecordCorrupt(source: SourceId): Boolean = synchronized(lock) {
+        runCatching { store.trustRecordCorrupt(source) }.getOrDefault(false)
+    }
+    /** Deletes the local publisher trust (TOFU) record so a corrupt record can be re-established by re-importing. */
+    fun resetPublisherTrust(source: SourceId): Boolean = synchronized(lock) {
+        checkOpen()
+        store.resetPublisherTrust(source)
+    }
+    /** Returns true when a quarantined copy actually existed and was removed. */
+    fun dismissDamaged(storageKey: String): Boolean = synchronized(lock) {
+        val removed = store.dismissDamaged(storageKey)
         damaged.value = damaged.value.filterNot { it.storageKey == storageKey }
+        removed
+    }
+    /** Returns true when an unfinished-update recovery record actually existed and was removed. */
+    fun dismissTransaction(storageKey: String): Boolean = synchronized(lock) {
+        val removed = store.dismissTransaction(storageKey)
+        damaged.value = damaged.value.filterNot { it.storageKey == storageKey }
+        removed
+    }
+    /** Re-scans stored packages, retrying quarantine moves and transaction recovery. */
+    fun refreshDamagedPackages(): List<PluginPackageStore.Installed> = synchronized(lock) {
+        checkOpen()
+        val found = store.installed().filter { it.manifest == null }
+        damaged.value = found
+        found
     }
     fun diagnostics(source: SourceId): List<String> = synchronized(lock) {
-        val entry = state.value[source] ?: return@synchronized listOf("插件未安装：${source.value}")
+        val entry = state.value[source] ?: return@synchronized listOf("该插件未安装或已被卸载")
         buildList {
-            add("${source.value} · ${entry.manifest.version} · API ${entry.manifest.apiVersion} · ${entry.status}")
-            entry.error?.let { add("宿主错误：$it · ${PluginErrors.message(it)}") }
+            add("插件：${entry.manifest.name}（${source.value}）")
+            add("版本 ${entry.manifest.version} · 插件 API ${entry.manifest.apiVersion}")
+            val statusLabel = when (entry.status) {
+                Status.Enabled -> "已启用"
+                Status.Disabled -> "已禁用"
+                Status.Failed -> "启用失败（连续失败 ${entry.failureCount} 次）"
+            }
+            add("状态：$statusLabel")
+            if (entry.autoDisabled) add("已因连续启用失败自动禁用，清除失败记录后可重新启用")
+            entry.error?.let { add("最近错误：${PluginErrors.message(it)}") }
             runCatching { readPersistentDiagnostics(source) }.fold(
-                onSuccess = { addAll(it) }, onFailure = { add("持久诊断无法读取，原文件已保留，可清除后重试") })
+                onSuccess = { addAll(it) }, onFailure = { add("历史诊断记录无法读取，原文件已保留，可清除后重试") })
             val runtime = loaded[source]?.resources as? PluginRuntime
-            runtime?.logs()?.takeLast(30)?.forEach { add("${it.level}: ${it.message}") }
-            if (runtime == null) add("运行时未加载")
+            runtime?.logs()?.takeLast(30)?.forEach {
+                val level = when (it.level) {
+                    "error" -> "错误"
+                    "warn" -> "警告"
+                    "info" -> "信息"
+                    else -> "日志"
+                }
+                add("$level：${it.message}")
+            }
+            if (runtime == null) add("插件运行时当前未加载（未启用或启用失败）")
         }
     }
     fun clearDiagnostics(source: SourceId) = synchronized(lock) {
@@ -68,13 +129,15 @@ class PluginManager(
     fun install(archive: ByteArray, approvedPublisherArchive: String? = null): PluginManifest = synchronized(lock) {
         checkOpen()
         val candidate = PluginArchiveReader.read(archive)
-        require(store.read(candidate.manifest.sourceId) == null) { "plugin already installed" }
+        if (store.read(candidate.manifest.sourceId) != null) throw PluginException("ALREADY_INSTALLED")
         val remembered = store.publisherFingerprint(candidate.manifest.sourceId)
-        require(remembered == null || remembered == (candidate.publisher?.fingerprint ?: PluginPackageTrust.UNSIGNED) || approvedPublisherArchive == candidate.archiveSha256) {
-            "PUBLISHER_CHANGE_APPROVAL_REQUIRED"
-        }
+        if (remembered != null &&
+            remembered != (candidate.publisher?.fingerprint ?: PluginPackageTrust.UNSIGNED) &&
+            approvedPublisherArchive != candidate.archiveSha256
+        ) throw PluginException("PUBLISHER_CHANGE_APPROVAL_REQUIRED")
         store.setEnabledSources(store.enabledSources() - candidate.manifest.sourceId)
         val manifest = store.install(archive)
+        resetFailureCount(manifest.sourceId)
         publish(State(manifest, Status.Disabled))
         manifest
     }
@@ -84,16 +147,33 @@ class PluginManager(
         val installed = store.installed()
         damaged.value = installed.filter { it.manifest == null }
         val desired = try { store.enabledSources() } catch (error: Exception) {
-            recoveryIssue.value = "插件启用状态无法读取：${error.javaClass.simpleName}。包和用户数据已保留，可重置为全部禁用。"
+            recoveryIssue.value = PluginErrors.describe(error)
             emptySet()
         }
         installed.forEach { item ->
             val manifest = item.manifest ?: return@forEach
             if (manifest.sourceId !in loaded) {
-                publish(State(manifest, Status.Disabled))
-                if (manifest.sourceId in desired) {
-                    try { enable(manifest.sourceId) }
-                    catch (error: Exception) { publish(State(manifest, Status.Failed, PluginErrors.code(error))) }
+                val failures = failureCount(manifest.sourceId)
+                when {
+                    manifest.sourceId in desired && failures >= MAX_CONSECUTIVE_FAILURES -> {
+                        // Circuit breaker: do not retry-restore a repeatedly failing
+                        // plugin on every launch. It stays Failed/auto-disabled
+                        // until the user clears the failure record or re-enables.
+                        autoDisabledSources += manifest.sourceId
+                        runCatching { store.setEnabledSources(store.enabledSources() - manifest.sourceId) }
+                        publish(State(manifest, Status.Failed, "PLUGIN_AUTO_DISABLED"))
+                    }
+                    manifest.sourceId in desired -> {
+                        publish(State(manifest, Status.Disabled))
+                        try { enable(manifest.sourceId) }
+                        catch (_: Exception) { /* enable() already published the Failed state */ }
+                    }
+                    failures >= MAX_CONSECUTIVE_FAILURES -> {
+                        autoDisabledSources += manifest.sourceId
+                        publish(State(manifest, Status.Failed, "PLUGIN_AUTO_DISABLED"))
+                    }
+                    failures > 0 -> publish(State(manifest, Status.Failed))
+                    else -> publish(State(manifest, Status.Disabled))
                 }
             }
         }
@@ -103,29 +183,43 @@ class PluginManager(
     fun enable(source: SourceId) = synchronized(lock) {
         checkOpen()
         if (source in loaded) return@synchronized
-        val plugin = store.read(source) ?: error("plugin is not installed")
-        val pinned = store.publisherFingerprint(source)
-        require(pinned == null || pinned == (plugin.publisher?.fingerprint ?: PluginPackageTrust.UNSIGNED)) { "PUBLISHER_RECORD_MISMATCH" }
-        val candidate = try { factory.prepare(plugin) }
-        catch (error: Exception) {
-            publish(State(plugin.manifest, Status.Failed, PluginErrors.code(error)))
-            throw error
-        }
+        var manifest: PluginManifest? = state.value[source]?.manifest
         try {
-            require(candidate.provider.sourceId == source) { "provider identity mismatch" }
-            registry.registerDynamic(candidate.provider, enabled = false)
+            val plugin = store.read(source) ?: throw PluginException("NOT_INSTALLED")
+            manifest = plugin.manifest
+            val pinned = store.publisherFingerprint(source)
+            if (pinned != null && pinned != (plugin.publisher?.fingerprint ?: PluginPackageTrust.UNSIGNED)) {
+                throw PluginException("PUBLISHER_RECORD_MISMATCH")
+            }
+            val candidate = factory.prepare(plugin)
             try {
-                store.setEnabledSources(store.enabledSources() + source)
+                if (candidate.provider.sourceId != source) throw PluginException("PROVIDER_IDENTITY_MISMATCH")
+                registry.registerDynamic(candidate.provider, enabled = false)
+                try {
+                    store.setEnabledSources(store.enabledSources() + source)
+                } catch (error: Throwable) {
+                    registry.unregisterDynamic(source)
+                    throw error
+                }
+                loaded[source] = candidate
+                registry.setDynamicEnabled(source, true)
             } catch (error: Throwable) {
-                registry.unregisterDynamic(source)
+                runCatching { candidate.resources.close() }
                 throw error
             }
-            loaded[source] = candidate
-            registry.setDynamicEnabled(source, true)
+            resetFailureCount(source)
             publish(State(plugin.manifest, Status.Enabled))
-        } catch (error: Throwable) {
-            runCatching { candidate.resources.close() }
-            publish(State(plugin.manifest, Status.Failed, PluginErrors.code(error)))
+        } catch (error: Exception) {
+            val failures = recordFailure(source)
+            manifest?.let {
+                publish(
+                    State(
+                        it, Status.Failed,
+                        if (failures >= MAX_CONSECUTIVE_FAILURES) "PLUGIN_AUTO_DISABLED"
+                        else PluginErrors.code(error),
+                    ),
+                )
+            }
             throw error
         }
     }
@@ -137,7 +231,18 @@ class PluginManager(
         store.setEnabledSources(store.enabledSources() - source)
         registry.unregisterDynamic(source)
         loaded.remove(source)?.let { runCatching { it.resources.close() } }
+        resetFailureCount(source)
         state.value[source]?.let { publish(it.copy(status = Status.Disabled, error = null)) }
+    }
+
+    /** Clears the consecutive-failure record (and auto-disable) without enabling the plugin. */
+    fun clearFailure(source: SourceId) = synchronized(lock) {
+        checkOpen()
+        resetFailureCount(source)
+        state.value[source]?.let {
+            if (it.status == Status.Failed) publish(it.copy(status = Status.Disabled, error = null))
+            else publish(it)
+        }
     }
 
     fun update(source: SourceId, archive: ByteArray, approvedManifest: PluginManifest? = null, approvedPublisherArchive: String? = null): PluginManifest = synchronized(lock) {
@@ -147,15 +252,15 @@ class PluginManager(
         var candidate: LoadedProvider? = null
         try {
             val manifest = store.update(source, archive) { plugin ->
-                val priorPackage = store.read(source) ?: error("plugin is not installed")
+                val priorPackage = store.read(source) ?: throw PluginException("NOT_INSTALLED")
                 PluginPackageTrust.requireUpdate(priorPackage, plugin, approvedPublisherArchive)
                 val prior = priorPackage.manifest
-                require(!PluginPermissions.expands(prior, plugin.manifest) || approvedManifest == plugin.manifest) {
-                    "PLUGIN_PERMISSION_APPROVAL_REQUIRED"
+                if (PluginPermissions.expands(prior, plugin.manifest) && approvedManifest != plugin.manifest) {
+                    throw PluginException("PLUGIN_PERMISSION_APPROVAL_REQUIRED")
                 }
                 // Check even disabled upgrades so a broken entry does not replace the recoverable package.
                 candidate = factory.prepare(plugin)
-                require(candidate!!.provider.sourceId == source) { "provider identity mismatch" }
+                if (candidate!!.provider.sourceId != source) throw PluginException("PROVIDER_IDENTITY_MISMATCH")
                 val validation = com.lladlam.melox.core.music.provider.DynamicMusicProviders()
                 validation.register(candidate!!.provider)
             }
@@ -165,6 +270,8 @@ class PluginManager(
                 candidate = null
                 runCatching { previous.resources.close() }
             }
+            // A successfully validated new version starts with a clean failure record.
+            resetFailureCount(source)
             publish(State(manifest, if (previous != null) Status.Enabled else Status.Disabled))
             manifest
         } finally {
@@ -176,6 +283,8 @@ class PluginManager(
         disable(source)
         store.uninstall(source)
         state.value = state.value - source
+        failureCounts.remove(source)
+        autoDisabledSources.remove(source)
         // Persistent diagnostics belong to the removed identity; otherwise an
         // uninstalled plugin leaves a file no UI entry can reach.
         runCatching { erasePersistentDiagnostics(source) }
@@ -236,10 +345,46 @@ class PluginManager(
         state.value = emptyMap()
     }
 
-    private fun publish(value: State) {
-        val installed = store.read(value.manifest.sourceId)
-        state.value = state.value + (value.manifest.sourceId to value.copy(publisher = installed?.publisher,
-            archiveSha256 = installed?.archiveSha256.orEmpty(), integrityChecked = installed?.integrityChecked == true))
+    private fun failureCount(source: SourceId): Int =
+        failureCounts.getOrPut(source) {
+            if (failureCountsCleared) 0
+            else runCatching { store.failureCount(source) }.getOrDefault(0).coerceAtLeast(0)
+        }
+
+    /** Records one consecutive enable/restore failure; trips the breaker at the threshold. */
+    private fun recordFailure(source: SourceId): Int {
+        val failures = failureCount(source) + 1
+        failureCounts[source] = failures
+        runCatching { store.setFailureCount(source, failures) }
+        if (failures >= MAX_CONSECUTIVE_FAILURES) {
+            autoDisabledSources += source
+            // Auto-disable durably so the next launch does not retry-restore it.
+            runCatching { store.setEnabledSources(store.enabledSources() - source) }
+        }
+        return failures
     }
-    private fun checkOpen() { check(!closed) { "plugin manager is closed" } }
+
+    private fun resetFailureCount(source: SourceId) {
+        failureCounts[source] = 0
+        autoDisabledSources.remove(source)
+        runCatching { store.setFailureCount(source, 0) }
+    }
+
+    private fun publish(value: State) {
+        val installed = runCatching { store.read(value.manifest.sourceId) }.getOrNull()
+        val source = value.manifest.sourceId
+        state.value = state.value + (source to value.copy(
+            publisher = installed?.publisher,
+            archiveSha256 = installed?.archiveSha256.orEmpty(),
+            integrityChecked = installed?.integrityChecked == true,
+            failureCount = failureCount(source),
+            autoDisabled = value.autoDisabled || source in autoDisabledSources,
+        ))
+    }
+    private fun checkOpen() { if (closed) throw PluginException("MANAGER_CLOSED") }
+
+    companion object {
+        /** Consecutive enable/restore failures after which a plugin is auto-disabled. */
+        const val MAX_CONSECUTIVE_FAILURES = 3
+    }
 }

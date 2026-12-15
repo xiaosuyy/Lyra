@@ -18,7 +18,24 @@ object MeloXPlaybackModeRuntime {
         internal set
     var smartQueueEnabled by mutableStateOf(false)
         internal set
+    /** How many times the explicit shuffle order has wrapped in this process. */
+    var shuffleWrapCount by mutableStateOf(0)
+        internal set
+    /** Entry id that was current when the last wrap reshuffle was applied. */
+    var lastShuffleWrapEntryId: String? = null
+        internal set
 }
+
+/** Point-in-time copy of every playback mode, for together-takeover restore. */
+data class MeloXPlaybackModeSnapshot(
+    val shuffle: Boolean,
+    val autoplay: Boolean,
+    val autoMix: Boolean,
+    val heartMode: Boolean,
+    val heartModeActive: Boolean,
+    val smartQueue: Boolean,
+    val repeatMode: Int,
+)
 
 object MeloXPlaybackModePreferences {
     private const val NAME = "melox_playback_modes"
@@ -142,12 +159,96 @@ object MeloXPlaybackModePreferences {
         preferences(context).edit().putFloat(key, value).apply()
     }
 
+    fun captureSnapshot(context: Context): MeloXPlaybackModeSnapshot = MeloXPlaybackModeSnapshot(
+        shuffle = shuffle(context),
+        autoplay = autoplay(context),
+        autoMix = autoMix(context),
+        heartMode = heartMode(context),
+        heartModeActive = MeloXPlaybackModeRuntime.heartModeActive,
+        smartQueue = smartQueue(context),
+        repeatMode = repeatMode(context),
+    )
+
+    /**
+     * Restores a [captureSnapshot]. Repeat mode is only persisted here; the
+     * caller must also assign `player.repeatMode = snapshot.repeatMode`
+     * (and re-apply explicit shuffle ordering if it wants the timeline
+     * re-shuffled — the persisted timeline order itself is restored from
+     * the queue snapshot, so normally it must NOT be re-shuffled).
+     */
+    fun restoreSnapshot(context: Context, snapshot: MeloXPlaybackModeSnapshot) {
+        setShuffle(context, snapshot.shuffle)
+        setAutoplay(context, snapshot.autoplay)
+        setAutoMix(context, snapshot.autoMix)
+        setHeartMode(context, snapshot.heartMode)
+        setSmartQueue(context, snapshot.smartQueue)
+        setRepeatMode(context, snapshot.repeatMode)
+        MeloXPlaybackModeRuntime.heartModeActive = snapshot.heartModeActive
+    }
+
+    /**
+     * Records that playback wrapped from the last queue item back to the
+     * first while explicit shuffle is on. Returns true when the caller
+     * should reshuffle the future timeline (see
+     * `PlaybackCommands.reshuffleOnWrap`). The same wrap (same entry id)
+     * is only counted once, so a monitor tick re-observing the wrap does
+     * not reshuffle repeatedly.
+     */
+    fun onShuffleWrap(context: Context, wrappedToEntryId: String?): Boolean {
+        if (!shuffle(context)) return false
+        if (wrappedToEntryId != null &&
+            wrappedToEntryId == MeloXPlaybackModeRuntime.lastShuffleWrapEntryId
+        ) return false
+        MeloXPlaybackModeRuntime.lastShuffleWrapEntryId = wrappedToEntryId
+        MeloXPlaybackModeRuntime.shuffleWrapCount += 1
+        return true
+    }
+
+    fun clearShuffleWrapState() {
+        MeloXPlaybackModeRuntime.shuffleWrapCount = 0
+        MeloXPlaybackModeRuntime.lastShuffleWrapEntryId = null
+    }
+
+    /**
+     * Insertion index for a "play next" / "add to queue" manual item:
+     * appended after the existing manual block that follows the current
+     * item, so consecutive play-next requests play FIFO (first requested,
+     * first played) instead of LIFO. [queueOrigins] is the origin extra
+     * of every queue item in timeline order.
+     */
+    fun manualBlockInsertionIndex(
+        queueOrigins: List<String?>,
+        currentIndex: Int,
+        manualOrigin: String,
+    ): Int {
+        if (queueOrigins.isEmpty()) return 0
+        val current = currentIndex.coerceIn(-1, queueOrigins.lastIndex)
+        var insertion = current + 1
+        while (insertion < queueOrigins.size && queueOrigins[insertion] == manualOrigin) {
+            insertion += 1
+        }
+        return insertion.coerceIn(0, queueOrigins.size)
+    }
+
+    /** Endless/autoplay additions allowed before the queue must be trimmed. */
+    fun endlessAdditionAllowance(queueSize: Int, requested: Int): Int =
+        requested.coerceAtLeast(0).coerceAtMost(
+            (MAX_ENDLESS_QUEUE_ITEMS - queueSize).coerceAtLeast(0),
+        )
+
+    const val MAX_ENDLESS_QUEUE_ITEMS = 500
+    /** History items kept behind the current item when trimming endless growth. */
+    const val ENDLESS_KEEP_BEHIND = 50
+
+
     fun reset(context: Context) {
         MeloXPlaybackModeRuntime.shuffleEnabled = false
         MeloXPlaybackModeRuntime.autoplayEnabled = false
         MeloXPlaybackModeRuntime.autoMixEnabled = false
         MeloXPlaybackModeRuntime.heartModeEnabled = false
         MeloXPlaybackModeRuntime.smartQueueEnabled = false
+        MeloXPlaybackModeRuntime.heartModeActive = false
+        clearShuffleWrapState()
         preferences(context).edit().clear().apply()
     }
 }

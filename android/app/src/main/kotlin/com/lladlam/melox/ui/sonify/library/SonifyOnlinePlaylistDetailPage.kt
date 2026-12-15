@@ -13,6 +13,8 @@
  */
 package com.lladlam.melox.ui.sonify.library
 
+import com.lladlam.melox.ui.meloXUserMessage
+
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -108,7 +110,7 @@ internal fun SonifyOnlinePlaylistDetailPage(
                 data = it
                 error = null
             }
-            .onFailure { error = it.message ?: "歌单加载失败" }
+            .onFailure { error = it.meloXUserMessage("歌单加载失败") }
         loading = false
         refreshing = false
     }
@@ -164,7 +166,7 @@ internal fun SonifyOnlinePlaylistDetailPage(
                             data = data?.copy(subscribed = !subscribed)
                             actionMessage = null
                         }
-                        ?.onFailure { actionMessage = it.message ?: "操作失败" }
+                        ?.onFailure { actionMessage = it.meloXUserMessage("操作失败") }
                     subscribeBusy = false
                 }
             }

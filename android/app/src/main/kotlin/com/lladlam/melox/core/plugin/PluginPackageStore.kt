@@ -17,7 +17,17 @@ interface PluginRepository {
     fun uninstall(sourceId: SourceId)
     fun publisherFingerprint(sourceId: SourceId): String? = null
     fun recordPublisher(plugin: PluginArchiveReader.Package) {}
-    fun dismissDamaged(storageKey: String) { error("quarantine is unavailable") }
+    /** Returns true when a quarantined copy actually existed and was removed. */
+    fun dismissDamaged(storageKey: String): Boolean { throw PluginException("NOT_FOUND") }
+    /** Returns true when an unfinished-update recovery record actually existed and was removed. */
+    fun dismissTransaction(storageKey: String): Boolean { throw PluginException("NOT_FOUND") }
+    fun trustRecordCorrupt(sourceId: SourceId): Boolean = false
+    /** Deletes the local TOFU record; returns true when a record existed. */
+    fun resetPublisherTrust(sourceId: SourceId): Boolean = false
+    /** Consecutive enable/restore failures, for the auto-disable circuit breaker. */
+    fun failureCount(sourceId: SourceId): Int = 0
+    fun setFailureCount(sourceId: SourceId, count: Int) {}
+    fun clearFailureCounts() {}
 }
 
 /** Stores validated archives privately. Installation does not execute or enable code. */
@@ -27,22 +37,25 @@ class PluginPackageStore(context: Context, private val checkpoint: (String) -> U
     /** New installations remain disabled until PluginManager successfully prepares a provider. */
     override fun install(archive: ByteArray): PluginManifest = synchronized(lock) {
         val parsed = PluginArchiveReader.read(archive)
-        check(directory.isDirectory || directory.mkdirs()) { "cannot create plugin package directory" }
+        if (!directory.isDirectory && !directory.mkdirs()) throw PluginException("STORAGE_FAILED")
         recoverTransaction(parsed.manifest.sourceId)
         val file = fileFor(parsed.manifest.sourceId)
-        require(!file.exists() && !File(file.path + ".bak").exists()) { "plugin already installed" }
+        if (file.exists() || File(file.path + ".bak").exists()) throw PluginException("ALREADY_INSTALLED")
         commitArchive(parsed, archive, null)
         parsed.manifest
     }
 
     /** Validate and prepare the candidate before committing it; AtomicFile retains the old bytes on failure. */
     override fun update(sourceId: SourceId, archive: ByteArray, prepare: (PluginArchiveReader.Package) -> Unit): PluginManifest = synchronized(lock) {
-        val old = read(sourceId) ?: error("plugin is not installed")
+        val old = read(sourceId) ?: throw PluginException("NOT_INSTALLED")
         val candidate = PluginArchiveReader.read(archive)
-        require(candidate.manifest.sourceId == sourceId) { "plugin identity cannot change during upgrade" }
-        require(PluginVersion.compare(candidate.manifest.version, old.manifest.version) > 0) { "upgrade requires a newer version" }
+        if (candidate.manifest.sourceId != sourceId) throw PluginException("IDENTITY_CHANGED")
+        if (PluginVersion.compare(candidate.manifest.version, old.manifest.version) <= 0) {
+            throw PluginException("VERSION_NOT_NEWER")
+        }
         prepare(candidate)
-        val previous = AtomicFile(fileFor(sourceId)).openRead().use { it.readBytesBounded(MAX_ARCHIVE_BYTES) }
+        val previous = AtomicFile(fileFor(sourceId)).openRead()
+            .use { it.readBytesBounded(MAX_ARCHIVE_BYTES, "STORED_PACKAGE_TOO_LARGE") }
         commitArchive(candidate, archive, previous)
         candidate.manifest
     }
@@ -56,13 +69,15 @@ class PluginPackageStore(context: Context, private val checkpoint: (String) -> U
         val interrupted = directory.listFiles().orEmpty().map { it.name.removeSuffix(".bak") }
             .filter { it.matches(Regex("[a-f0-9]{64}\\.plugin\\.transaction")) }.distinct().mapNotNull { name ->
                 try {
-                    val raw = AtomicFile(File(directory, name)).openRead().use { it.readBytesBounded(16 * 1024) }.toString(Charsets.UTF_8)
+                    val raw = AtomicFile(File(directory, name)).openRead()
+                        .use { it.readBytesBounded(16 * 1024, "TRANSACTION_RECOVERY_FAILED") }
+                        .toString(Charsets.UTF_8)
                     PluginJson.check(raw, 16 * 1024)
                     val source = requireNotNull(SourceId.parse(org.json.JSONObject(raw).getString("source")))
                     require(source.builtIn == null && transaction(source).baseFile.name == name)
                     recoverTransaction(source)
                     null
-                } catch (error: Exception) { Installed(null, null, "TRANSACTION_${error.javaClass.simpleName}", name) }
+                } catch (error: Exception) { Installed(null, null, "TRANSACTION_RECOVERY_FAILED", name) }
             }
         val names = directory.listFiles().orEmpty().map { it.name.removeSuffix(".bak") }
             .filter { it.matches(Regex("[a-f0-9]{64}\\.plugin")) }.distinct().sorted()
@@ -74,21 +89,25 @@ class PluginPackageStore(context: Context, private val checkpoint: (String) -> U
                     while (true) {
                         val count = input.read(buffer)
                         if (count < 0) break
-                        require(out.size() + count <= MAX_ARCHIVE_BYTES) { "stored package too large" }
+                        if (out.size() + count > MAX_ARCHIVE_BYTES) {
+                            throw PluginException("STORED_PACKAGE_TOO_LARGE")
+                        }
                         out.write(buffer, 0, count)
                     }
                     out.toByteArray()
                 }
                 val manifest = PluginArchiveReader.read(bytes).manifest
-                require(fileFor(manifest.sourceId).name == name) { "stored plugin identity mismatch" }
+                if (fileFor(manifest.sourceId).name != name) throw PluginException("IDENTITY_MISMATCH")
                 recoverTransaction(manifest.sourceId)
                 Installed(manifest.sourceId, manifest, null)
             } catch (error: Exception) {
                 val quarantine = File(directory, "quarantine").apply { mkdirs() }
                 val original = File(directory, name)
                 // Keep exact bytes for diagnosis/recovery, never execute a damaged package.
-                if (original.exists()) check(original.renameTo(File(quarantine, name))) { "cannot quarantine damaged package" }
-                Installed(null, null, error.javaClass.simpleName, name)
+                // A failed quarantine move must not stop other plugins from restoring;
+                // the entry is still reported and the move is retried on the next scan.
+                if (original.exists()) runCatching { original.renameTo(File(quarantine, name)) }
+                Installed(null, null, PluginErrors.code(error), name)
             }
         }
         val quarantined = File(directory, "quarantine").listFiles().orEmpty()
@@ -97,26 +116,69 @@ class PluginPackageStore(context: Context, private val checkpoint: (String) -> U
         (result + quarantined + interrupted).distinctBy { it.storageKey ?: it.sourceId?.value }
     }
 
-    override fun dismissDamaged(storageKey: String): Unit = synchronized(lock) {
-        require(storageKey.matches(Regex("[a-f0-9]{64}\\.plugin")))
+    override fun dismissDamaged(storageKey: String): Boolean = synchronized(lock) {
+        if (!storageKey.matches(Regex("[a-f0-9]{64}\\.plugin"))) throw PluginException("DATA_INVALID")
         val file = File(File(directory, "quarantine"), storageKey)
-        check(!file.exists() || file.delete()) { "cannot remove quarantined package" }
+        val backup = File(file.path + ".bak")
+        val existed = file.exists() || backup.exists()
+        if (file.exists() && !file.delete()) throw PluginException("QUARANTINE_DELETE_FAILED")
+        if (backup.exists() && !backup.delete()) throw PluginException("QUARANTINE_DELETE_FAILED")
+        existed
     }
+
+    override fun dismissTransaction(storageKey: String): Boolean = synchronized(lock) {
+        if (!storageKey.matches(Regex("[a-f0-9]{64}\\.plugin\\.transaction"))) {
+            throw PluginException("DATA_INVALID")
+        }
+        val journal = AtomicFile(File(directory, storageKey))
+        val existed = journal.baseFile.exists() || File(journal.baseFile.path + ".bak").exists()
+        journal.delete()
+        existed
+    }
+
+    private fun trustFile(sourceId: SourceId) =
+        AtomicFile(File(directory, "trust/${fileFor(sourceId).name}.json"))
 
     /** Local TOFU public-key record, retained across uninstall; never a global publisher endorsement. */
     override fun publisherFingerprint(sourceId: SourceId): String? = synchronized(lock) {
         recoverTransaction(sourceId)
-        val file = AtomicFile(File(directory, "trust/${fileFor(sourceId).name}.json"))
-        val raw = try { file.openRead().use { it.readBytesBounded(8192) } }
+        val raw = try { trustFile(sourceId).openRead().use { it.readBytesBounded(8192, "TRUST_RECORD_CORRUPT") } }
             catch (_: FileNotFoundException) { return@synchronized null }
-        PluginJson.check(raw.toString(Charsets.UTF_8), 8192)
-        val value = org.json.JSONObject(raw.toString(Charsets.UTF_8))
-        require(value.getString("source") == sourceId.value)
-        value.getString("fingerprint")
+        try {
+            PluginJson.check(raw.toString(Charsets.UTF_8), 8192)
+            val value = org.json.JSONObject(raw.toString(Charsets.UTF_8))
+            require(value.getString("source") == sourceId.value)
+            value.getString("fingerprint")
+        } catch (failure: PluginException) {
+            throw failure
+        } catch (failure: Exception) {
+            throw PluginException("TRUST_RECORD_CORRUPT", failure)
+        }
+    }
+
+    override fun trustRecordCorrupt(sourceId: SourceId): Boolean = synchronized(lock) {
+        val raw = try { trustFile(sourceId).openRead().use { it.readBytesBounded(8192, "TRUST_RECORD_CORRUPT") } }
+            catch (_: FileNotFoundException) { return@synchronized false }
+            catch (_: Exception) { return@synchronized true }
+        try {
+            PluginJson.check(raw.toString(Charsets.UTF_8), 8192)
+            val value = org.json.JSONObject(raw.toString(Charsets.UTF_8))
+            !(value.getString("source") == sourceId.value && value.getString("fingerprint").isNotEmpty())
+        } catch (_: Exception) {
+            true
+        }
+    }
+
+    override fun resetPublisherTrust(sourceId: SourceId): Boolean = synchronized(lock) {
+        val file = trustFile(sourceId)
+        val existed = file.baseFile.exists() || File(file.baseFile.path + ".bak").exists()
+        file.delete()
+        existed
     }
 
     override fun recordPublisher(plugin: PluginArchiveReader.Package): Unit = synchronized(lock) {
-        val parent = File(directory, "trust").apply { check(isDirectory || mkdirs()) }
+        val parent = File(directory, "trust")
+        if (!parent.isDirectory && !parent.mkdirs()) throw PluginException("STORAGE_FAILED")
         val file = AtomicFile(File(parent, "${fileFor(plugin.manifest.sourceId).name}.json"))
         val value = org.json.JSONObject().put("source", plugin.manifest.sourceId.value)
             .put("fingerprint", plugin.publisher?.fingerprint ?: PluginPackageTrust.UNSIGNED)
@@ -126,36 +188,45 @@ class PluginPackageStore(context: Context, private val checkpoint: (String) -> U
         catch (error: Throwable) { file.failWrite(output); throw error }
     }
 
-    private fun java.io.InputStream.readBytesBounded(limit: Int): ByteArray {
+    private fun java.io.InputStream.readBytesBounded(limit: Int, code: String = "DATA_INVALID"): ByteArray {
         val output = java.io.ByteArrayOutputStream()
         val buffer = ByteArray(4096)
         while (true) {
             val count = read(buffer); if (count < 0) break
-            require(output.size() + count <= limit); output.write(buffer, 0, count)
+            if (output.size() + count > limit) throw PluginException(code)
+            output.write(buffer, 0, count)
         }
         return output.toByteArray()
     }
 
     override fun enabledSources(): Set<SourceId> = synchronized(lock) {
-        val bytes = try { AtomicFile(File(directory, "enabled.json")).openRead().use { it.readBytesBounded(64 * 1024) } }
-            catch (_: FileNotFoundException) { return@synchronized emptySet() }
-        require(bytes.size <= 64 * 1024) { "plugin state too large" }
-        PluginJson.check(bytes.toString(Charsets.UTF_8), 64 * 1024)
-        val values = org.json.JSONArray(bytes.toString(Charsets.UTF_8))
-        buildSet {
-            for (index in 0 until values.length()) {
-                val source = SourceId.parse(values.getString(index)) ?: error("invalid stored source")
-                require(source.value.startsWith("plugin:")) { "invalid stored plugin source" }
-                add(source)
+        val bytes = try {
+            AtomicFile(File(directory, "enabled.json")).openRead()
+                .use { it.readBytesBounded(64 * 1024, "ENABLED_STATE_CORRUPT") }
+        } catch (_: FileNotFoundException) { return@synchronized emptySet() }
+        try {
+            PluginJson.check(bytes.toString(Charsets.UTF_8), 64 * 1024)
+            val values = org.json.JSONArray(bytes.toString(Charsets.UTF_8))
+            buildSet {
+                for (index in 0 until values.length()) {
+                    val source = SourceId.parse(values.getString(index))
+                        ?: throw PluginException("ENABLED_STATE_CORRUPT")
+                    if (!source.value.startsWith("plugin:")) throw PluginException("ENABLED_STATE_CORRUPT")
+                    add(source)
+                }
             }
+        } catch (failure: PluginException) {
+            throw failure
+        } catch (failure: Exception) {
+            throw PluginException("ENABLED_STATE_CORRUPT", failure)
         }
     }
 
     override fun setEnabledSources(sources: Set<SourceId>): Unit = synchronized(lock) {
-        require(sources.all { it.value.startsWith("plugin:") }) { "invalid plugin sources" }
-        check(directory.isDirectory || directory.mkdirs()) { "cannot create plugin package directory" }
+        if (!sources.all { it.value.startsWith("plugin:") }) throw PluginException("DATA_INVALID")
+        if (!directory.isDirectory && !directory.mkdirs()) throw PluginException("STORAGE_FAILED")
         val bytes = org.json.JSONArray(sources.map { it.value }.sorted()).toString().toByteArray(Charsets.UTF_8)
-        require(bytes.size <= 64 * 1024) { "plugin state too large" }
+        if (bytes.size > 64 * 1024) throw PluginException("STORAGE_FAILED")
         val atomic = AtomicFile(File(directory, "enabled.json"))
         val output = atomic.startWrite()
         try {
@@ -167,9 +238,35 @@ class PluginPackageStore(context: Context, private val checkpoint: (String) -> U
         }
     }
 
+    private fun failureFile() = AtomicFile(File(directory, "failures.json"))
+
+    private fun readFailureCounts(): org.json.JSONObject = try {
+        val raw = failureFile().openRead().use { it.readBytesBounded(64 * 1024) }.toString(Charsets.UTF_8)
+        PluginJson.check(raw, 64 * 1024)
+        org.json.JSONObject(raw)
+    } catch (_: Exception) {
+        // A corrupt counter must never block enabling; it is rewritten on the next change.
+        org.json.JSONObject()
+    }
+
+    override fun failureCount(sourceId: SourceId): Int = synchronized(lock) {
+        readFailureCounts().optInt(sourceId.value, 0).coerceIn(0, 1000)
+    }
+
+    override fun setFailureCount(sourceId: SourceId, count: Int): Unit = synchronized(lock) {
+        if (!directory.isDirectory && !directory.mkdirs()) throw PluginException("STORAGE_FAILED")
+        val values = readFailureCounts()
+        if (count <= 0) values.remove(sourceId.value) else values.put(sourceId.value, count.coerceAtMost(1000))
+        val bytes = values.toString().toByteArray(Charsets.UTF_8)
+        if (bytes.size > 64 * 1024) throw PluginException("STORAGE_FAILED")
+        atomicWrite(failureFile(), bytes)
+    }
+
+    override fun clearFailureCounts(): Unit = synchronized(lock) { failureFile().delete() }
+
     /** Revalidates stored content before exposing it, including after process restart. */
     override fun read(sourceId: SourceId): PluginArchiveReader.Package? = synchronized(lock) {
-        require(sourceId.value.startsWith("plugin:")) { "not a plugin source" }
+        if (!sourceId.value.startsWith("plugin:")) throw PluginException("DATA_INVALID")
         recoverTransaction(sourceId)
         val atomic = AtomicFile(fileFor(sourceId))
         val bytes = try {
@@ -180,7 +277,9 @@ class PluginPackageStore(context: Context, private val checkpoint: (String) -> U
                 while (true) {
                     val count = input.read(buffer)
                     if (count < 0) break
-                    require(output.size() + count <= MAX_ARCHIVE_BYTES) { "stored package too large" }
+                    if (output.size() + count > MAX_ARCHIVE_BYTES) {
+                        throw PluginException("STORED_PACKAGE_TOO_LARGE")
+                    }
                     output.write(buffer, 0, count)
                 }
                 output.toByteArray()
@@ -189,13 +288,13 @@ class PluginPackageStore(context: Context, private val checkpoint: (String) -> U
             return@synchronized null
         }
         PluginArchiveReader.read(bytes).also {
-            require(it.manifest.sourceId == sourceId) { "stored plugin identity mismatch" }
+            if (it.manifest.sourceId != sourceId) throw PluginException("IDENTITY_MISMATCH")
         }
     }
 
     /** Removes only the installed package, not the user's songs or listening history. */
     override fun uninstall(sourceId: SourceId): Unit = synchronized(lock) {
-        require(sourceId.value.startsWith("plugin:")) { "not a plugin source" }
+        if (!sourceId.value.startsWith("plugin:")) throw PluginException("DATA_INVALID")
         recoverTransaction(sourceId)
         AtomicFile(fileFor(sourceId)).delete()
     }
@@ -206,24 +305,40 @@ class PluginPackageStore(context: Context, private val checkpoint: (String) -> U
     private fun transaction(source: SourceId) = AtomicFile(File(directory, "${fileFor(source).name}.transaction"))
     private fun recoverTransaction(source: SourceId) {
         val journal = transaction(source)
-        val raw = try { journal.openRead().use { it.readBytesBounded(16 * 1024) }.toString(Charsets.UTF_8) }
-            catch (_: FileNotFoundException) { return }
-        PluginJson.check(raw, 16 * 1024)
-        val decision = org.json.JSONObject(raw)
-        require(decision.getString("source") == source.value)
-        val bytes = try { AtomicFile(fileFor(source)).openRead().use { it.readBytesBounded(MAX_ARCHIVE_BYTES) } }
-            catch (_: FileNotFoundException) { null }
+        val raw = try {
+            journal.openRead().use { it.readBytesBounded(16 * 1024, "TRANSACTION_RECOVERY_FAILED") }
+                .toString(Charsets.UTF_8)
+        } catch (_: FileNotFoundException) { return }
+        try {
+            PluginJson.check(raw, 16 * 1024)
+        } catch (failure: IllegalArgumentException) {
+            throw PluginException("TRANSACTION_RECOVERY_FAILED", failure)
+        }
+        val decision = try {
+            org.json.JSONObject(raw)
+        } catch (failure: Exception) {
+            throw PluginException("TRANSACTION_RECOVERY_FAILED", failure)
+        }
+        if (decision.optString("source") != source.value) throw PluginException("TRANSACTION_RECOVERY_FAILED")
+        val bytes = try {
+            AtomicFile(fileFor(source)).openRead()
+                .use { it.readBytesBounded(MAX_ARCHIVE_BYTES, "STORED_PACKAGE_TOO_LARGE") }
+        } catch (_: FileNotFoundException) { null }
         val hash = bytes?.let(PluginPackageTrust::sha256)
-        if (hash == decision.getString("next")) {
-            val installed = PluginArchiveReader.read(requireNotNull(bytes))
-            require(installed.manifest.sourceId == source)
+        if (hash == decision.optString("next")) {
+            val installed = PluginArchiveReader.read(
+                bytes ?: throw PluginException("TRANSACTION_RECOVERY_FAILED"),
+            )
+            if (installed.manifest.sourceId != source) throw PluginException("TRANSACTION_RECOVERY_FAILED")
             recordPublisher(installed)
         } else {
-            require(hash == decision.optString("previous").takeIf(String::isNotEmpty)) { "package transaction cannot be recovered" }
+            if (hash != decision.optString("previous").takeIf(String::isNotEmpty)) {
+                throw PluginException("TRANSACTION_RECOVERY_FAILED")
+            }
             // Rollback may itself have been interrupted after restoring the old archive, but
             // before restoring its publisher. The journal retains that exact old TOFU record.
             if (decision.has("previousTrust")) {
-                val trust = AtomicFile(File(directory, "trust/${fileFor(source).name}.json"))
+                val trust = trustFile(source)
                 if (decision.isNull("previousTrust")) trust.delete()
                 else atomicWrite(trust, decision.getString("previousTrust").toByteArray(Charsets.UTF_8))
             }
@@ -234,12 +349,14 @@ class PluginPackageStore(context: Context, private val checkpoint: (String) -> U
     private fun commitArchive(candidate: PluginArchiveReader.Package, bytes: ByteArray, previous: ByteArray?) {
         val source = candidate.manifest.sourceId
         val journal = transaction(source)
-        val oldTrust = AtomicFile(File(directory, "trust/${fileFor(source).name}.json"))
-        val trustBytes = try { oldTrust.openRead().use { it.readBytesBounded(8192) } } catch (_: FileNotFoundException) { null }
+        val oldTrust = trustFile(source)
+        val trustBytes = try {
+            oldTrust.openRead().use { it.readBytesBounded(8192, "TRUST_RECORD_CORRUPT") }
+        } catch (_: FileNotFoundException) { null }
         val decision = org.json.JSONObject().put("source", source.value).put("next", candidate.archiveSha256)
             .put("previous", previous?.let(PluginPackageTrust::sha256).orEmpty())
             .put("previousTrust", trustBytes?.toString(Charsets.UTF_8) ?: org.json.JSONObject.NULL).toString().toByteArray(Charsets.UTF_8)
-        require(decision.size <= 16 * 1024) { "package transaction too large" }
+        if (decision.size > 16 * 1024) throw PluginException("STORAGE_FAILED")
         atomicWrite(journal, decision)
         checkpoint("decision-durable")
         val archive = AtomicFile(fileFor(source))

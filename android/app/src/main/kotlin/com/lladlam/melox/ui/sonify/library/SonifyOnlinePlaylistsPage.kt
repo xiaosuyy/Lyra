@@ -12,6 +12,9 @@
  */
 package com.lladlam.melox.ui.sonify.library
 
+import com.lladlam.melox.ui.meloXUserMessage
+
+import com.lladlam.melox.ui.settings.MeloXSettingsRuntime
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
@@ -44,14 +47,9 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
-import com.lladlam.melox.ui.glass.MeloXGlassAlert
-import com.lladlam.melox.ui.glass.MeloXGlassButton
-import com.lladlam.melox.ui.glass.MeloXGlassButtonStyle
-import com.lladlam.melox.ui.glass.MeloXGlassDialog
+import com.lladlam.melox.ui.glass.MeloXGlassConfirmDialog
+import com.lladlam.melox.ui.glass.MeloXGlassTextField
 import com.lladlam.melox.ui.glass.MeloXTypography
 import com.lladlam.melox.ui.glass.inheritAmbientFamily
 import com.lladlam.melox.ui.sonify.Title
@@ -82,6 +80,7 @@ internal fun SonifyOnlinePlaylistsPage(
     var createError by remember { mutableStateOf<String?>(null) }
     var deleteTarget by remember { mutableStateOf<SonifyPlaylistTarget?>(null) }
     var deleteBusy by remember { mutableStateOf(false) }
+    var deleteError by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
 
     val indexed = remember(playlists, sortOrdinal, descending) {
@@ -148,22 +147,24 @@ internal fun SonifyOnlinePlaylistsPage(
                     .combinedClickable(
                         onClick = { onOpenPlaylist(target) },
                         onLongClick = {
-                            if (canDelete(target) && onDelete != null) deleteTarget = target
+                            if (canDelete(target) && onDelete != null) deleteError = null; deleteTarget = target
                         },
                     )
                     .padding(horizontal = 22.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                SonifyArtwork(
-                    url = target.summary.coverUrl,
-                    modifier = Modifier.size(52.dp),
-                    cornerRadius = 3.5.dp,
-                    contentDescription = target.summary.name,
-                )
+                if (MeloXSettingsRuntime.playlistShowArtwork) {
+                    SonifyArtwork(
+                        url = target.summary.coverUrl,
+                        modifier = Modifier.size(52.dp),
+                        cornerRadius = com.lladlam.melox.ui.glass.MeloXRowCover.radius,
+                        contentDescription = target.summary.name,
+                    )
+                }
                 Column(
                     Modifier
                         .weight(1f)
-                        .padding(start = 16.dp),
+                        .padding(start = if (MeloXSettingsRuntime.playlistShowArtwork) 16.dp else 0.dp),
                 ) {
                     Text(
                         text = target.summary.name,
@@ -190,95 +191,69 @@ internal fun SonifyOnlinePlaylistsPage(
     }
 
     if (showCreate) {
-        MeloXGlassDialog(
-            visible = true,
-            onDismiss = { if (!createBusy) showCreate = false },
-        ) {
-            Text("新建歌单", style = MeloXTypography.title2.inheritAmbientFamily(), fontWeight = FontWeight.Bold)
-            Column(Modifier.fillMaxWidth().padding(top = 8.dp)) {
-                Box(
-                    Modifier
-                        .fillMaxWidth()
-                        .height(46.dp)
-                        .padding(horizontal = 2.dp),
-                    contentAlignment = Alignment.CenterStart,
-                ) {
-                    if (createName.isBlank()) {
-                        Text("歌单名称", modifier = Modifier.alpha(0.45f))
-                    }
-                    BasicTextField(
-                        value = createName,
-                        onValueChange = { createName = it },
-                        singleLine = true,
-                        textStyle = TextStyle(
-                            color = MaterialTheme.colorScheme.onSurface,
-                            fontSize = 16.sp,
-                        ),
-                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-                createError?.let { message ->
-                    Text(
-                        message,
-                        color = MaterialTheme.colorScheme.error,
-                        fontSize = 13.sp,
-                        modifier = Modifier.padding(top = 8.dp),
-                    )
-                }
-            }
-            Row(
-                Modifier.fillMaxWidth().padding(top = 16.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                MeloXGlassButton(
-                    onClick = { if (!createBusy) showCreate = false },
-                    modifier = Modifier.weight(1f),
-                    enabled = !createBusy,
-                    contentPadding = PaddingValues(vertical = 11.dp),
-                ) { Text("取消") }
-                MeloXGlassButton(
-                    onClick = {
-                        if (createBusy || createName.isBlank()) return@MeloXGlassButton
-                        val create = onCreate ?: return@MeloXGlassButton
-                        createBusy = true
-                        createError = null
-                        scope.launch {
-                            create(createName.trim())
-                                .onSuccess {
-                                    showCreate = false
-                                    createName = ""
-                                }
-                                .onFailure { createError = it.message ?: "创建歌单失败" }
-                            createBusy = false
-                        }
-                    },
-                    modifier = Modifier.weight(1f),
-                    enabled = !createBusy && createName.isNotBlank() && onCreate != null,
-                    style = MeloXGlassButtonStyle.BorderedProminent,
-                    contentPadding = PaddingValues(vertical = 11.dp),
-                ) { Text("创建") }
-            }
-        }
-    }
-
-    deleteTarget?.let { target ->
-        MeloXGlassAlert(
-            visible = true,
-            title = "删除歌单",
-            message = "确定删除「${target.summary.name}」？此操作不可撤销。",
-            confirmTitle = "删除",
+        MeloXGlassConfirmDialog(
+            title = "新建歌单",
+            confirmLabel = "创建",
+            busy = createBusy,
+            busyLabel = "创建中…",
+            error = createError,
+            confirmEnabled = createName.isNotBlank() && onCreate != null,
             onConfirm = {
-                if (deleteBusy || onDelete == null) return@MeloXGlassAlert
-                val remove = onDelete
-                deleteBusy = true
+                if (createBusy || createName.isBlank()) return@MeloXGlassConfirmDialog
+                val create = onCreate ?: return@MeloXGlassConfirmDialog
+                createBusy = true
+                createError = null
                 scope.launch {
-                    remove(target)
-                    deleteBusy = false
-                    deleteTarget = null
+                    create(createName.trim())
+                        .onSuccess {
+                            showCreate = false
+                            createName = ""
+                        }
+                        .onFailure { createError = it.meloXUserMessage("创建歌单失败") }
+                    createBusy = false
                 }
             },
-            onDismiss = { if (!deleteBusy) deleteTarget = null },
+            onDismiss = { if (!createBusy) showCreate = false },
+            extraContent = {
+                MeloXGlassTextField(
+                    value = createName,
+                    onValueChange = {
+                        createName = it
+                        createError = null
+                    },
+                    modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+                    placeholder = { Text("歌单名称") },
+                )
+            },
+        )
+    }
+    deleteTarget?.let { target ->
+        MeloXGlassConfirmDialog(
+            title = "删除歌单",
+            body = "确定删除「${target.summary.name}」？此操作不可撤销。",
+            confirmLabel = "删除",
+            destructive = true,
+            busy = deleteBusy,
+            busyLabel = "删除中…",
+            error = deleteError,
+            onConfirm = {
+                if (deleteBusy || onDelete == null) return@MeloXGlassConfirmDialog
+                val remove = onDelete
+                deleteBusy = true
+                deleteError = null
+                scope.launch {
+                    remove(target)
+                        .onSuccess { deleteTarget = null }
+                        .onFailure { deleteError = it.meloXUserMessage("删除歌单失败") }
+                    deleteBusy = false
+                }
+            },
+            onDismiss = {
+                if (!deleteBusy) {
+                    deleteTarget = null
+                    deleteError = null
+                }
+            },
         )
     }
 }

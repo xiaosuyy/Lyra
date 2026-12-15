@@ -36,6 +36,11 @@ class QQMusicPlaybackVkeyClient(
             ?: ProviderTrackMetadata.QQMusic(songMid = track.id.value)
         val songMid = metadata.songMid.takeIf(String::isNotBlank) ?: track.id.value
         val session = sessionProvider()
+        // Anonymous vkey requests never produce a purl for QQ tracks: probing
+        // every tier first only burns ~5 requests and delays the fallback
+        // chain. LoginRequired is the fallback-eligible classification the
+        // resolver uses to try another source / prompt for login.
+        if (!session.isLoggedIn) return@withContext PlaybackResolution.LoginRequired
         val candidates = requestedQuality.qqPlaybackCandidates()
 
         var lastReason: String? = null
@@ -48,7 +53,7 @@ class QQMusicPlaybackVkeyClient(
                     candidate = candidate,
                     session = session,
                 )
-            }
+            }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
             val url = result.getOrNull()
             if (!url.isNullOrBlank()) {
                 return@withContext PlaybackResolution.Playable(
@@ -69,9 +74,7 @@ class QQMusicPlaybackVkeyClient(
             }
         }
 
-        if (!session.isLoggedIn) {
-            PlaybackResolution.LoginRequired
-        } else {
+        run {
             // 业务码决定"到底是会员受限还是版权受限"：只有翻译成
             // SubscriptionRequired / CopyrightRestricted，播放器的兜底链路才知道
             // 这是"官方音源拿不到"，用户打开的「遇到会员歌曲时再调用（第三方解析）」
@@ -225,15 +228,21 @@ internal data class QQPlaybackCandidate(
 internal fun AudioQualityTier.qqPlaybackCandidates(): List<QQPlaybackCandidate> = when (this) {
     AudioQualityTier.Standard -> listOf(
         QQPlaybackCandidate("M500", ".mp3", AudioQualityTier.Standard, 128_000),
+        QQPlaybackCandidate("C400", ".m4a", AudioQualityTier.Standard, 96_000),
+        QQPlaybackCandidate("C200", ".m4a", AudioQualityTier.Standard, 48_000),
     )
     AudioQualityTier.High -> listOf(
         QQPlaybackCandidate("M800", ".mp3", AudioQualityTier.High, 320_000),
         QQPlaybackCandidate("M500", ".mp3", AudioQualityTier.Standard, 128_000),
+        QQPlaybackCandidate("C400", ".m4a", AudioQualityTier.Standard, 96_000),
+        QQPlaybackCandidate("C200", ".m4a", AudioQualityTier.Standard, 48_000),
     )
     AudioQualityTier.Lossless -> listOf(
         QQPlaybackCandidate("F000", ".flac", AudioQualityTier.Lossless),
         QQPlaybackCandidate("M800", ".mp3", AudioQualityTier.High, 320_000),
         QQPlaybackCandidate("M500", ".mp3", AudioQualityTier.Standard, 128_000),
+        QQPlaybackCandidate("C400", ".m4a", AudioQualityTier.Standard, 96_000),
+        QQPlaybackCandidate("C200", ".m4a", AudioQualityTier.Standard, 48_000),
     )
     AudioQualityTier.HiResolution -> listOf(
         // QQ does not expose a generic "Hi-Res" file code matching MeloX's
@@ -242,6 +251,8 @@ internal fun AudioQualityTier.qqPlaybackCandidates(): List<QQPlaybackCandidate> 
         QQPlaybackCandidate("F000", ".flac", AudioQualityTier.Lossless),
         QQPlaybackCandidate("M800", ".mp3", AudioQualityTier.High, 320_000),
         QQPlaybackCandidate("M500", ".mp3", AudioQualityTier.Standard, 128_000),
+        QQPlaybackCandidate("C400", ".m4a", AudioQualityTier.Standard, 96_000),
+        QQPlaybackCandidate("C200", ".m4a", AudioQualityTier.Standard, 48_000),
     )
     AudioQualityTier.Immersive -> listOf(
         QQPlaybackCandidate("Q001", ".flac", AudioQualityTier.Immersive),
@@ -249,12 +260,16 @@ internal fun AudioQualityTier.qqPlaybackCandidates(): List<QQPlaybackCandidate> 
         QQPlaybackCandidate("F000", ".flac", AudioQualityTier.Lossless),
         QQPlaybackCandidate("M800", ".mp3", AudioQualityTier.High, 320_000),
         QQPlaybackCandidate("M500", ".mp3", AudioQualityTier.Standard, 128_000),
+        QQPlaybackCandidate("C400", ".m4a", AudioQualityTier.Standard, 96_000),
+        QQPlaybackCandidate("C200", ".m4a", AudioQualityTier.Standard, 48_000),
     )
     AudioQualityTier.Master -> listOf(
         QQPlaybackCandidate("AI00", ".flac", AudioQualityTier.Master),
         QQPlaybackCandidate("F000", ".flac", AudioQualityTier.Lossless),
         QQPlaybackCandidate("M800", ".mp3", AudioQualityTier.High, 320_000),
         QQPlaybackCandidate("M500", ".mp3", AudioQualityTier.Standard, 128_000),
+        QQPlaybackCandidate("C400", ".m4a", AudioQualityTier.Standard, 96_000),
+        QQPlaybackCandidate("C200", ".m4a", AudioQualityTier.Standard, 48_000),
     )
 }
 

@@ -46,14 +46,14 @@ class QQMusicFavoriteClient(
             )
             val retCode = findInt(data, "retCode", "retcode", "code") ?: 0
             if (retCode != 0) throw IOException("QQ音乐账号写入返回 $retCode")
-        }
+        }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
         if (primary.isSuccess) return@withContext
 
         // Some QQ accounts reject PlaylistDetailWrite unless the Android client
         // has a complete device-session/QIMEI context. The authenticated Web
         // playlist endpoints perform the same user-owned playlist operation and
         // only consume the QQ cookies already stored locally by MeloX.
-        runCatching { legacySetFavorite(session, songMid, song, favorite) }
+        runCatching { legacySetFavorite(session, songMid, song, favorite) }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
             .getOrElse { fallbackError ->
                 val primaryMessage = primary.exceptionOrNull()?.message.orEmpty()
                 throw IOException(
@@ -78,7 +78,7 @@ class QQMusicFavoriteClient(
                     .put("mids", JSONArray().put(songMid)),
             )
             parseWriteRef(data, songMid)
-        }.getOrNull()
+        }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrNull()
         if (appResult != null) return appResult
 
         return resolveWebSongRef(songMid, session)

@@ -29,22 +29,23 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 @Composable
-internal fun PluginFavoriteDialog(provider: PluginMusicProvider, track: MusicTrack, dismiss: () -> Unit) {
-    key(provider, track.id) { PluginFavoriteContent(provider, track, dismiss) }
+internal fun PluginFavoriteDialog(provider: PluginMusicProvider, track: MusicTrack, dismiss: () -> Unit, visible: Boolean = true) {
+    key(provider, track.id) { PluginFavoriteContent(provider, track, dismiss, visible) }
 }
 
 @Composable
-private fun PluginFavoriteContent(provider: PluginMusicProvider, track: MusicTrack, dismiss: () -> Unit) {
+private fun PluginFavoriteContent(provider: PluginMusicProvider, track: MusicTrack, dismiss: () -> Unit, visible: Boolean) {
     val scope = rememberCoroutineScope()
     var favorite by remember(track.id) { mutableStateOf<Boolean?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
-    LaunchedEffect(provider, track.id) {
+    LaunchedEffect(provider, track.id, visible) {
+        if (!visible) return@LaunchedEffect
         try { favorite = provider.isFavorite(track) }
         catch (cancelled: CancellationException) { throw cancelled }
         catch (failure: Exception) { error = com.lladlam.melox.core.plugin.PluginErrors.describe(failure) }
     }
-    MeloXGlassDialog(visible = true, onDismiss = dismiss) {
+    MeloXGlassDialog(visible = visible, onDismiss = dismiss, busy = busy) {
         Text(track.title, style = MeloXTypography.title2.inheritAmbientFamily(), fontWeight = FontWeight.Bold)
         Text(
             error ?: favorite?.let { if (it) "已收藏到 ${provider.displayName}" else "尚未收藏到 ${provider.displayName}" } ?: "正在读取收藏状态…",

@@ -1,5 +1,7 @@
 package com.lladlam.melox.ui.account
 
+import com.lladlam.melox.ui.meloXUserMessage
+
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -24,10 +26,11 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
+import com.lladlam.melox.ui.glass.MeloXGlassButton
+import com.lladlam.melox.ui.glass.MeloXGlassButtonStyle
+import com.lladlam.melox.ui.glass.MeloXLoadingIndicator
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -85,7 +88,9 @@ fun MeloXPhoneCodeLoginScreen(
     onClose: () -> Unit,
     onSendCode: suspend (countryCode: String, phone: String) -> Result<Unit>,
     onSubmitCode: suspend (countryCode: String, phone: String, code: String) -> Result<Unit>,
-    onWebLogin: () -> Unit,
+    // Null hides the web-login entry entirely (e.g. Kuwo is phone-only);
+    // never pass a no-op lambda, which renders a dead button.
+    onWebLogin: (() -> Unit)? = null,
     onQrLogin: (() -> Unit)? = null,
     webFallbackEmphasis: Boolean = false,
     initialPhone: String = "",
@@ -123,7 +128,7 @@ fun MeloXPhoneCodeLoginScreen(
                     step = PhoneLoginStep.Code
                     resendSeconds = PHONE_CODE_RESEND_SECONDS
                 }
-                .onFailure { error = it.message ?: context.getString(R.string.account_code_send_failed) }
+                .onFailure { error = it.meloXUserMessage(context.getString(R.string.account_code_send_failed)) }
             loading = false
         }
     }
@@ -139,7 +144,7 @@ fun MeloXPhoneCodeLoginScreen(
         focusManager.clearFocus()
         scope.launch {
             onSubmitCode(countryCode, normalizedPhone(phone), normalizeVerificationCode(code))
-                .onFailure { error = it.message ?: context.getString(R.string.account_code_login_failed) }
+                .onFailure { error = it.meloXUserMessage(context.getString(R.string.account_code_login_failed)) }
             loading = false
         }
     }
@@ -279,9 +284,10 @@ fun MeloXPhoneCodeLoginScreen(
                     )
                 }
                 if (step == PhoneLoginStep.Code) {
-                    TextButton(
+                    MeloXGlassButton(
                         onClick = { send() },
                         enabled = resendSeconds == 0 && !loading,
+                        style = MeloXGlassButtonStyle.Plain,
                         modifier = Modifier.padding(top = 6.dp),
                     ) {
                         Text(
@@ -344,11 +350,7 @@ fun MeloXPhoneCodeLoginScreen(
                     contentAlignment = Alignment.Center,
                 ) {
                     if (loading) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(20.dp),
-                            color = Color.White,
-                            strokeWidth = 2.dp,
-                        )
+                        MeloXLoadingIndicator(compact = true, color = Color.White) // in-button on brand fill
                     } else {
                         Text(
                             text = stringResource(R.string.account_continue),
@@ -359,11 +361,10 @@ fun MeloXPhoneCodeLoginScreen(
                     }
                 }
             }
-            TextButton(
+            if (onWebLogin != null) MeloXGlassButton(
                 onClick = onWebLogin,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .semantics { role = Role.Button },
+                style = MeloXGlassButtonStyle.Plain,
+                modifier = Modifier.fillMaxWidth(),
             ) {
                 Text(
                     text = if (step == PhoneLoginStep.Code) stringResource(R.string.account_web_login_fallback) else stringResource(R.string.account_web_login),
@@ -375,11 +376,10 @@ fun MeloXPhoneCodeLoginScreen(
             // 扫码登录入口（仅网易云传 onQrLogin；其他平台不受影响）。
             // 与「使用网页登录」**同级同权**：两种登录方式并列，谁也不该用品牌红抢视觉。
             if (onQrLogin != null) {
-                TextButton(
+                MeloXGlassButton(
                     onClick = onQrLogin,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .semantics { role = Role.Button },
+                    style = MeloXGlassButtonStyle.Plain,
+                    modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(
                         text = stringResource(R.string.account_netease_qr_entry),
@@ -615,33 +615,30 @@ private fun AppleVerificationFields(
                     Box(
                         modifier = Modifier
                             .align(Alignment.CenterEnd)
-                            .padding(end = 10.dp)
-                            .size(34.dp)
+                            .padding(end = 5.dp)
+                            .size(44.dp)
+                            .clickable(
+                                enabled = canSubmit,
+                                role = Role.Button,
+                                onClick = onSubmit,
+                            )
+                            .padding(5.dp)
                             .clip(CircleShape)
                             .border(
                                 width = 1.5.dp,
                                 color = if (canSubmit) brandColor else MaterialTheme.colorScheme.outlineVariant,
                                 shape = CircleShape,
                             )
-                            .clickable(
-                                enabled = canSubmit,
-                                role = Role.Button,
-                                onClick = onSubmit,
-                            )
                             .semantics { contentDescription = submitCodeDescription },
                         contentAlignment = Alignment.Center,
                     ) {
                         if (loading) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(18.dp),
-                                color = brandColor,
-                                strokeWidth = 2.dp,
-                            )
+                            MeloXLoadingIndicator(compact = true, color = brandColor) // in-button, provider brand
                         } else {
                             MeloXSymbolIcon(
                                 symbol = MeloXSymbol.ChevronRight,
                                 modifier = Modifier.size(17.dp),
-                                color = if (canSubmit) brandColor else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
+                                color = if (canSubmit) brandColor else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.68f),
                                 contentDescription = null,
                                 iconSize = 16.sp,
                             )

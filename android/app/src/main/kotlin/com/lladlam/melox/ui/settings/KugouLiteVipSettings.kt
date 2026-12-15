@@ -1,5 +1,7 @@
 package com.lladlam.melox.ui.settings
 
+import com.lladlam.melox.ui.meloXUserMessage
+
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -34,6 +36,7 @@ import com.lladlam.melox.core.provider.kugou.KugouSessionStore
 import com.lladlam.melox.ui.glass.MeloXGlassButton
 import com.lladlam.melox.ui.glass.MeloXGlassButtonStyle
 import com.lladlam.melox.ui.glass.MeloXGlassDialog
+import com.lladlam.melox.ui.glass.MeloXGlassDialogScaffold
 import com.lladlam.melox.ui.glass.MeloXGlassToggle
 import com.lladlam.melox.ui.glass.MeloXIosGroupedList
 import com.lladlam.melox.ui.glass.MeloXIosListRow
@@ -97,7 +100,7 @@ internal fun KugouLiteVipSettings() {
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Exception) {
-                    message = error.message ?: "会员信息刷新失败，请稍后重试"
+                    message = error.meloXUserMessage("会员信息刷新失败，请稍后重试")
                 } finally {
                     busy = false
                 }
@@ -143,7 +146,7 @@ internal fun KugouLiteVipSettings() {
     }
     Spacer(Modifier.height(18.dp))
     Text("每日签到", Modifier.padding(start = 8.dp, bottom = 8.dp), fontSize = 13.sp,
-        color = MaterialTheme.colorScheme.onBackground.copy(alpha = .48f))
+        color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.62f))
     MeloXIosGroupedList(surfaceColor = MaterialTheme.colorScheme.surface) {
         MeloXIosListRow(
             title = "今日签到",
@@ -206,20 +209,15 @@ internal fun KugouLiteVipSettings() {
         color = MaterialTheme.colorScheme.onSurface.copy(alpha = .5f),
     )
 
-    if (confirmCheckIn) {
-        MeloXGlassDialog(visible = true, onDismiss = { confirmCheckIn = false }) {
-            Text("签到领会员", fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
-            Text(
-                "确认使用当前概念版账号领取今日畅听 VIP，并同时申请概念版 VIP 升级？",
-                Modifier.padding(top = 10.dp),
-                color = MaterialTheme.colorScheme.onSurface.copy(alpha = .62f),
-            )
-            Row(Modifier.fillMaxWidth().padding(top = 18.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                MeloXGlassButton(onClick = { confirmCheckIn = false }, modifier = Modifier.weight(1f),
-                    style = MeloXGlassButtonStyle.Plain) { Text("取消") }
-                MeloXGlassButton(
-                    enabled = !busy,
-                    onClick = {
+    MeloXGlassDialog(visible = confirmCheckIn, onDismiss = { confirmCheckIn = false }) {
+        MeloXGlassDialogScaffold(
+            title = "签到领会员",
+            body = "确认使用当前概念版账号领取今日畅听 VIP，并同时申请概念版 VIP 升级？",
+            cancelText = "取消",
+            onCancel = { confirmCheckIn = false },
+            confirmText = "确认领取",
+            confirmEnabled = !busy,
+            onConfirm = {
                         confirmCheckIn = false
                         if (!busy) {
                             busy = true
@@ -234,16 +232,13 @@ internal fun KugouLiteVipSettings() {
                                 } catch (cancelled: CancellationException) {
                                     throw cancelled
                                 } catch (error: Exception) {
-                                    message = error.message ?: "领取失败，请稍后重试"
+                                    message = error.meloXUserMessage("领取失败，请稍后重试")
                                 } finally {
                                     busy = false
                                 }
                             }
                         }
                     },
-                    modifier = Modifier.weight(1f), style = MeloXGlassButtonStyle.BorderedProminent,
-                ) { Text("确认领取") }
-            }
-        }
+        )
     }
 }

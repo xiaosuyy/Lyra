@@ -27,6 +27,8 @@ internal class LxRuntimeThread(
 ) {
     private val closing = AtomicBoolean(false)
     private val broken = AtomicBoolean(false)
+    /** True while this lane is counted in [leakedThreads]; cleared when the owner thread actually dies. */
+    @Volatile private var countedAsLeaked = false
     @Volatile private var owner: Thread? = null
     private val executor = ThreadPoolExecutor(
         1, 1, 0L, TimeUnit.MILLISECONDS,
@@ -36,7 +38,14 @@ internal class LxRuntimeThread(
     ) { task ->
         Thread({
             owner = Thread.currentThread()
-            task.run()
+            try {
+                task.run()
+            } finally {
+                // A native spin loop never reaches here, so the count stays
+                // up and bounds how many such threads the process collects;
+                // a merely slow task that eventually finishes releases it.
+                if (countedAsLeaked) leakedThreads.decrementAndGet()
+            }
         }, "melox-lx-js").apply { isDaemon = true }
     }
 
@@ -57,7 +66,10 @@ internal class LxRuntimeThread(
         return try {
             future.get(timeoutMs, TimeUnit.MILLISECONDS)
         } catch (error: TimeoutException) {
-            broken.set(true)
+            if (broken.compareAndSet(false, true)) {
+                countedAsLeaked = true
+                leakedThreads.incrementAndGet()
+            }
             future.cancel(true)
             throw error
         } catch (error: ExecutionException) {
@@ -87,7 +99,16 @@ internal class LxRuntimeThread(
         }
     }
 
-    private companion object {
+    companion object {
+        /**
+         * Owner threads abandoned after a watchdog timeout and not yet dead.
+         * A script stuck in a native loop spins one of these forever, so
+         * session creation refuses to spawn more once the cap is reached
+         * instead of accumulating spinning threads without bound.
+         */
+        private val leakedThreads = java.util.concurrent.atomic.AtomicInteger(0)
+
+        internal fun leakedThreadCount(): Int = leakedThreads.get()
         /**
          * Generous on purpose: a legitimate action already self-limits via
          * the runtime's drain deadline (~15s) and script HTTP timeouts, and

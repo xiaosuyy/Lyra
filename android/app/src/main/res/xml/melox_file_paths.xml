@@ -1,8 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Download stores: single-file URI grants only (share/install flows
+         resolve files inside these dirs, so the dirs must stay listed). -->
     <files-path name="melox_downloads" path="melox_downloads/" />
     <files-path name="melox_provider_downloads" path="melox_provider_downloads/" />
-    <external-files-path name="lyra_music" path="Music/" />
+    <!-- Exported downloads live in Music/Lyra only; do not expose all of Music/. -->
+    <external-files-path name="lyra_music" path="Music/Lyra/" />
     <files-path name="melox_updates" path="melox_updates/" />
     <cache-path name="updates" path="updates/" />
     <cache-path name="lyric_share" path="lyric_share/" />

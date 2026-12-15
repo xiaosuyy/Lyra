@@ -1,12 +1,7 @@
 package com.lladlam.melox.core.lyrics
 
 import java.io.IOException
-import java.util.concurrent.atomic.AtomicInteger
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
@@ -40,35 +35,22 @@ class AmlldbLyricsClient(
     }
 
     /**
-     * Races the official API together with every reachable raw mirror and keeps
-     * the first usable TTML. Mirrors flap in and out of service, so a serial
-     * fallback either stalls on dead hosts or lands on a slow one; racing bounds
-     * the wait by the fastest healthy source instead of the sum of the failing
-     * ones.
-     *
-     * Runs on [raceScope] rather than the caller's scope on purpose: see its
-     * docs. The result channel is closed once every attempt has settled, so a
-     * total miss resolves to `null` instead of suspending forever.
+     * Official API first; raw mirrors are tried serially, in order, only when
+     * the previous attempt failed or returned nothing usable. The former
+     * 5-host race broadcast every lookup to every mirror at once; serial
+     * fallback keeps the common case to a single request to the official
+     * host. A mirror that hangs is bounded by the shared HTTP client's
+     * timeouts, and each attempt is isolated so one dead host cannot fail
+     * the whole lookup.
      */
-    private suspend fun fetch(query: AmlldbLyricQuery): String? {
-        val attempts = buildList<() -> String?> {
-            query.rawPaths().forEach { path ->
-                rawMirrors.forEach { mirror -> add { fetchRaw(mirror + path) } }
-            }
-            add { fetchOfficial(query) }
-        }
-        if (attempts.isEmpty()) return null
-
-        val result = Channel<String>(Channel.CONFLATED)
-        val settled = AtomicInteger(0)
-        attempts.forEach { block ->
-            raceScope.launch {
-                runCatching { block() }.getOrNull()?.let { result.trySend(it) }
-                if (settled.incrementAndGet() == attempts.size) result.close()
+    private fun fetch(query: AmlldbLyricQuery): String? {
+        runCatching { fetchOfficial(query) }.getOrNull()?.let { return it }
+        for (path in query.rawPaths()) {
+            for (mirror in rawMirrors) {
+                runCatching { fetchRaw(mirror + path) }.getOrNull()?.let { return it }
             }
         }
-
-        return result.receiveCatching().getOrNull()
+        return null
     }
 
     private fun fetchOfficial(query: AmlldbLyricQuery): String? {
@@ -84,7 +66,7 @@ class AmlldbLyricsClient(
         httpClient.newCall(request).execute().use { response ->
             if (response.code == 404) return null
             if (!response.isSuccessful) throw IOException("AMLL API HTTP ${response.code}")
-            val payload = JSONObject(response.body.string())
+            val payload = JSONObject(response.body.readLyricText())
             val lyrics = payload.optJSONObject("data")?.optString("lyrics").orEmpty()
             return lyrics.takeIf(::usableTtml)
         }
@@ -100,7 +82,7 @@ class AmlldbLyricsClient(
         httpClient.newCall(request).execute().use { response ->
             if (response.code == 404) return null
             if (!response.isSuccessful) throw IOException("AMLL TTML HTTP ${response.code}")
-            return response.body.string().takeIf(::usableTtml)
+            return response.body.readLyricText().takeIf(::usableTtml)
         }
     }
 
@@ -108,16 +90,6 @@ class AmlldbLyricsClient(
         body.isNotBlank() && body.trim() != "歌词不存在" && body.contains("http://www.w3.org/ns/ttml")
 
     private companion object {
-        /**
-         * Owns the racing lookups, deliberately detached from the caller. The
-         * lyric clients block on OkHttp and ignore coroutine cancellation, so a
-         * structured scope would make every caller wait for the slowest losing
-         * request and defeat the race. The leaked work is bounded: each request
-         * is a single HTTP call that always terminates, and the caller stops
-         * waiting as soon as one succeeds.
-         */
-        val raceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-
         val rawMirrors = listOf(
             "https://amll.mirror.dimeta.top/api/db/",
             "https://amll-ttml-db.gbclstudio.cn/",
@@ -149,7 +121,10 @@ sealed interface AmlldbLyricQuery {
 
     fun rawPaths(): List<String> = when (this) {
         is Netease -> listOf("ncm-lyrics/$songId.ttml")
-        is QQ -> songId.takeIf(String::isNotBlank)?.let { listOf("qq-lyrics/$it.ttml", "qq-lyrics/$it.qrc") }.orEmpty()
+        // No .qrc path: this client only parses TTML (usableTtml), so
+        // fetching the .qrc mirror file from every mirror was guaranteed
+        // waste whenever the TTML was absent.
+        is QQ -> songId.takeIf(String::isNotBlank)?.let { listOf("qq-lyrics/$it.ttml") }.orEmpty()
         is Spotify -> trackId.takeIf(String::isNotBlank)?.let { listOf("spotify-lyrics/$it.ttml") }.orEmpty()
         is AppleMusic -> songId.takeIf(String::isNotBlank)?.let { listOf("am-lyrics/$it.ttml") }.orEmpty()
     }

@@ -56,6 +56,13 @@ object JellyfinSessionStore {
     }
 
     fun clear(context: Context) {
+        // Logout unregisters the trusted origin at both the registry and
+        // the TLS layer (UserTrustedHosts.unregisterOrigin), so self-signed
+        // trust is revoked in-process, not just forgotten here.
+        runCatching { read(context).serverUrl }
+            .getOrNull()
+            ?.takeIf(String::isNotBlank)
+            ?.let(JellyfinTrustRegistry::unregister)
         preferences(context).edit().clear().apply()
     }
 

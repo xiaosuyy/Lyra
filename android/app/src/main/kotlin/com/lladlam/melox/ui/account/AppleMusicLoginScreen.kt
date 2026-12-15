@@ -1,5 +1,12 @@
 package com.lladlam.melox.ui.account
 
+import com.lladlam.melox.core.provider.applemusic.AppleMusicValidation
+import androidx.compose.foundation.verticalScroll
+
+import androidx.compose.foundation.rememberScrollState
+
+import androidx.compose.foundation.layout.imePadding
+
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -19,7 +26,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -33,7 +42,8 @@ import com.lladlam.melox.core.provider.applemusic.AppleMusicSdkBridge
 import com.lladlam.melox.ui.glass.MeloXGlassButton
 import com.lladlam.melox.ui.glass.MeloXGlassButtonStyle
 import com.lladlam.melox.ui.glass.MeloXGlassTextField
-import com.lladlam.melox.ui.glass.MeloXSystemColors
+import com.lladlam.melox.ui.glass.MeloXInlineMessage
+import com.lladlam.melox.ui.glass.MeloXInlineMessageText
 import com.lladlam.melox.ui.legal.MeloXLegalLinks
 
 /**
@@ -55,14 +65,22 @@ fun AppleMusicLoginScreen(
     var musicUserToken by remember { mutableStateOf(initial.musicUserToken) }
     var storefront by remember { mutableStateOf(initial.storefront) }
     var error by remember { mutableStateOf<String?>(null) }
+    var validating by remember { mutableStateOf(false) }
+    var unverifiedSaved by remember {
+        mutableStateOf(initial.isConfigured && !AppleMusicValidation.isVerified(context))
+    }
+    val scope = rememberCoroutineScope()
     val officialAuthLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) { result ->
-        val token = AppleMusicSdkBridge.extractMusicUserToken(result.data)
+        val token = AppleMusicSdkBridge.extractMusicUserToken(result.data)?.trim()
         if (token.isNullOrBlank()) {
             error = activityContext.getString(R.string.account_apple_no_token)
         } else {
-            AppleMusicSessionStore.write(context, developerToken, token, storefront)
+            AppleMusicSessionStore.write(
+                context, developerToken.trim(), token, storefront.trim(),
+            )
+            AppleMusicValidation.markVerified(context, developerToken.trim(), token)
             onLoggedIn()
         }
     }
@@ -74,20 +92,17 @@ fun AppleMusicLoginScreen(
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
             .statusBarsPadding()
+            .imePadding()
+            .verticalScroll(rememberScrollState())
             .padding(horizontal = 20.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            MeloXGlassButton(
-                onClick = onDismiss,
-                style = MeloXGlassButtonStyle.Plain,
-            ) { Text(stringResource(R.string.action_cancel), color = MeloXSystemColors.Red) }
-            Text(stringResource(R.string.account_configure_apple), fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
-            Spacer(Modifier.height(1.dp).weight(0.01f))
-        }
+        MeloXLoginHeader(
+            title = stringResource(R.string.account_configure_apple),
+            onBack = onDismiss,
+            onCancel = onDismiss,
+            modifier = Modifier.padding(horizontal = 0.dp),
+        )
         Text(
             stringResource(R.string.account_apple_hint),
             color = MaterialTheme.colorScheme.onBackground.copy(alpha = .62f),
@@ -99,12 +114,20 @@ fun AppleMusicLoginScreen(
             onValueChange = { developerToken = it; error = null },
             modifier = Modifier.fillMaxWidth(),
             placeholder = { Text("Developer Token", color = Color.Gray) },
+            visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+            keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                keyboardType = androidx.compose.ui.text.input.KeyboardType.Password,
+            ),
         )
         MeloXGlassTextField(
             value = musicUserToken,
             onValueChange = { musicUserToken = it; error = null },
             modifier = Modifier.fillMaxWidth(),
             placeholder = { Text(stringResource(R.string.account_music_user_token), color = Color.Gray) },
+            visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+            keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                keyboardType = androidx.compose.ui.text.input.KeyboardType.Password,
+            ),
         )
         MeloXGlassTextField(
             value = storefront,
@@ -112,7 +135,7 @@ fun AppleMusicLoginScreen(
             modifier = Modifier.fillMaxWidth(),
             placeholder = { Text(stringResource(R.string.account_storefront), color = Color.Gray) },
         )
-        error?.let { Text(it, color = MaterialTheme.colorScheme.error, fontSize = 13.sp) }
+        error?.let { MeloXInlineMessageText(MeloXInlineMessage.error(it)) }
         MeloXGlassButton(
             onClick = {
                 val intent = developerToken.trim().takeIf(String::isNotBlank)?.let {
@@ -131,22 +154,77 @@ fun AppleMusicLoginScreen(
             modifier = Modifier.fillMaxWidth(),
             style = MeloXGlassButtonStyle.BorderedProminent,
         ) { Text(stringResource(R.string.account_apple_sign_in)) }
+        if (unverifiedSaved) {
+            MeloXInlineMessageText(
+                MeloXInlineMessage.info("当前保存的 Token 未通过验证，Apple Music 功能可能不可用。"),
+            )
+        }
         MeloXGlassButton(
             onClick = {
-                if (developerToken.isBlank()) {
+                // Trim once and use the trimmed values for validate, save
+                // and the verified-fingerprint alike; previously a pasted
+                // trailing newline validated trimmed but saved/fingerprinted
+                // untrimmed, so verification never matched.
+                val devToken = developerToken.trim()
+                val userToken = musicUserToken.trim()
+                val sf = storefront.trim()
+                if (devToken.isBlank()) {
                     error = activityContext.getString(R.string.account_developer_token_required)
-                } else {
-                    AppleMusicSessionStore.write(context, developerToken, musicUserToken, storefront)
-                    onLoggedIn()
+                } else if (userToken.isBlank()) {
+                    // A catalog probe cannot verify a missing user token;
+                    // do not save/mark verified without one.
+                    error = "请填写 Music User Token 后再验证保存；仅 Developer Token 无法验证用户授权。"
+                } else if (!validating) {
+                    validating = true
+                    error = null
+                    scope.launch {
+                        when (val result = AppleMusicValidation.validate(
+                            devToken, userToken, sf,
+                        )) {
+                            AppleMusicValidation.Result.Valid -> {
+                                AppleMusicSessionStore.write(
+                                    context, devToken, userToken, sf,
+                                )
+                                AppleMusicValidation.markVerified(
+                                    context, devToken, userToken,
+                                )
+                                validating = false
+                                onLoggedIn()
+                            }
+                            is AppleMusicValidation.Result.Invalid -> {
+                                validating = false
+                                error = result.message
+                            }
+                            is AppleMusicValidation.Result.Unreachable -> {
+                                // Network failure is not proof the token is
+                                // bad: save explicitly as unverified instead
+                                // of pretending the login succeeded.
+                                AppleMusicSessionStore.write(
+                                    context, devToken, userToken, sf,
+                                )
+                                AppleMusicValidation.markUnverified(context)
+                                validating = false
+                                unverifiedSaved = true
+                                error = result.message + "。已保存为未验证状态，联网后请重新验证。"
+                            }
+                        }
+                    }
                 }
             },
             modifier = Modifier.fillMaxWidth(),
+            enabled = !validating,
             style = MeloXGlassButtonStyle.Bordered,
-        ) { Text(stringResource(R.string.account_save_api_only)) }
+        ) {
+            Text(
+                if (validating) "正在验证 Token…"
+                else stringResource(R.string.account_save_api_only),
+            )
+        }
         if (initial.isConfigured) {
             MeloXGlassButton(
                 onClick = {
                     AppleMusicSessionStore.clear(context)
+                    AppleMusicValidation.markUnverified(context)
                     onLoggedIn()
                 },
                 modifier = Modifier.fillMaxWidth(),

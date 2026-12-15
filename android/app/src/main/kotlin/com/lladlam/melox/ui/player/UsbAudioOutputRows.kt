@@ -46,7 +46,7 @@ internal fun UsbAudioOutputRows(onDismiss: () -> Unit) {
             .clickable(enabled = !usb.busy && !com.lladlam.melox.dlna.DlnaSession.busy && !com.lladlam.melox.miplay.MiPlaySession.busy && !com.lladlam.melox.lan.MeloXLanSession.busy, role = Role.Button) {
                 scope.launch { if (usb.start(context, target)) onDismiss() }
             }.padding(horizontal = 18.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-            MeloXSymbolIcon(MeloXSymbol.Devices, Modifier.size(24.dp), if (active) Color(0xFFFF3B30) else color)
+            MeloXSymbolIcon(MeloXSymbol.Devices, Modifier.size(24.dp), if (active) com.lladlam.melox.ui.glass.MeloXDestructiveRed else color)
             Column(Modifier.weight(1f).padding(start = 16.dp)) {
                 Text(target.productName ?: "USB DAC", color = color, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(if (active) usb.description else stringResource(R.string.usb_exclusive_profile), color = color.copy(alpha = .55f), fontSize = 10.sp)

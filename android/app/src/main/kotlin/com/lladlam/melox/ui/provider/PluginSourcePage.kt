@@ -1,5 +1,7 @@
 package com.lladlam.melox.ui.provider
 
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -19,7 +21,7 @@ import com.lladlam.melox.ui.glass.MeloXIosTopBar
 internal fun PluginSourcePage(source: SourceId, section: String) {
     val context = LocalContext.current
     val registry = remember(context) { MeloXMusicProviders.create(context) }
-    val generation by registry.changes.collectAsState()
+    val generation by registry.changes.collectAsStateWithLifecycle()
     var error by remember(source) { mutableStateOf<String?>(null) }
     Column(Modifier.fillMaxSize().statusBarsPadding()) {
         MeloXIosTopBar(title = registry[source]?.displayName ?: source.value)

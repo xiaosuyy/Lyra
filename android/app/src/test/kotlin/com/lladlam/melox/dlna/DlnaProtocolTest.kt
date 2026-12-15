@@ -84,6 +84,21 @@ class DlnaProtocolTest {
         }
     }
 
+    @Test fun metadataNeverCarriesRawArtworkUrl() {
+        val source = DlnaMediaSource(
+            "http://192.168.1.2:5000/cast/uuid.mp3", emptyMap(), "歌", "歌手", "专辑",
+            "https://cdn.example.com/cover.jpg?sign=secret", 225000, 0, "1", "audio/mpeg",
+        )
+        val proxied = DlnaController.metadata(
+            source, source.uri, "http://192.168.1.2:5000/art/uuid.jpg",
+        )
+        assertTrue(proxied.contains("http://192.168.1.2:5000/art/uuid.jpg"))
+        assertFalse(proxied.contains("cdn.example.com"))
+        val noArt = DlnaController.metadata(source, source.uri)
+        assertFalse(noArt.contains("albumArtURI"))
+        assertFalse(noArt.contains("cdn.example.com"))
+    }
+
     @Test fun descriptionCannotLoadExternalEntities() {
         assertThrows(IllegalArgumentException::class.java) {
             DlnaXml.parse("<!DOCTYPE root [<!ENTITY x SYSTEM 'file:///etc/passwd'>]><root>&x;</root>")

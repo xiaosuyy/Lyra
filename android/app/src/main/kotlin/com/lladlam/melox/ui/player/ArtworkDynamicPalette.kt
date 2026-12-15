@@ -1,5 +1,7 @@
 package com.lladlam.melox.ui.player
 
+import com.lladlam.melox.ui.meloXUserMessage
+
 import android.content.ContentResolver
 import android.content.Context
 import android.graphics.Bitmap
@@ -14,6 +16,7 @@ import coil3.request.ErrorResult
 import coil3.request.ImageRequest
 import coil3.request.SuccessResult
 import coil3.size.Precision
+import com.lladlam.melox.core.network.readBoundedBytes
 import java.net.URI
 import java.util.LinkedHashMap
 import kotlinx.coroutines.Dispatchers
@@ -87,6 +90,9 @@ internal object ArtworkDynamicPaletteProvider {
     // they need a real decode rather than the 160 px colour-sampling thumbnail.
     private const val SHARE_ARTWORK_SIZE = 1024
     private const val MAX_CACHE_ENTRIES = 48
+
+    /** Hard cap on network artwork bytes before the sampled decode. */
+    private const val MAX_NETWORK_ARTWORK_BYTES = 8 * 1024 * 1024
     private val cache = object : LinkedHashMap<String, ArtworkDynamicPalette>(MAX_CACHE_ENTRIES, .75f, true) {
         override fun removeEldestEntry(
             eldest: MutableMap.MutableEntry<String, ArtworkDynamicPalette>?,
@@ -132,7 +138,7 @@ internal object ArtworkDynamicPaletteProvider {
             .build()
         val image = when (val result = SingletonImageLoader.get(app).execute(request)) {
             is SuccessResult -> result.image
-            is ErrorResult -> error(result.throwable.message ?: "Artwork load failed")
+            is ErrorResult -> error(result.throwable.meloXUserMessage("Artwork load failed"))
             else -> error("Artwork load failed")
         }
         val cached = (image as? coil3.BitmapImage)?.bitmap
@@ -181,7 +187,15 @@ internal object ArtworkDynamicPaletteProvider {
             .build()
         return http.newCall(request).execute().use { response ->
             if (!response.isSuccessful) error("Artwork HTTP ${response.code}")
-            decodeBytes(response.body.bytes(), targetSize)
+            val body = response.body
+            if (body.contentLength() > MAX_NETWORK_ARTWORK_BYTES) {
+                error("Artwork exceeds $MAX_NETWORK_ARTWORK_BYTES bytes")
+            }
+            // Bounded read (a missing/lying Content-Length cannot force an
+            // unbounded allocation), then decodeBytes' bounds + inSampleSize
+            // sampled decode toward targetSize.
+            val bytes = body.byteStream().use { it.readBoundedBytes(MAX_NETWORK_ARTWORK_BYTES) }
+            decodeBytes(bytes, targetSize)
         }
     }
 
