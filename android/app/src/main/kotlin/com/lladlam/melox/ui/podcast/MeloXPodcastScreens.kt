@@ -701,7 +701,7 @@ private fun PodcastPrimarySection(
             val dir = if (targetState > initialState) 1 else -1
             meloXCategoryEnter(dir) togetherWith meloXCategoryExit(dir)
         },
-    ) {
+    ) { _ ->
         PodcastSection(
             title = if (category == null) stringResource(R.string.podcast_for_you) else podcastSectionTitle(category.name),
             podcasts = if (category == null) personalized else categoryPodcasts,

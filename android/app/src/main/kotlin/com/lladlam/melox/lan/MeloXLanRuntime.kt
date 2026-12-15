@@ -19,7 +19,6 @@ import org.json.JSONObject
  * Process-wide LAN hub. The playback service attaches the host implementation
  * and owns the server; UI code only needs this object.
  */
-@OptIn(UnstableApi::class)
 internal object MeloXLanRuntime {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     @Volatile private var host: MeloXLanHost? = null
@@ -200,6 +199,7 @@ internal object MeloXLanRuntime {
      * plaintext keys (bare URI / v2 URL-encoded URI, which embedded
      * signed URLs and relay tokens). Current keys are v3 hashed.
      */
+    @OptIn(UnstableApi::class)
     private fun cleanLegacyCacheKeysOnce(context: Context, identity: MeloXLanPreferences) {
         if (identity.legacyCacheKeysCleaned) return
         scope.launch {

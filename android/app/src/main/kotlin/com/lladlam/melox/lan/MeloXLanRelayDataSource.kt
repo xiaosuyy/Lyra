@@ -316,7 +316,6 @@ internal fun resolveLanRelayAddresses(host: String): List<java.net.InetAddress> 
  * barrier does not wait on a cold resolve+connect. Bytes live only in
  * memory, keyed by relay token + song id, and are consumed once.
  */
-@OptIn(UnstableApi::class)
 internal object MeloXLanRelayPrefixCache {
     private const val MAX_PREFIX_BYTES = 1024 * 1024
 
@@ -347,6 +346,7 @@ internal object MeloXLanRelayPrefixCache {
         key = ""
     }
 
+    @OptIn(UnstableApi::class)
     private fun fetchPrefix(relay: MeloXLanRelay, songId: Long): Entry? {
         val base = runCatching { java.net.URI(relay.baseUrl.trim()) }.getOrNull()
             ?: return null

@@ -101,33 +101,33 @@ object MeloXPlaybackStatsStore {
         ) + tracks)
         .sortedByDescending { it.lastPlayedAt }
         .take(MaxTrackStats)
-            writeTracks(app, updated)
+        writeTracks(app, updated)
 
-            val buckets = readBuckets(app).toMutableList()
-            val dayStartAt = dayStartOf(playedAt)
-            val index = buckets.indexOfFirst { it.dayStartAt == dayStartAt && it.identityKey == identityKey }
-            if (index >= 0) {
-                buckets[index] = buckets[index].copy(
-                    playCount = buckets[index].playCount + 1,
-                    name = buckets[index].name.ifBlank { name },
-                    artist = buckets[index].artist.ifBlank { artist },
-                    album = buckets[index].album.ifBlank { album },
-                    coverUrl = buckets[index].coverUrl.ifBlank { coverUrl },
-                    durationMs = buckets[index].durationMs.takeIf { it > 0L } ?: durationMs,
-                )
-            } else {
-                buckets += DayBucket(
-                    dayStartAt, identityKey, 1,
-                    name = name, artist = artist, album = album,
-                    coverUrl = coverUrl, durationMs = durationMs,
-                )
-            }
-            writeBuckets(app, buckets.sortedByDescending { it.dayStartAt }.take(MaxBuckets))
-            revisionState.intValue++
-            runCatching {
-                com.lladlam.melox.core.sync.webdav.WebDavSyncManager.get(app).markSyncDirtyOnly()
-            }
+        val buckets = readBuckets(app).toMutableList()
+        val dayStartAt = dayStartOf(playedAt)
+        val index = buckets.indexOfFirst { it.dayStartAt == dayStartAt && it.identityKey == identityKey }
+        if (index >= 0) {
+            buckets[index] = buckets[index].copy(
+                playCount = buckets[index].playCount + 1,
+                name = buckets[index].name.ifBlank { name },
+                artist = buckets[index].artist.ifBlank { artist },
+                album = buckets[index].album.ifBlank { album },
+                coverUrl = buckets[index].coverUrl.ifBlank { coverUrl },
+                durationMs = buckets[index].durationMs.takeIf { it > 0L } ?: durationMs,
+            )
+        } else {
+            buckets += DayBucket(
+                dayStartAt, identityKey, 1,
+                name = name, artist = artist, album = album,
+                coverUrl = coverUrl, durationMs = durationMs,
+            )
         }
+        writeBuckets(app, buckets.sortedByDescending { it.dayStartAt }.take(MaxBuckets))
+        revisionState.intValue++
+        runCatching {
+            com.lladlam.melox.core.sync.webdav.WebDavSyncManager.get(app).markSyncDirtyOnly()
+        }
+    }
 
     /** 本地歌曲用 "local|resourceId"（不上云），在线源用 Lyra stableKey。 */
     fun statsKeyOf(channel: String, audioId: String): String =

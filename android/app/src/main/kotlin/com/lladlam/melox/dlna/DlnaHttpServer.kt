@@ -32,7 +32,6 @@ private const val MAX_DLNA_HEADER_BYTES = 16 * 1024
 private const val MAX_ARTWORK_BYTES = 4L * 1024 * 1024
 
 
-@OptIn(UnstableApi::class)
 internal class DlnaHttpServer(
     private val context: Context, private val scope: CoroutineScope,
     private val source: DlnaMediaSource, private val peer: InetAddress,
@@ -78,6 +77,7 @@ internal class DlnaHttpServer(
         return "$baseUrl$path"
     }
 
+    @OptIn(UnstableApi::class)
     private fun serve(socket: Socket) {
         socket.soTimeout = 10_000
         val reader = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.US_ASCII))

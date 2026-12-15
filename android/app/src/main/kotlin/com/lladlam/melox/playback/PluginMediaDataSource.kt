@@ -11,6 +11,8 @@ import com.lladlam.melox.core.plugin.PluginHttpBroker
 import com.lladlam.melox.core.plugin.PluginMusicProvider
 import java.io.IOException
 
+@UnstableApi
+@OptIn(UnstableApi::class)
 internal data class PluginMediaRequest(val provider: PluginMusicProvider, val registry: MusicProviderRegistry, val generation: Long,
     val credentialRequested: Boolean = false, val reResolve: (() -> DataSpec)? = null)
 
