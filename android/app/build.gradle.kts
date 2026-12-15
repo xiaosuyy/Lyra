@@ -495,7 +495,7 @@ dependencies {
     // stable 1.0.0 lacks the MasterKey API this code uses, so downgrading is
     // not possible. Pinned deliberately; migrate to Keystore+DataStore/Tink
     // as a dedicated change (session stores are the only consumers).
-    implementation("androidx.security:security-crypto:1.1.0-alpha06")
+    implementation("androidx.security:security-crypto:1.1.0")
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-core")
