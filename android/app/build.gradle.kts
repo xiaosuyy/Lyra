@@ -492,6 +492,11 @@ kotlin {
         }
     }
 
+configurations.configureEach {
+    // Unused transitive FTP library; its trust manager also trips lint.
+    exclude(group = "commons-net", module = "commons-net")
+}
+
 dependencies {
     implementation("xyz.gianlu.librespot:librespot-lib:1.6.5")
     implementation(project(":innertube"))

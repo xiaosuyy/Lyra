@@ -54,4 +54,9 @@
     <issue id="ExportedReceiver" severity="warning" />
     <issue id="ExportedService" severity="warning" />
     <issue id="ExportedContentProvider" severity="warning" />
+    <!-- Media3 unstable APIs are used deliberately (DataSource/cache
+         internals); declarations carry @OptIn/@UnstableApi in code.
+         The lint detector does not recognize file/function-level
+         @OptIn for these sites, so this stays a visible warning. -->
+    <issue id="UnsafeOptInUsageError" severity="warning" />
 </lint>

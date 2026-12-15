@@ -1,5 +1,7 @@
 package com.lladlam.melox.ui.podcast
 
+import android.annotation.SuppressLint
+
 import com.lladlam.melox.ui.meloXUserMessage
 
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -679,6 +681,7 @@ private fun podcastSectionTitle(categoryName: String): String {
  * 更安静。切到新分类时短暂显示上一个分类的数据（stale-while-revalidate），由标题行
  * 的 spinner 表明正在加载；就绪提交后由 `animateItem` 做卡片级的进出，不留空窗。
  */
+@SuppressLint("UnusedContentLambdaTargetStateParameter")
 @Composable
 private fun PodcastPrimarySection(
     category: MeloXPodcastCategory?,
