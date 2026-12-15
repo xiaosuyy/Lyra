@@ -505,7 +505,7 @@ dependencies {
         include("musickitauth-release-*.aar", "mediaplayback-release-*.aar")
     })
 
-    val composeBom = platform("androidx.compose:compose-bom:2026.06.00")
+    val composeBom = platform("androidx.compose:compose-bom:2026.12.00")
     implementation(composeBom)
 
     implementation("androidx.activity:activity-compose:1.13.0")
@@ -520,14 +520,14 @@ dependencies {
     implementation("androidx.compose.ui:ui")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.10.0")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.10.0")
-    implementation("androidx.navigation:navigation-compose:2.9.8")
+    implementation("androidx.navigation:navigation-compose:2.10.2")
 
     // Kyant0/AndroidLiquidGlass (Backdrop). The high-level MeloX controls in
     // ui/glass are adapted from the project's official LiquidButton and
     // LiquidBottomTabs examples while preserving MeloX's iOS geometry.
-    implementation("io.github.kyant0:backdrop:2.0.0")
-    implementation("io.github.kyant0:shapes:1.2.0")
-    implementation("io.github.kyant0:capsule:2.1.3")
+    implementation("io.github.kyant0:backdrop:2.0.2")
+    implementation("io.github.kyant0:shapes:1.2.1")
+    implementation("io.github.kyant0:capsule:2.1.4")
     // Sonify PageGradient / TrackBackdropGradient quantizer (material-color-utilities
     // Java port used by the upstream Sonify project). GPL-3.0-compatible dependency.
     implementation("me.tatarka.google.material:material-color-utilities:0.1.2")
@@ -551,13 +551,13 @@ dependencies {
     // `downloadOnnxRuntime` task instead of being resolved as a Maven artifact.
     implementation(files(onnxRuntimeClassesJar).builtBy(downloadOnnxRuntime))
 
-    implementation("io.coil-kt.coil3:coil-compose:3.5.0")
-    implementation("io.coil-kt.coil3:coil-network-okhttp:3.5.0")
-    implementation("com.squareup.okhttp3:okhttp:5.3.0")
-    implementation("com.squareup.okhttp3:okhttp-dnsoverhttps:5.3.0")
+    implementation("io.coil-kt.coil3:coil-compose:3.7.0")
+    implementation("io.coil-kt.coil3:coil-network-okhttp:3.7.0")
+    implementation("com.squareup.okhttp3:okhttp:5.5.1")
+    implementation("com.squareup.okhttp3:okhttp-dnsoverhttps:5.5.1")
     // LX Music-compatible user source scripts run in an isolated QuickJS context.
     implementation("wang.harlon.quickjs:wrapper-android:3.2.3")
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
     // WebDAV 快照与官方 Lyra SyncData 互通：省流模式是 GZIP(ProtoBuf)，
     // 用同款 kotlinx-serialization-protobuf 解码（字段编号对齐 Lyra 定义）。
     implementation(libs.kotlinx.serialization.json)
@@ -565,7 +565,7 @@ dependencies {
     implementation("com.google.zxing:core:3.5.4")
 
     // External lyric integrations.
-    implementation("io.github.proify.lyricon:provider:0.1.70")
+    implementation("io.github.proify.lyricon:provider:0.1.85")
     implementation("com.github.HChenX:SuperLyricApi:3.4")
     // HyperOS Focus / Super Island notification payload builder.
     implementation("com.xzakota.hyper.notification:focus-api:1.4")
@@ -573,9 +573,9 @@ dependencies {
     // permission is denied, MeloX continues publishing Focus notifications directly.
     implementation("dev.rikka.shizuku:api:13.1.5")
     implementation("dev.rikka.shizuku:provider:13.1.5")
-    implementation("org.lsposed.hiddenapibypass:hiddenapibypass:6.1")
+    implementation("org.lsposed.hiddenapibypass:hiddenapibypass:6.2")
     // bzip2 decoder for the BSDIFF40 incremental-update patches.
-    implementation("org.apache.commons:commons-compress:1.27.1")
+    implementation("org.apache.commons:commons-compress:1.28.0")
     // Framework Binder signatures used only at compile time. Android supplies the
     // real hidden interfaces at runtime; this module is never packaged in the APK.
     compileOnly(project(":hidden-api"))
