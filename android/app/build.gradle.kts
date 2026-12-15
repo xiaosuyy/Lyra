@@ -441,8 +441,11 @@ android {
         Refusing to build an unsigned release APK.
     """.trimIndent()
 
-    val meloxReleaseTaskRequested = gradle.startParameter.taskNames.any { task ->
-        val name = task.substringAfterLast(':').lowercase()
+    val meloxRequestedTaskNames = gradle.startParameter.taskNames.map { task ->
+        task.substringAfterLast(':').lowercase()
+    }
+
+    val meloxReleaseTaskRequested = meloxRequestedTaskNames.any { name ->
         // lint*/unit-test tasks package no APK, so they must run without
         // signing material (CI lintRelease has no keystore); only real
         // packaging/install tasks require the release key.
@@ -455,6 +458,19 @@ android {
         throw GradleException(meloxSigningHint)
     }
 
+    // True only when EVERY requested task is non-packaging (lint / unit
+    // tests / check / test). AGP pulls preReleaseBuild into the lintRelease
+    // task graph, so the task guard below must not fire for such
+    // invocations — CI runs lintRelease with no keystore. A mixed
+    // invocation (e.g. lintRelease assembleRelease) is NOT exempt, and an
+    // empty task list (tooling that does not populate startParameter) is
+    // NOT exempt either, preserving the belt-and-braces behaviour.
+    val meloxNonPackagingOnlyInvocation =
+        meloxRequestedTaskNames.isNotEmpty() && meloxRequestedTaskNames.all { name ->
+            name.startsWith("lint") || name.contains("unittest") ||
+                name == "check" || name == "test"
+        }
+
     // Belt and braces: the configure-time check above is skipped by tooling that
     // does not populate startParameter (notably IDE sync). Anchor a guard on the
     // release packaging tasks themselves.
@@ -463,7 +479,9 @@ android {
             it.name == "bundleRelease" || it.name == "packageRelease"
     }.configureEach {
         doFirst {
-            if (meloxReleaseSigning == null) throw GradleException(meloxSigningHint)
+            if (meloxReleaseSigning == null && !meloxNonPackagingOnlyInvocation) {
+                throw GradleException(meloxSigningHint)
+            }
         }
     }
 }
