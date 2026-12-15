@@ -111,7 +111,7 @@ class LxRuntimeDeviceRunner : Instrumentation() {
             server.soTimeout = 10_000
             val fixture = Thread {
                 try {
-                    repeat(2) { index ->
+                    repeat(1) { index ->
                         server.accept().use { socket ->
                             socket.soTimeout = 5_000
                             val input = socket.getInputStream().bufferedReader()
@@ -128,12 +128,6 @@ class LxRuntimeDeviceRunner : Instrumentation() {
                             val contentType: String
                             val extra: String
                             if (index == 0) {
-                                check(line.startsWith("GET /api "))
-                                body = """{"url":"https://example.invalid/audio"}"""
-                                status = "200 OK"
-                                contentType = "application/json"
-                                extra = ""
-                            } else {
                                 check(line.startsWith("GET /audio "))
                                 check(headers["range"] == "bytes=2-4")
                                 body = "234"
@@ -166,9 +160,14 @@ class LxRuntimeDeviceRunner : Instrumentation() {
             """.trimIndent()
             LxUserRuntime().use { runtime ->
                 runtime.load(LxUserScript(script))
-                check(runtime.callAction("musicUrl", mapOf(
-                    "source" to "tx", "type" to "128k", "musicInfo" to mapOf("url" to "$base/api"),
-                )) == "https://example.invalid/audio")
+                // SSRF guard: script HTTP to loopback is rejected, so this
+                // action fails and never reaches the fixture server. (Media
+                // playback below still may use loopback/LAN addresses.)
+                check(runCatching {
+                    runtime.callAction("musicUrl", mapOf(
+                        "source" to "tx", "type" to "128k", "musicInfo" to mapOf("url" to "$base/api"),
+                    ))
+                }.isFailure)
             }
             val source = OkHttpDataSource.Factory(MeloXHttpClient.thirdPartyAndMedia).createDataSource()
             try {

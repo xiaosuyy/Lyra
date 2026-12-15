@@ -252,12 +252,17 @@ class WebDavSyncManager private constructor(context: Context) {
             ) {
                 error("本地数据在同步期间发生了变化，请重试")
             }
-            WebDavSyncPayload.applyLocal(appContext, merge.merged, webdavUsername)
-
             // 写路径与 Lyra 省流格式对齐（GZIP(ProtoBuf)）：无论 Lyra 那边
             // 开没开省流，都能读 MeloX 写的快照。
             val mergedBytes = WebDavLyraProto.encodeGzip(WebDavLyraProto.fromInternal(merge.merged))
             val changed = remoteSnapshot == null || !WebDavSyncPayload.sameRemoteContent(remoteSnapshot, merge.merged)
+            if (changed) {
+                // Proto 回写会剥掉未建模的 Lyra 字段（不可逆），覆盖前先把
+                // 现有远端原样备份到同目录 .bak；备份失败就中止，绝不裸覆盖。
+                backupRemoteBeforeOverwrite(client, url, remote.content)
+            }
+            WebDavSyncPayload.applyLocal(appContext, merge.merged, webdavUsername)
+
             var uploaded = false
             if (changed) {
                 val write = client.updateFileContent(
@@ -290,6 +295,11 @@ class WebDavSyncManager private constructor(context: Context) {
     }
 
     private fun uploadLocalSnapshot(): WebDavSyncResult {
+        // 云歌单镜像损坏时本地快照缺云歌单，无条件覆盖会把远端清掉；
+        // 先正常同步一次（从远端合并恢复镜像）再备份。
+        if (WebDavCloudPlaylistsStore.isCorrupt(appContext)) {
+            error("本地云歌单镜像已损坏，已中止备份覆盖远端；请先执行一次同步恢复")
+        }
         val client = requireClient()
         val url = requireRemoteUrl()
         val local = WebDavSyncPayload.localSnapshot(
@@ -298,6 +308,13 @@ class WebDavSyncManager private constructor(context: Context) {
             storage.getDeviceId(),
             storage.getDeviceName(),
         )
+        // 手动备份是无条件覆盖：先把现有远端原样存到 .bak 再覆盖；
+        // 远端不存在则无需备份，其他读取错误直接中止。
+        val existing = client.getFileContent(url)
+        existing.getOrNull()?.let { backupRemoteBeforeOverwrite(client, url, it.content) }
+        existing.exceptionOrNull()?.let { error ->
+            if (error !is WebDavFileNotFoundException) throw error
+        }
         val bytes = WebDavLyraProto.encodeGzip(WebDavLyraProto.fromInternal(local))
         val write = client.updateFileContent(
             remoteUrl = url,
@@ -319,12 +336,40 @@ class WebDavSyncManager private constructor(context: Context) {
         )
     }
 
+    /**
+     * 覆盖远端快照前，把现有内容原样上传到同目录的 `.bak` 文件
+     * （覆盖上一份 .bak）。备份失败抛错，调用方必须中止覆盖——
+     * Proto 回写剥离未建模字段是不可逆的，没有备份就等于毁数据。
+     */
+    private fun backupRemoteBeforeOverwrite(
+        client: WebDavApiClient,
+        remoteUrl: String,
+        existingContent: ByteArray,
+    ) {
+        if (existingContent.isEmpty()) return
+        val backupUrl = remoteUrl.substringBefore('?') + ".bak" +
+            remoteUrl.substringAfter('?', missingDelimiterValue = "")
+                .takeIf(String::isNotEmpty)?.let { "?$it" }.orEmpty()
+        client.updateFileContent(
+            remoteUrl = backupUrl,
+            content = existingContent,
+            mediaType = "application/octet-stream",
+            allowUnconditionalWrite = true,
+        ).getOrElse { error ->
+            throw java.io.IOException(
+                "覆盖远端前备份失败，已中止同步以免丢失远端数据：${error.message}",
+                error,
+            )
+        }
+    }
+
     private fun requireClient(): WebDavApiClient {
         if (!storage.isConfigured()) error("WebDAV 未配置")
         return WebDavApiClient(
             context = appContext,
             username = storage.getUsername().orEmpty(),
             password = storage.getPassword().orEmpty(),
+            allowInsecureTls = storage.isAllowInsecureTls(),
         )
     }
 

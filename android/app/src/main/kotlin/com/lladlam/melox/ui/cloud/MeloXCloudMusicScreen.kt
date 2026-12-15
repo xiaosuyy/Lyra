@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -106,7 +107,7 @@ fun MeloXCloudMusicScreen(
         values = if (append) {
             (values + page.values).distinctBy(MeloXCloudSong::id)
         } else {
-            page.values
+            page.values.distinctBy(MeloXCloudSong::id)
         }
         totalCount = page.totalCount
         usedBytes = page.usedBytes
@@ -442,7 +443,7 @@ fun MeloXCloudMusicScreen(
                             }
                         }
                     }
-                    items(displayed, key = { it.id }) { item ->
+                    itemsIndexed(displayed, key = { index, item -> "cloud-$index-${item.id}" }) { _, item ->
                         MeloXSwipeActionRow(
                             startActions = emptyList(),
                             endActions = listOf(

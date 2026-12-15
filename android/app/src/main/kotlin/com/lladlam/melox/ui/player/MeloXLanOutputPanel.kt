@@ -333,13 +333,13 @@ internal fun MeloXLanOutputPanel(
         Text(stringResource(R.string.lan_pin_hint, pinTarget?.name.orEmpty()), fontSize = 12.sp, modifier = Modifier.padding(vertical = 8.dp))
         MeloXGlassTextField(
             value = pin,
-            onValueChange = { pin = it.filter(Char::isDigit).take(4) },
+            onValueChange = { pin = it.filter(Char::isDigit).take(6) },
             placeholder = { Text(stringResource(R.string.lan_pin_hint_short)) },
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
         )
         Row(Modifier.fillMaxWidth().padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             LanOutputAction(stringResource(R.string.action_cancel), !MeloXLanSession.busy, Modifier.weight(1f)) { pinTarget = null; pin = "" }
-            LanOutputAction(stringResource(R.string.lan_connect), !MeloXLanSession.busy && pin.length == 4, Modifier.weight(1f)) { pinTarget?.let { connect(it, pin) } }
+            LanOutputAction(stringResource(R.string.lan_connect), !MeloXLanSession.busy && pin.length in 4..6, Modifier.weight(1f)) { pinTarget?.let { connect(it, pin) } }
         }
         error?.let { Text(it, fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp)) }
     }

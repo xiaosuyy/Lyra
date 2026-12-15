@@ -179,7 +179,10 @@ class PluginMusicProvider(val manifest: PluginManifest, private val runtime: Plu
                 require(expires == null || expires > System.currentTimeMillis()) { "expired playback URL" }
                 val format = if (result.has("format")) { require(result.opt("format") is String); result.getString("format").also { require(it.length <= 64) } } else null
                 PluginMediaFormats.check(url, format, result.has("drm") || result.has("licenseUrl"))
-                PlaybackResolution.Playable(url, headers, quality,
+                // Resolver-supplied Cookie/Authorization must not travel over
+                // cleartext HTTP CDN links.
+                val safeHeaders = com.lladlam.melox.core.network.SsrfGuard.stripSensitiveHeaders(url, headers)
+                PlaybackResolution.Playable(url, safeHeaders, quality,
                     actualQuality = result.optString("actualQuality").takeIf { it.isNotEmpty() }?.let { value ->
                         AudioQualityTier.entries.firstOrNull { wire(it.name) == value } ?: error("invalid quality")
                     }, bitrate = optionalNumber(result, "bitrate", Int.MAX_VALUE.toLong())?.toInt(),
@@ -232,11 +235,21 @@ class PluginMusicProvider(val manifest: PluginManifest, private val runtime: Plu
     }
 
     private fun checkTrack(track: MusicTrack) { require(track.id.sourceId == sourceId) { "track belongs to another source" } }
-    private fun validateMediaUrl(url: String, allowExternalMedia: Boolean) {
+    private suspend fun validateMediaUrl(url: String, allowExternalMedia: Boolean) {
         PluginResultValidator.validateUrlSyntax(url)
         val uri = java.net.URI(url)
         if (allowExternalMedia) {
             require(uri.scheme in setOf("http", "https") && uri.port in setOf(-1, 80, 443)) { "resolver media URL is not playable" }
+            // External resolver URLs are internet CDN links: loopback,
+            // private and link-local hosts are SSRF, including hostnames
+            // that resolve into those ranges. The later media fetch
+            // re-resolves, so a rebinding residual remains there; the
+            // playback probe re-checks at connect time via guarded DNS.
+            val guard = com.lladlam.melox.core.network.SsrfGuard
+            val allowed = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                guard.isAllowedResolvingUrl(url, com.lladlam.melox.core.network.SsrfGuard.Policy.PublicOnly)
+            }
+            require(allowed) { "resolver media URL host is not public" }
         } else {
             require(uri.scheme == "https" && uri.host in manifest.networkDomains && uri.port in setOf(-1, 443)) { "media permission denied" }
         }

@@ -1,6 +1,7 @@
 package com.lladlam.melox.core.provider.kuwo
 
 import android.content.Context
+import com.lladlam.melox.core.account.SecureSessionPreferences
 
 /**
  * 酷我音乐手机号登录态。
@@ -18,7 +19,7 @@ data class KuwoSession(
         get() = token.isNotBlank() && userId.isNotBlank()
 }
 
-/** 酷我音乐本地登录态存储。 */
+/** 酷我音乐本地登录态存储（加密落盘，旧明文偏好首次打开时自动迁移并清除）。 */
 object KuwoSessionStore {
     private const val PreferencesName = "melox_kuwo_session"
     private const val PlaybackPreferencesName = "melox_kuwo_playback_session"
@@ -27,10 +28,7 @@ object KuwoSessionStore {
     private const val KeyNickname = "nickname"
 
     fun read(context: Context, playback: Boolean = false): KuwoSession {
-        val prefs = context.applicationContext.getSharedPreferences(
-            if (playback) PlaybackPreferencesName else PreferencesName,
-            Context.MODE_PRIVATE,
-        )
+        val prefs = preferences(context, playback)
         return KuwoSession(
             token = prefs.getString(KeyToken, "").orEmpty(),
             userId = prefs.getString(KeyUserId, "").orEmpty(),
@@ -40,10 +38,7 @@ object KuwoSessionStore {
 
     fun write(context: Context, session: KuwoSession, playback: Boolean = false): KuwoSession {
         require(session.isLoggedIn) { "酷我登录态不完整" }
-        context.applicationContext.getSharedPreferences(
-            if (playback) PlaybackPreferencesName else PreferencesName,
-            Context.MODE_PRIVATE,
-        )
+        preferences(context, playback)
             .edit()
             .putString(KeyToken, session.token)
             .putString(KeyUserId, session.userId)
@@ -53,12 +48,12 @@ object KuwoSessionStore {
     }
 
     fun clear(context: Context, playback: Boolean = false) {
-        context.applicationContext.getSharedPreferences(
-            if (playback) PlaybackPreferencesName else PreferencesName,
-            Context.MODE_PRIVATE,
-        )
+        preferences(context, playback)
             .edit()
             .clear()
             .apply()
     }
+
+    private fun preferences(context: Context, playback: Boolean) =
+        SecureSessionPreferences.open(context, if (playback) PlaybackPreferencesName else PreferencesName)
 }

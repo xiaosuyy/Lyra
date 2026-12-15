@@ -437,8 +437,18 @@ class MeloXProviderDownloadStore private constructor(context: Context) {
         destination.parentFile?.mkdirs()
         val uri = Uri.parse(resolution.url)
         val plugin = provider as? com.lladlam.melox.core.plugin.PluginMusicProvider
-        if (uri.scheme == "file" && plugin == null) {
-            File(requireNotNull(uri.path)).inputStream().use { input ->
+        if (uri.scheme.equals("file", ignoreCase = true)) {
+            // A resolved URL must never turn the downloader into an arbitrary
+            // file copier (the copy is later exported to shared storage).
+            // Only canonical paths inside app-private storage are accepted —
+            // e.g. Spotify's librespot cache under filesDir. Plugins never
+            // get file access; their media goes through the broker below.
+            val source = File(requireNotNull(uri.path) { "下载地址无效" }).canonicalFile
+            val privateRoots = listOf(app.filesDir, app.cacheDir).map { it.canonicalFile }
+            require(plugin == null && privateRoots.any { root ->
+                source.path == root.path || source.path.startsWith(root.path + File.separator)
+            }) { "拒绝下载应用私有目录之外的本地文件" }
+            source.inputStream().use { input ->
                 destination.outputStream().use { output -> input.copyTo(output) }
             }
             return

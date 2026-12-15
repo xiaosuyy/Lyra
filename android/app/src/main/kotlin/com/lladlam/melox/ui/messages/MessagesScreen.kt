@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -564,7 +565,7 @@ private fun MessagesDetailScreen(
                 contentPadding = PaddingValues(start = 16.dp, top = 12.dp, end = 16.dp, bottom = 78.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                items(messagesWithTime, key = { it.first.id }) { (message, timeLabel) ->
+                itemsIndexed(messagesWithTime, key = { index, item -> "message-$index-${item.first.id}" }) { _, (message, timeLabel) ->
                     val outgoing = message.fromUserId == currentUserId
                     MessageBubble(message, outgoing, timeLabel)
                 }

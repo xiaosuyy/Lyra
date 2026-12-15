@@ -1,6 +1,7 @@
 package com.lladlam.melox.core.provider.applemusic
 
 import android.content.Context
+import com.lladlam.melox.core.account.SecureSessionPreferences
 
 /**
  * Local Apple Music API credentials.
@@ -28,8 +29,7 @@ object AppleMusicSessionStore {
     private const val StorefrontKey = "storefront"
 
     fun read(context: Context): AppleMusicSession {
-        val preferences = context.applicationContext
-            .getSharedPreferences(PreferencesName, Context.MODE_PRIVATE)
+        val preferences = preferences(context)
         return AppleMusicSession(
             developerToken = preferences.getString(DeveloperTokenKey, "").orEmpty(),
             musicUserToken = preferences.getString(MusicUserTokenKey, "").orEmpty(),
@@ -45,8 +45,7 @@ object AppleMusicSessionStore {
         musicUserToken: String,
         storefront: String,
     ) {
-        context.applicationContext
-            .getSharedPreferences(PreferencesName, Context.MODE_PRIVATE)
+        preferences(context)
             .edit()
             .putString(DeveloperTokenKey, developerToken.trim())
             .putString(MusicUserTokenKey, musicUserToken.trim())
@@ -55,10 +54,13 @@ object AppleMusicSessionStore {
     }
 
     fun clear(context: Context) {
-        context.applicationContext
-            .getSharedPreferences(PreferencesName, Context.MODE_PRIVATE)
+        preferences(context)
             .edit()
             .clear()
             .apply()
     }
+
+    // Encrypted at rest; legacy plaintext prefs migrate on first open.
+    private fun preferences(context: Context) =
+        SecureSessionPreferences.open(context, PreferencesName)
 }

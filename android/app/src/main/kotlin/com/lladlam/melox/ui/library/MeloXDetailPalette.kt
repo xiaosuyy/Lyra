@@ -49,8 +49,10 @@ internal object MeloXDetailPaletteProvider {
                     .build()
                 http.newCall(request).execute().use { response ->
                     if (!response.isSuccessful) error("Artwork HTTP ${response.code}")
-                    val decoded = response.body.byteStream().use(BitmapFactory::decodeStream)
-                        ?: error("Unable to decode artwork")
+                    // Bounds + sampled decode for every host: only NetEase URLs get a
+                    // server-side thumbnail, other sources may serve multi-thousand-pixel
+                    // artwork whose full-size bitmap OOMs (runCatching cannot catch that).
+                    val decoded = decodeSampled(readBounded(response.body.byteStream()))
                     val maximum = maxOf(decoded.width, decoded.height)
                     val scale = if (maximum > TARGET_SIZE) TARGET_SIZE.toFloat() / maximum else 1f
                     val scaled = if (scale < 1f) {
@@ -72,6 +74,42 @@ internal object MeloXDetailPaletteProvider {
             if (palette != null) synchronized(cache) { cache[source] = palette }
             palette ?: MeloXDetailPalette.LightFallback
         }
+    }
+
+    /** Cap the download itself so a huge/hostile body cannot OOM before decoding. */
+    private fun readBounded(stream: java.io.InputStream): ByteArray {
+        val limit = 16 * 1024 * 1024
+        val out = java.io.ByteArrayOutputStream()
+        val buffer = ByteArray(64 * 1024)
+        stream.use { input ->
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                if (out.size() + read > limit) error("Artwork too large")
+                out.write(buffer, 0, read)
+            }
+        }
+        return out.toByteArray()
+    }
+
+    private fun decodeSampled(bytes: ByteArray): Bitmap {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+            error("Unable to read artwork bounds")
+        }
+        var sampleSize = 1
+        while (bounds.outWidth / (sampleSize * 2) >= TARGET_SIZE &&
+            bounds.outHeight / (sampleSize * 2) >= TARGET_SIZE
+        ) {
+            sampleSize *= 2
+        }
+        val options = BitmapFactory.Options().apply {
+            inSampleSize = sampleSize
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+            ?: error("Unable to decode artwork")
     }
 
     private fun cached(source: String): MeloXDetailPalette? = synchronized(cache) { cache[source] }

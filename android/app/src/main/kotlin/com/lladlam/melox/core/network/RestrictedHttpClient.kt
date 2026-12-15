@@ -28,7 +28,14 @@ import okhttp3.OkHttpClient
 internal object RestrictedHttpClient {
     private const val ALIAS_DOMAIN = "media-http.melox.invalid"
 
-    fun create(base: OkHttpClient): OkHttpClient {
+    /**
+     * @param publicOnly when true, DNS answers containing a non-public
+     * address are rejected at connect time (initial host and every redirect
+     * hop). Used for LX script HTTP, which must never reach the LAN or
+     * loopback; media playback keeps the unguarded variant because Jellyfin
+     * and other user-configured LAN servers legitimately live there.
+     */
+    fun create(base: OkHttpClient, publicOnly: Boolean = false): OkHttpClient {
         val routes = ConcurrentHashMap<String, String>()
         val upstreamDns = base.dns
         val upstreamProxySelector = base.proxySelector
@@ -68,11 +75,15 @@ internal object RestrictedHttpClient {
             })
             .dns(Dns { host ->
                 val destination = routes[host]
-                when {
+                val addresses = when {
                     destination != null -> upstreamDns.lookup(destination)
                     host == ALIAS_DOMAIN || host.endsWith(".$ALIAS_DOMAIN") -> throw UnknownHostException(host)
                     else -> upstreamDns.lookup(host)
                 }
+                if (publicOnly && (addresses.isEmpty() ||
+                        addresses.any { !com.lladlam.melox.core.plugin.PluginHttpBroker.isPublicAddress(it) })
+                ) throw UnknownHostException("blocked host")
+                addresses
             })
             .followRedirects(true)
             .followSslRedirects(true)

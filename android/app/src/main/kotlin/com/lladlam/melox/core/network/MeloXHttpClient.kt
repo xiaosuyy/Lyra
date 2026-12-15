@@ -32,6 +32,23 @@ object MeloXHttpClient {
         )
     }
 
+    /**
+     * LX script HTTP only: same isolation as [thirdPartyAndMedia], plus a
+     * public-address-only DNS guard so a script cannot reach loopback, the
+     * LAN, or link-local metadata endpoints — including via redirects or a
+     * hostname that resolves into a private range. Media playback must not
+     * use this client; user-configured LAN servers are legitimate there.
+     */
+    val scriptHttp: OkHttpClient by lazy {
+        RestrictedHttpClient.create(
+            OkHttpClient.Builder()
+                .connectTimeout(10, TimeUnit.SECONDS)
+                .readTimeout(15, TimeUnit.SECONDS)
+                .build(),
+            publicOnly = true,
+        )
+    }
+
     fun initialize(context: Context) {
         if (client.cache != null) return
         synchronized(this) {

@@ -35,6 +35,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -805,12 +806,13 @@ private fun WebDavAccountSettings(context: android.content.Context, source: Musi
         var password by remember { mutableStateOf("") }
         var loggingIn by remember { mutableStateOf(false) }
         var loginError by remember { mutableStateOf<String?>(null) }
+        var allowInsecureTls by remember { mutableStateOf(storage.isAllowInsecureTls()) }
 
         SettingsGlassGroup {
             Column(Modifier.padding(16.dp)) {
                 Text("WebDAV 账号", fontSize = 19.sp, fontWeight = FontWeight.SemiBold)
                 Text(
-                    "用你自己的 WebDAV 同步听歌历史、我喜欢、歌单、关注艺人与账号资料。两台设备登录同一个 WebDAV 后会合并双方数据，不会覆盖对方的收藏。自签名证书的服务器（NAS / 私人服务器）可直接登录。",
+                    "用你自己的 WebDAV 同步听歌历史、我喜欢、歌单、关注艺人与账号资料。两台设备登录同一个 WebDAV 后会合并双方数据，不会覆盖对方的收藏。自签名证书的服务器（NAS / 私人服务器）需在下方显式开启「允许自签名证书」，默认会严格校验服务器证书。",
                     modifier = Modifier.padding(top = 8.dp),
                     fontSize = 13.sp,
                     lineHeight = 19.sp,
@@ -853,6 +855,14 @@ private fun WebDavAccountSettings(context: android.content.Context, source: Musi
                 )
             }
         }
+        Spacer(Modifier.height(10.dp))
+        SettingsGlassGroup {
+            SettingsExternalToggleRow(
+                "允许自签名证书",
+                allowInsecureTls,
+                "仅当你的服务器使用自签名证书时开启；开启后不再校验服务器证书，中间人可窃取账号密码。",
+            ) { allowInsecureTls = it }
+        }
         loginError?.let {
             Text(
                 it,
@@ -872,11 +882,12 @@ private fun WebDavAccountSettings(context: android.content.Context, source: Musi
             loginError = null
             scope.launch {
                 val result = withContext(Dispatchers.IO) {
-                    WebDavApiClient(context.applicationContext, username.trim(), password)
+                    WebDavApiClient(context.applicationContext, username.trim(), password, allowInsecureTls = allowInsecureTls)
                         .validateConnection(url.trim(), basePath.trim())
                 }
                 result.onSuccess {
                     storage.saveConfiguration(url.trim(), username.trim(), password, basePath.trim())
+                    storage.setAllowInsecureTls(allowInsecureTls)
                     WebDavAccountProfileStore.rememberActiveUsername(context, username.trim())
                     configured = true
                     // 登录成功 → 自动同步一次（与 Lyra 账号页口径一致）。
@@ -914,6 +925,7 @@ private fun WebDavAccountSettings(context: android.content.Context, source: Musi
         MeloXFollowedArtistsStore.entries(context).size
     }
     val timeFormat = remember { DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT) }
+    var allowInsecureTls by remember { mutableStateOf(storage.isAllowInsecureTls()) }
     var showNameDialog by remember { mutableStateOf(false) }
     var draftName by remember(showNameDialog) { mutableStateOf(profile.displayName) }
     var showLogoutDialog by remember { mutableStateOf(false) }
@@ -1020,6 +1032,17 @@ private fun WebDavAccountSettings(context: android.content.Context, source: Musi
     }
     Spacer(Modifier.height(10.dp))
     SettingsActionButton(if (busy) "同步中…" else "立即同步") { launchSync() }
+    Spacer(Modifier.height(10.dp))
+    SettingsGlassGroup {
+        SettingsExternalToggleRow(
+            "允许自签名证书",
+            allowInsecureTls,
+            "仅当你的服务器使用自签名证书时开启；开启后不再校验服务器证书，中间人可窃取账号密码。",
+        ) {
+            allowInsecureTls = it
+            storage.setAllowInsecureTls(it)
+        }
+    }
     Spacer(Modifier.height(14.dp))
     val accent = com.lladlam.melox.ui.glass.MeloXSystemColors.Red
     MeloXIosGroupedList(surfaceColor = MaterialTheme.colorScheme.surface) {
@@ -3176,7 +3199,7 @@ private fun MessagesSettings(context: android.content.Context) {
         }
         error?.let { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(vertical = 8.dp)) }
         LazyColumn(Modifier.fillMaxWidth().height(440.dp)) {
-            items(contacts.take(100), key = MeloXMessageContact::id) { contact ->
+            itemsIndexed(contacts.take(100), key = { index, contact -> "contact-$index-${contact.id}" }) { _, contact ->
                 Row(
                     Modifier.fillMaxWidth().clickable { selected = contact }.padding(horizontal = 12.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -3208,7 +3231,7 @@ private fun MessagesSettings(context: android.content.Context) {
     if (busy && messages.isEmpty()) CircularProgressIndicator(Modifier.size(24.dp))
     error?.let { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(vertical = 8.dp)) }
     LazyColumn(Modifier.fillMaxWidth().height(420.dp)) {
-        items(messages.takeLast(60), key = MeloXPrivateMessage::id) { message ->
+        itemsIndexed(messages.takeLast(60), key = { index, message -> "private-message-$index-${message.id}" }) { _, message ->
             val outgoing = message.fromUserId == currentUserId
             Row(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
                 if (outgoing) Spacer(Modifier.weight(.2f))

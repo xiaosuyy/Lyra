@@ -46,6 +46,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.width
@@ -1059,7 +1060,7 @@ internal fun SonifyLibraryHost(
                     Text(if (importSelected.size == importCandidates.size) "取消全选" else "全选")
                 }
                 LazyColumn {
-                    items(importCandidates, key = { it.fileKey }) { track ->
+                    itemsIndexed(importCandidates, key = { index, track -> "import-$index-${track.fileKey}" }) { _, track ->
                         Row(
                             Modifier.fillMaxWidth().padding(vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,

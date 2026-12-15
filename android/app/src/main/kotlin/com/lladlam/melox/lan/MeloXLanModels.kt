@@ -18,8 +18,10 @@ internal const val MELOX_LAN_DEFAULT_PORT = 47831
 internal const val MELOX_LAN_MAX_MESSAGE_BYTES = 256 * 1024
 internal const val MAX_LAN_CLIENTS = 8
 internal const val MAX_PENDING_HANDSHAKES = 8
-internal const val PIN_FAILURE_LIMIT = 10
-internal const val PIN_LOCKOUT_MS = 60_000L
+internal const val PIN_FAILURE_LIMIT = 5
+internal const val PIN_LOCKOUT_MS = 5 * 60_000L
+internal const val PIN_LOCKOUT_MAX_MS = 60 * 60_000L
+internal const val MAX_LAN_QUEUE_TRACKS = 500
 internal const val MELOX_LAN_BARRIER = "together_barrier_v2"
 
 data class MeloXLanPlayback(
@@ -141,7 +143,7 @@ data class MeloXLanTrack(
         fun fromJsonArray(value: JSONArray?): List<MeloXLanTrack> {
             value ?: return emptyList()
             return buildList {
-                for (index in 0 until value.length()) {
+                for (index in 0 until minOf(value.length(), MAX_LAN_QUEUE_TRACKS)) {
                     fromJson(value.optJSONObject(index))?.let(::add)
                 }
             }
@@ -247,10 +249,11 @@ internal data class MeloXLanDevice(
         .put("model", model)
         .put("appVersion", appVersion)
         .put("port", port)
-        .put("pinRequired", pinRequired)
-        .put("trusted", trusted)
+        // Discovery is unauthenticated: never claim trust or leak playback
+        // state here. Trust is only established by the PIN handshake.
+        .put("pinRequired", true)
+        .put("trusted", false)
         .put("capabilities", meloXJsonStringArray(capabilities.toList()))
-        .put("state", playback.toJson())
         .apply { if (includeAddress) put("address", address) }
 }
 
@@ -282,7 +285,7 @@ internal class MeloXLanPreferences(context: Context) {
             ?: "${Build.MODEL} · MeloX".also { prefs.edit().putString("device_name", it).apply() }
 
     var enabled: Boolean
-        get() = prefs.getBoolean("enabled", true)
+        get() = prefs.getBoolean("enabled", false)
         set(value) = prefs.edit().putBoolean("enabled", value).apply()
 
     var port: Int
@@ -290,13 +293,14 @@ internal class MeloXLanPreferences(context: Context) {
         set(value) = prefs.edit().putInt("port", value.coerceIn(1024, 65535)).apply()
 
     val pin: String
-        get() = prefs.getString("pin", null) ?: newPin()
-            .also { prefs.edit().putString("pin", it).apply() }
+        get() = prefs.getString("pin", null)
+            ?.takeIf { it.length == 6 && it.all(Char::isDigit) }
+            ?: newPin().also { prefs.edit().putString("pin", it).apply() }
 
     fun regeneratePin(): String = newPin()
         .also { prefs.edit().putString("pin", it).apply() }
 
-    private fun newPin(): String = "%04d".format(1000 + SecureRandom().nextInt(9000))
+    private fun newPin(): String = "%06d".format(SecureRandom().nextInt(1_000_000))
 
     fun isTrusted(deviceId: String): Boolean =
         trustedDevices().any { it.optString("deviceId") == deviceId }

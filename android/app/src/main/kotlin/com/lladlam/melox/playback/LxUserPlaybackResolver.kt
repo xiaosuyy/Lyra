@@ -50,7 +50,12 @@ class LxUserPlaybackResolver(
                     .mapNotNull { value[it]?.toString() }.firstOrNull { it.startsWith("http") }
                 else -> null
             }
-        }?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
+        }?.takeIf { artwork ->
+            // Script-supplied artwork is fetched later by the image loader;
+            // only public internet hosts are acceptable.
+            val guard = com.lladlam.melox.core.network.SsrfGuard
+            guard.isAllowedResolvingUrl(artwork, com.lladlam.melox.core.network.SsrfGuard.Policy.PublicOnly)
+        }
 
     internal fun resolveLyrics(track: MusicTrack): LyricsDocument? {
         val value = resolveAction(track, "lyric") ?: return null
@@ -315,7 +320,12 @@ class LxUserPlaybackResolver(
                             is String -> value
                             is Map<*, *> -> value["url"]?.toString()
                             else -> null
-                        }?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
+                        }?.takeIf { candidate ->
+                            // Literal SSRF check; the probe below re-checks
+                            // hostname resolution at connect time.
+                            val guard = com.lladlam.melox.core.network.SsrfGuard
+                            guard.isAllowedLiteralUrl(candidate, com.lladlam.melox.core.network.SsrfGuard.Policy.PublicOnly)
+                        }
                         Log.d(TAG, "LX candidate result script=${record.id} source=$source quality=$sourceQuality url=${url != null}")
                         url?.takeIf { PlaybackUrlProbe.isPlayable(it) }?.let {
                             LxUserPlaybackResult(

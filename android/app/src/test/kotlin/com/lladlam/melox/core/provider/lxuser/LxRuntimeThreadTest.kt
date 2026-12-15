@@ -79,6 +79,24 @@ class LxRuntimeThreadTest {
     }
 
     @Test
+    fun hungCallTimesOutAndLaneFailsFastAfterwards() {
+        val lane = LxRuntimeThread(defaultTimeoutMs = 200)
+        try {
+            val error = runCatching {
+                lane.call { Thread.sleep(10_000) }
+            }.exceptionOrNull()
+            assertTrue(error is java.util.concurrent.TimeoutException)
+            assertTrue(lane.isBroken())
+            // Later calls must not queue behind the hung task.
+            val startedAt = System.currentTimeMillis()
+            assertTrue(runCatching { lane.call { Unit } }.exceptionOrNull() is IllegalStateException)
+            assertTrue(System.currentTimeMillis() - startedAt < 1_000)
+        } finally {
+            lane.close {}
+        }
+    }
+
+    @Test
     fun actionExceptionPropagatesWithoutKillingOwner() {
         val lane = LxRuntimeThread()
         try {

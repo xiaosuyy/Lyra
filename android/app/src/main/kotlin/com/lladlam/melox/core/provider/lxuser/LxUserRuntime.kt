@@ -15,7 +15,6 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.Executors
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -33,6 +32,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 private const val HTTP_TIMEOUT_MS = 13_000L
+private const val MaxHttpBodyBytes = 8 * 1024 * 1024
 
 /**
  * Low-to-high LX quality identifiers. `jyeffect`/`sky` are MeloX/NetEase names;
@@ -73,7 +73,7 @@ data class LxUserScript(
  * - Promise draining so async handlers resolve before the caller continues.
  */
 class LxUserRuntime(
-    private val httpClient: OkHttpClient = com.lladlam.melox.core.network.MeloXHttpClient.thirdPartyAndMedia,
+    private val httpClient: OkHttpClient = com.lladlam.melox.core.network.MeloXHttpClient.scriptHttp,
 ) : Closeable {
     private val runtimeThread = LxRuntimeThread()
     private lateinit var context: QuickJSContext
@@ -287,6 +287,13 @@ class LxUserRuntime(
                 ) {
                     throw IllegalArgumentException("fetch url must be http(s)")
                 }
+                // Literal loopback/private/link-local targets are rejected
+                // before any socket work; hostnames are re-checked by the
+                // script client's public-only DNS at connect time.
+                val guard = com.lladlam.melox.core.network.SsrfGuard
+                if (!guard.isAllowedLiteralUrl(url, com.lladlam.melox.core.network.SsrfGuard.Policy.PublicOnly)) {
+                    throw IllegalArgumentException("fetch url host is not public")
+                }
                 val builder = okhttp3.Request.Builder().url(url)
                 val jsonBody = request.optString("body")
                     .toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull())
@@ -308,7 +315,7 @@ class LxUserRuntime(
                     builder.header("User-Agent", LX_USER_AGENT)
                 }
                 httpClient.newCall(builder.build()).execute().use { response ->
-                    val body = response.body.string()
+                    val body = readBoundedBody(response).toString(Charsets.UTF_8)
                     val responseHeaders = JSONObject()
                     for (name in response.headers.names()) {
                         responseHeaders.put(name.lowercase(), response.headers[name])
@@ -590,6 +597,11 @@ class LxUserRuntime(
             enqueueHttpResponse(HttpResponse(callback, "Unsupported URL scheme: $url", null, null))
             return callId
         }
+        val guard = com.lladlam.melox.core.network.SsrfGuard
+        if (!guard.isAllowedLiteralUrl(url, com.lladlam.melox.core.network.SsrfGuard.Policy.PublicOnly)) {
+            enqueueHttpResponse(HttpResponse(callback, "Blocked non-public URL host", null, null))
+            return callId
+        }
         val options = when (optionsValue) {
             is QuickJSObject -> optionsValue.toMap()
             is Map<*, *> -> optionsValue
@@ -618,7 +630,8 @@ class LxUserRuntime(
         Log.d(TAG, "http start endpoint=${url.toSafeEndpoint()} method=$method headers=${headers.keys.joinToString(",")} " +
             "form=${form != null} formData=${formData != null} binary=$binary body=${bodyValue != null} timeoutMs=$timeoutMs")
 
-        httpPool.execute {
+        try {
+            httpPool.execute {
             var call: Call? = null
             try {
                 if (closed.get()) return@execute
@@ -672,7 +685,7 @@ class LxUserRuntime(
                 }
                 call.execute().use { response ->
                     if (call.isCanceled()) return@execute
-                    val rawBytes = response.body.bytes()
+                    val rawBytes = readBoundedBody(response)
                     val parsedBody: Any? = if (binary) jsBytes(rawBytes) else parseResponseBody(rawBytes.toString(Charsets.UTF_8))
                     Log.i(
                         TAG,
@@ -699,8 +712,38 @@ class LxUserRuntime(
             } finally {
                 activeCalls.remove(callId, call)
             }
+            }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            // Bounded queue is full: fail this request instead of letting a
+            // script flood unbounded pending HTTP work.
+            enqueueHttpResponse(HttpResponse(callback, "too many pending LX HTTP requests", null, null))
         }
         return callId
+    }
+
+    /**
+     * Reads a script HTTP response body with a hard cap. LX API responses are
+     * JSON/config payloads; anything past [MaxHttpBodyBytes] is treated as
+     * hostile or broken rather than buffered into an OOM.
+     */
+    private fun readBoundedBody(response: okhttp3.Response): ByteArray {
+        val body = response.body
+        if (body.contentLength() > MaxHttpBodyBytes) {
+            throw java.io.IOException("LX HTTP response too large")
+        }
+        val out = java.io.ByteArrayOutputStream()
+        body.byteStream().use { stream ->
+            val buffer = ByteArray(8192)
+            while (true) {
+                val count = stream.read(buffer)
+                if (count < 0) break
+                if (out.size() + count > MaxHttpBodyBytes) {
+                    throw java.io.IOException("LX HTTP response too large")
+                }
+                out.write(buffer, 0, count)
+            }
+        }
+        return out.toByteArray()
     }
 
     private fun enqueueHttpResponse(response: HttpResponse) {
@@ -968,7 +1011,12 @@ class LxUserRuntime(
     companion object {
         private val sessions = ConcurrentHashMap<String, LxUserRuntime>()
         private val sessionLock = Any()
-        private val httpPool = Executors.newFixedThreadPool(4) { runnable ->
+        // Bounded queue with rejection: a script must not be able to queue
+        // unbounded pending requests behind the 4 workers.
+        private val httpPool = java.util.concurrent.ThreadPoolExecutor(
+            4, 4, 0L, TimeUnit.MILLISECONDS,
+            java.util.concurrent.ArrayBlockingQueue(32),
+        ) { runnable ->
             Thread(runnable, "melox-lx-http").apply { isDaemon = true }
         }
         private val LX_SOURCES = setOf("kw", "kg", "tx", "wy", "mg", "local")
@@ -987,7 +1035,10 @@ class LxUserRuntime(
          * for every song repeats that work and drops the initialized state.
          */
         fun session(id: String, source: String): LxUserRuntime = synchronized(sessionLock) {
-            sessions[id]?.takeUnless { it.closed.get() } ?: LxUserRuntime().also { runtime ->
+            sessions[id]?.takeUnless { it.closed.get() || it.runtimeThread.isBroken() }
+                ?.also { return@synchronized it }
+            sessions.remove(id)?.close()
+            LxUserRuntime().also { runtime ->
                 try {
                     runtime.load(LxUserScript(source))
                     sessions[id] = runtime
@@ -1009,7 +1060,14 @@ class LxUserRuntime(
 
         private fun createContext(): QuickJSContext {
             QuickJSLoader.init()
-            return QuickJSContext.create()
+            return QuickJSContext.create().also { context ->
+                // Same sandbox limits as the plugin QuickJS runtime
+                // (PluginIsolatedService), with memory doubled because LX
+                // scripts may legitimately be up to 9 MB of obfuscated
+                // source. Without a cap a script can OOM the app process.
+                context.setMemoryLimit(32 * 1024 * 1024)
+                context.setMaxStackSize(256 * 1024)
+            }
         }
     }
 }

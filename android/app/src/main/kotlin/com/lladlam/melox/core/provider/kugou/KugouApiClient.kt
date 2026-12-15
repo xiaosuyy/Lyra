@@ -237,6 +237,9 @@ class KugouApiClient(
                 "Playback URL resolved: hash=$hash quality=${candidate.apiValue} " +
                     "format=${formatFromUrl(url)} endpoint=${url.redactedEndpoint()}",
             )
+            // No Cookie header: the resolved CDN/backup URL is self-authorized
+            // (the anonymous path above already plays without one), and the
+            // full session cookie must not leak to media CDN hosts.
             return PlaybackResolution.Playable(
                 url = secureUrl(url),
                 requestedQuality = quality,
@@ -247,7 +250,6 @@ class KugouApiClient(
                     "Referer" to "https://www.kugou.com/",
                     "Accept" to "*/*",
                     "Accept-Encoding" to "identity",
-                    "Cookie" to session.asCookieMap().entries.joinToString("; ") { (key, value) -> "$key=$value" },
                 ),
             )
         }
@@ -268,7 +270,6 @@ class KugouApiClient(
                     "Referer" to "https://www.kugou.com/",
                     "Accept" to "*/*",
                     "Accept-Encoding" to "identity",
-                    "Cookie" to session.asCookieMap().entries.joinToString("; ") { (key, value) -> "$key=$value" },
                 ),
             )
         }

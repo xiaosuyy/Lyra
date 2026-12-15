@@ -66,6 +66,7 @@ internal object MeloXFloatingLyricsPip {
     fun params(context: Context, isPlaying: Boolean): PictureInPictureParams {
         fun action(requestCode: Int, serviceAction: String, iconRes: Int, title: String): RemoteAction {
             val intent = Intent(context, MeloXPlaybackService::class.java).setAction(serviceAction)
+                .putExtra(MeloXPlaybackService.EXTRA_INTERNAL_TOKEN, MeloXPlaybackService.internalActionToken)
             val pendingIntent = PendingIntent.getService(
                 context,
                 requestCode,

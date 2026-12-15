@@ -3,7 +3,6 @@ package com.lladlam.melox.core.provider.jellyfin
 import android.annotation.SuppressLint
 import com.lladlam.melox.core.network.RestrictedHttpClient
 import java.io.IOException
-import java.net.InetAddress
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
 import javax.net.ssl.SSLContext
@@ -24,12 +23,19 @@ class JellyfinApiClient(
 ) {
     private val normalClient = httpClient
     private val privateClient = RestrictedHttpClient.create(httpClient)
-    private val trustedClient by lazy { privateClient.trustingUserServer() }
+    private val trustedClients = java.util.concurrent.ConcurrentHashMap<String, OkHttpClient>()
 
     private fun client(serverUrl: String, trust: Boolean): OkHttpClient {
         val url = serverUrl.toHttpUrl()
         if (url.scheme == "http" && !trust) throw IOException("HTTP 连接需要启用允许明文连接")
-        return if (trust) trustedClient else normalClient
+        // Trust-all exists only for the exact server host the user opted in
+        // for (login toggle / stored session flag); it is never inferred
+        // from the URL scheme or from where the hostname resolves.
+        return if (trust) {
+            trustedClients.getOrPut(url.host.lowercase()) { privateClient.trustingUserServer(url.host) }
+        } else {
+            normalClient
+        }
     }
     fun publicServerInfo(serverUrl: String): JellyfinServerInfo {
         val json = request(serverUrl, "/System/Info/Public", null)
@@ -101,8 +107,15 @@ class JellyfinApiClient(
         }
     }
 
+    /**
+     * Self-signed acceptance scoped to [trustedHost] only. The hostname
+     * verifier compares names, never DNS results: resolving the hostname
+     * here (the old isPrivateHost check) let a public name that resolves
+     * to a private address — DNS rebinding — pass with any certificate,
+     * and let redirects carry the trust to unrelated hosts.
+     */
     @SuppressLint("CustomX509TrustManager")
-    private fun OkHttpClient.trustingUserServer(): OkHttpClient {
+    private fun OkHttpClient.trustingUserServer(trustedHost: String): OkHttpClient {
         val trustManager = object : X509TrustManager {
             override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
             override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
@@ -113,14 +126,8 @@ class JellyfinApiClient(
         }
         return newBuilder()
             .sslSocketFactory(context.socketFactory, trustManager)
-            .hostnameVerifier { hostname, _ -> isPrivateHost(hostname) }
+            .hostnameVerifier { hostname, _ -> hostname.equals(trustedHost, ignoreCase = true) }
             .build()
-    }
-
-    private fun isPrivateHost(hostname: String): Boolean {
-        if (hostname.equals("localhost", ignoreCase = true)) return true
-        val address = runCatching { InetAddress.getByName(hostname) }.getOrNull() ?: return false
-        return address.isSiteLocalAddress || address.isLoopbackAddress || address.isLinkLocalAddress
     }
 
     private fun authorizationHeader(): String =

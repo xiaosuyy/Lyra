@@ -261,12 +261,14 @@ class BilibiliProvider(
                 "audioId=${selected.id} mime=${selected.mime} bandwidth=${selected.bandwidth} " +
                 "directedTraffic=$directedTrafficActive",
         )
-        val cookie = sessionProvider().cookie
-        val requestHeaders = buildMap {
-            put("Referer", "https://www.bilibili.com/video/$physicalBvid")
-            put("User-Agent", UserAgent)
-            if (cookie.isNotBlank()) put("Cookie", cookie)
-        }
+        // The signed media URL is already authorized by the playurl response;
+        // the CDN only needs Referer/User-Agent. Never send the full login
+        // Cookie to media CDN hosts (playback and downloads share these
+        // headers, and redirects would carry it cross-host).
+        val requestHeaders = mapOf(
+            "Referer" to "https://www.bilibili.com/video/$physicalBvid",
+            "User-Agent" to UserAgent,
+        )
         return PlaybackResolution.Playable(
             url = mediaUrl,
             requestHeaders = requestHeaders,

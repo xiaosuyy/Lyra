@@ -16,16 +16,16 @@ internal object MeloXReleaseNotesCatalog {
     }
 
     private val chineseEntries = listOf(
-        "修复打开部分歌单后自动播放第一首时卡住、无法播放的问题。",
-        "修复本地自建歌单添加在线歌曲后详情空白的问题，并自动使用歌曲封面作为歌单封面。",
-        "播放详情“更多”中所有音源均支持添加到歌单。",
-        "本地歌单左滑支持“从此歌单中移除”，移除歌曲不再触发页面转场动画。",
+        "WebDAV 同步：非网易云歌曲删除后不再复活，远端损坏时中止同步不再覆盖，覆盖前自动备份，本地收藏不再被同步清除。",
+        "本地歌单歌曲按音源区分，重扫保留识别结果与缓存歌词。",
+        "安全：局域网默认关闭、PIN 升为 6 位，WebDAV 默认校验证书，登录态加密存储，脚本禁止访问内网。",
+        "闪退：大封面采样解码，重复条目列表不再闪退，离线损坏曲目不再无限跳歌，冷启动不再自动出声。",
     )
 
     private val englishEntries = listOf(
-        "Fixed some playlists getting stuck when auto-playing the first track after opening.",
-        "Fixed local playlists appearing blank after adding online tracks, and added automatic covers from song artwork.",
-        "All sources now offer Add to playlist in the player More menu.",
-        "Local playlists now support Remove from this playlist via swipe, without an unwanted page transition.",
+        "WebDAV sync: deletions of non-NetEase tracks no longer resurrect, unrecognized remote data aborts sync instead of overwriting, remote snapshot is backed up before overwrite, local favorites survive sync.",
+        "Local playlist tracks are keyed by source; rescans keep recognition results and cached lyrics.",
+        "Security: LAN off by default with 6-digit PIN, WebDAV verifies certificates by default, sessions encrypted at rest, scripts blocked from private networks.",
+        "Crashes: sampled artwork decoding, duplicate-item lists hardened, offline error-skip capped, no autoplay after cold start.",
     )
 }

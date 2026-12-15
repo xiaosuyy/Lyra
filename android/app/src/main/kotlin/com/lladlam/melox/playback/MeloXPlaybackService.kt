@@ -131,6 +131,13 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
     private var startedMediaId: String? = null
     /** 连续跳过「无音源」曲目的次数，用来防止整队都无音源时无限打转。 */
     private var unavailableSkipStreak = 0
+    /** 离线时连续因播放错误跳到下一首已下载曲目的次数，防损坏文件 error→skip 死循环。 */
+    private var offlineErrorSkipStreak = 0
+    /**
+     * 冷启动恢复队列后、用户尚未主动播放前为 true：恢复过程中的错误跳歌只定位不
+     * 起播，避免进程重启后无故出声。用户第一次主动 play 时清除。
+     */
+    private var suppressAutoplayAfterRestore = false
     private val listenedTimeTracker = MeloXListenedTimeTracker()
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val handler = Handler(Looper.getMainLooper())
@@ -264,7 +271,20 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
             // 设置 → 播放：无音频源时是否自动跳到下一首（默认开）。
             val skipUnavailable = MeloXSettingsPreferences.boolean(this@MeloXPlaybackService, "playback_skip_unavailable", true)
             if (active != null && skipUnavailable && !MeloXNetworkAvailability.isOnline(this@MeloXPlaybackService)) {
+                // 与在线无音源路径同一上限：连续跳满一圈还没播起来就停，
+                // 否则损坏的已下载曲目会 error → skip → error 无限循环烧电。
+                if (offlineErrorSkipStreak >= active.mediaItemCount.coerceAtLeast(1)) {
+                    Log.w(TAG, "Skipped $offlineErrorSkipStreak downloaded items in a row offline; stop to avoid a loop")
+                    offlineErrorSkipStreak = 0
+                    active.pause()
+                    MeloXPlaybackNotice.show(
+                        this@MeloXPlaybackService,
+                        "离线可播放的已下载歌曲均播放失败，已停止",
+                    )
+                    return
+                }
                 if (skipToNextDownloaded(active)) {
+                    offlineErrorSkipStreak++
                     Log.i(TAG, "Offline playback skipped unavailable item after player error")
                     return
                 }
@@ -340,6 +360,10 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
         }
 
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            if (playWhenReady && reason == Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST) {
+                // 用户主动播放后，恢复期的防自发起播解除，后续跳歌正常起播。
+                suppressAutoplayAfterRestore = false
+            }
             if (lanBarrier && reason == Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM) {
                 player?.let { lanPlayback = buildLanPlayback(it) }
                 MeloXLanRuntime.onTogetherTrackEnded()
@@ -874,6 +898,21 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
     internal fun isPlaybackActive(): Boolean = player?.isPlaying == true
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // This service is exported for MediaSession binding, so any app can
+        // also startService() it with our custom actions. A manifest
+        // android:permission cannot gate only these actions (it would also
+        // block system MediaSession controllers, which cannot hold a
+        // signature permission), and onStartCommand has no caller identity
+        // to check. The custom actions therefore require a per-process
+        // random token that only in-app senders (PiP RemoteActions, the
+        // playlist-analysis entry) can embed; foreign intents are ignored.
+        // Media-button / MediaSession intents are untouched.
+        if (intent?.action in InternalActions &&
+            intent?.getStringExtra(EXTRA_INTERNAL_TOKEN) != internalActionToken
+        ) {
+            Log.w(TAG, "Ignoring unauthenticated internal action: ${intent?.action}")
+            return super.onStartCommand(intent, flags, startId)
+        }
         when (intent?.action) {
             ACTION_PREVIOUS -> player?.let { player ->
                 // Issue #137: 防止高频切歌引发 ExoPlayer 状态混乱
@@ -1545,9 +1584,22 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
         sameDevice: Boolean,
     ): Boolean {
         if (relay != null) {
+            // Relay baseUrl is peer-supplied: private LAN hosts are the whole
+            // point, but loopback/link-local/metadata targets, embedded
+            // userinfo and path/query smuggling are rejected. Hostnames are
+            // re-checked after DNS resolution in MeloXLanRelayDataSource.
+            val guard = com.lladlam.melox.core.network.SsrfGuard
+            val relayUri = runCatching { java.net.URI(relay.baseUrl.trim()) }.getOrNull()
+                ?: return false
+            if (!guard.isAllowedLiteralUrl(relay.baseUrl, com.lladlam.melox.core.network.SsrfGuard.Policy.LanPeer) ||
+                (relayUri.path ?: "") !in setOf("", "/") || relayUri.query != null ||
+                relayUri.fragment != null
+            ) return false
+            val relayHost = relayUri.host ?: return false
+            val base = (if (':' in relayHost) "[$relayHost]" else relayHost) +
+                if (relayUri.port > 0) ":${relayUri.port}" else ""
             val items = queue.map { track ->
                 val songId = track.id.toLongOrNull()?.takeIf { it > 0L } ?: return false
-                val base = relay.baseUrl.removePrefix("http://").removePrefix("https://").trimEnd('/')
                 val uri = "melox-lan://$base/audio?token=${java.net.URLEncoder.encode(relay.token, "UTF-8")}&songId=$songId"
                 MediaItem.Builder()
                     .setUri(uri)
@@ -1557,7 +1609,16 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
                             .setTitle(track.title.ifBlank { "未知歌曲" })
                             .setArtist(track.artist.ifBlank { "未知歌手" })
                             .setAlbumTitle(track.album)
-                            .apply { track.artworkUrl?.let { setArtworkUri(android.net.Uri.parse(it)) } }
+                            .apply {
+                                // Peer-supplied artwork gets the same literal
+                                // policy; non-HTTP artwork (local content) is
+                                // left as-is.
+                                track.artworkUrl?.takeIf { artwork ->
+                                    !(artwork.startsWith("http://", true) ||
+                                        artwork.startsWith("https://", true)) ||
+                                        guard.isAllowedLiteralUrl(artwork, com.lladlam.melox.core.network.SsrfGuard.Policy.LanPeer)
+                                }?.let { setArtworkUri(android.net.Uri.parse(it)) }
+                            }
                             .build(),
                     )
                     .build()
@@ -2564,7 +2625,12 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
         cancelPreparedMix()
         active.seekToDefaultPosition(target)
         if (active.playbackState == Player.STATE_IDLE) active.prepare()
-        active.play()
+        if (suppressAutoplayAfterRestore) {
+            // 冷启动恢复期只定位到可播曲目，不起播，等用户主动播放。
+            active.pause()
+        } else {
+            active.play()
+        }
         return true
     }
 
@@ -2602,6 +2668,7 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
      */
     private fun markSongActuallyPlayed(active: Player) {
         unavailableSkipStreak = 0
+        offlineErrorSkipStreak = 0
         val item = active.currentMediaItem ?: return
         if (item.mediaId == startedMediaId) return
         startedMediaId = item.mediaId
@@ -2737,11 +2804,13 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
         val isSystemMediaController = pkg == "com.android.systemui" ||
             pkg == "com.android.bluetooth" ||
             pkg == "com.google.android.projection.gearhead"
+        // Exact package names only: prefix matching let any app that
+        // registers e.g. com.vivo.music.evil claim full session control.
+        // Genuine vivo system components also fall in the system uid range
+        // below, so dropping the prefixes does not lock them out.
         val isVivoSystem = pkg == "com.vivo.music" ||
             pkg == "com.vivo.wearmanager" ||
-            pkg.startsWith("com.vivo.music") ||
-            pkg.startsWith("com.vivo.atomic") ||
-            pkg.startsWith("com.iqoo.music")
+            pkg == "com.iqoo.music"
         val allowed = pkg == packageName ||
             isSystemMediaController ||
             isVivoSystem ||
@@ -2856,6 +2925,9 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
         if (!MeloXSettingsPreferences.boolean(this, "playback_save_queue", true)) return
         val saved = MeloXPlaybackQueueStore.read(this) ?: return
         if (active.mediaItemCount > 0) return
+        // 先置位再塞队列：setMediaItems 触发的 transition/错误跳歌都不得自发起播。
+        // 队列里没有保存「进程被杀时是否在播」状态，一律恢复为暂停。
+        suppressAutoplayAfterRestore = true
         active.setMediaItems(saved.items, saved.index, saved.positionMs)
         active.prepare()
         active.pause()
@@ -3190,6 +3262,19 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
         const val ACTION_TOGGLE_PLAYBACK = "com.lladlam.melox.action.TOGGLE_PLAYBACK"
         const val EXTRA_ANALYSIS_SOURCE = "analysis_source"
         const val EXTRA_ANALYSIS_PLAYLIST_ID = "analysis_playlist_id"
+        const val EXTRA_INTERNAL_TOKEN = "melox_internal_token"
+
+        private val InternalActions = setOf(
+            ACTION_ANALYZE_PLAYLIST, ACTION_PREVIOUS, ACTION_NEXT, ACTION_TOGGLE_PLAYBACK,
+        )
+
+        /**
+         * Per-process capability for the custom startService actions above.
+         * Generated in-process, never persisted or logged; in-app senders
+         * attach it as [EXTRA_INTERNAL_TOKEN]. Other apps cannot read it
+         * (PendingIntent extras are not exposed to them) or guess it.
+         */
+        internal val internalActionToken: String by lazy { java.util.UUID.randomUUID().toString() }
         const val TAG = "MeloXPlayback"
         // Well-known custom action ids used by system music controllers.
         // android.media.action.FAVORITE is the AOSP convention; com.google

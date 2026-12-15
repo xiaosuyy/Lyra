@@ -1158,7 +1158,7 @@ private fun MeloXLibraryDownloadsPage(downloads: MeloXDownloadStore) {
       } else if (browseMode != MeloXLocalBrowseMode.Songs) {
           item { DownloadsSubpageHeader(browseGroup.orEmpty()) { browseGroup = null } }
       }
-      items(visibleCompleted, key = { "download-${it.song.id}" }) { item ->
+      itemsIndexed(visibleCompleted, key = { index, item -> "download-$index-${item.song.id}" }) { _, item ->
           val checked = item.song.id in selectedIds
           Row(
               Modifier
@@ -1233,7 +1233,7 @@ private fun MeloXLibraryDownloadsPage(downloads: MeloXDownloadStore) {
       item {
           Text("Spotify / YouTube Music", fontSize = 20.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 18.dp, bottom = 8.dp))
       }
-      items(providerCompleted, key = { "provider-download-${it.track.id.sourceId.value}:${it.track.id.value}" }) { item ->
+      itemsIndexed(providerCompleted, key = { index, item -> "provider-download-$index-${item.track.id.sourceId.value}:${item.track.id.value}" }) { _, item ->
           Row(
               Modifier.fillMaxWidth().height(62.dp).clickable {
                   ProviderPlaybackCommands.playQueue(context, providerCompleted.map { it.track }, item.track.id)
@@ -1301,7 +1301,7 @@ private fun MeloXLibraryDownloadsPage(downloads: MeloXDownloadStore) {
           modifier = Modifier.padding(bottom = 10.dp),
       )
   }
-  items(active, key = { "active-${it.song.id}" }) { item ->
+  itemsIndexed(active, key = { index, item -> "active-$index-${item.song.id}" }) { _, item ->
       Row(Modifier.fillMaxWidth().height(66.dp), verticalAlignment = Alignment.CenterVertically) {
           AsyncImage(
               model = item.song.artworkUrl,
@@ -1331,7 +1331,7 @@ private fun MeloXLibraryDownloadsPage(downloads: MeloXDownloadStore) {
               modifier = Modifier.padding(top = 14.dp, bottom = 6.dp),
           )
       }
-      items(paused, key = { "paused-${it.song.id}" }) { item ->
+      itemsIndexed(paused, key = { index, item -> "paused-$index-${item.song.id}" }) { _, item ->
           Row(Modifier.fillMaxWidth().height(66.dp), verticalAlignment = Alignment.CenterVertically) {
               AsyncImage(
                   model = item.song.artworkUrl,
@@ -1364,7 +1364,7 @@ private fun MeloXLibraryDownloadsPage(downloads: MeloXDownloadStore) {
   verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
   item { DownloadsSubpageHeader(stringResource(R.string.library_downloaded_playlists)) { page = MeloXDownloadsPage.Root } }
-  items(groups, key = { "download-playlist-${it.playlist.id}" }) { group ->
+  itemsIndexed(groups, key = { index, group -> "download-playlist-$index-${group.playlist.id}" }) { _, group ->
       Row(
           Modifier.fillMaxWidth().height(68.dp).clickable {
               selectedPlaylistId = group.playlist.id
@@ -1420,7 +1420,7 @@ private fun MeloXLibraryDownloadsPage(downloads: MeloXDownloadStore) {
               }
           }
       }
-      items(group?.songs.orEmpty(), key = { "playlist-song-${it.song.id}" }) { item ->
+      itemsIndexed(group?.songs.orEmpty(), key = { index, item -> "playlist-song-$index-${item.song.id}" }) { _, item ->
           Row(
               Modifier.fillMaxWidth().height(62.dp).clickable {
                   PlaybackCommands.playQueue(context, songs, item.song.id)
@@ -2069,7 +2069,7 @@ private fun MeloXLibraryPlaylistsPage(
                 color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.50f),
             )
         }
-        items(playlists, key = { it.id }) { playlist ->
+        itemsIndexed(playlists, key = { index, playlist -> "library-playlist-$index-${playlist.id}" }) { _, playlist ->
             // ★ 左滑露出「删除歌单」（与歌曲行的滑动删除同一套交互）。
             //   收藏列表原本没有任何删除入口，这是「收藏的歌单无法删除」的根因。
             //   系统歌单「我喜欢的音乐」不给入口 —— 网易云不允许删除/取关它，
@@ -2189,7 +2189,7 @@ private fun LocalRecommendationPlaylistScreen(onBack: () -> Unit) {
             return
         }
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = MeloXBottomContentClearance)) {
-            itemsIndexed(tracks, key = { _, track -> "local-recommendation-${track.id.sourceId.value}-${track.id.value}" }) { index, track ->
+            itemsIndexed(tracks, key = { index, track -> "local-recommendation-$index-${track.id.sourceId.value}-${track.id.value}" }) { index, track ->
                 Row(Modifier.fillMaxWidth().clickable { ProviderPlaybackCommands.playQueue(context, tracks, track.id) }.padding(horizontal = 20.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text("${index + 1}", Modifier.width(38.dp), color = MaterialTheme.colorScheme.onBackground.copy(alpha = .45f), textAlign = TextAlign.Center)
                     AsyncImage(track.artworkUrl, null, contentScale = ContentScale.Crop, modifier = Modifier.size(48.dp).clip(RoundedCornerShape(8.dp)))
@@ -2920,6 +2920,7 @@ private fun MeloXPlaylistDetailScreen(
                                     context,
                                     Intent(context, MeloXPlaybackService::class.java).apply {
                                         action = MeloXPlaybackService.ACTION_ANALYZE_PLAYLIST
+                                        putExtra(MeloXPlaybackService.EXTRA_INTERNAL_TOKEN, MeloXPlaybackService.internalActionToken)
                                         putExtra(MeloXPlaybackService.EXTRA_ANALYSIS_SOURCE, MusicSource.Netease.storageValue)
                                         putExtra(MeloXPlaybackService.EXTRA_ANALYSIS_PLAYLIST_ID, displayed.id.toString())
                                     },

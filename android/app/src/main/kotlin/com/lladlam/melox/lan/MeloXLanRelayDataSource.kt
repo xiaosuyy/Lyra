@@ -38,17 +38,37 @@ internal class MeloXLanRelayDataSource(
         transferInitializing(dataSpec)
         val host = dataSpec.uri.host ?: throw java.io.IOException("Relay host missing")
         val port = if (dataSpec.uri.port > 0) dataSpec.uri.port else 80
+        if (port > 65535) throw java.io.IOException("Relay port invalid")
+        // The relay baseUrl comes from a paired LAN peer, so private LAN
+        // addresses are legitimate — but loopback and link-local/metadata
+        // targets are not. Resolve here (loader thread) and connect to a
+        // validated address directly, so a hostname cannot rebind between
+        // the check and the connect.
+        val addresses = resolveRelayAddresses(host)
         val path = buildString {
             append(dataSpec.uri.encodedPath?.ifBlank { "/audio" } ?: "/audio")
             dataSpec.uri.encodedQuery?.let { append('?').append(it) }
         }
-        val connection = Socket()
+        var connection = Socket()
         try {
-            connection.connect(InetSocketAddress(host, port), 5_000)
+            var lastFailure: Exception? = null
+            var connected = false
+            for (address in addresses) {
+                try {
+                    connection.connect(InetSocketAddress(address, port), 5_000)
+                    connected = true
+                    break
+                } catch (error: Exception) {
+                    lastFailure = error
+                    runCatching { connection.close() }
+                    connection = Socket()
+                }
+            }
+            if (!connected) throw lastFailure ?: java.io.IOException("Relay connect failed")
             connection.soTimeout = 15_000
             val writer = BufferedWriter(OutputStreamWriter(connection.getOutputStream(), Charsets.UTF_8))
             writer.write("GET $path HTTP/1.1\r\n")
-            writer.write("Host: $host:$port\r\n")
+            writer.write("Host: ${if (':' in host) "[$host]" else host}:$port\r\n")
             writer.write("Connection: close\r\n")
             if (dataSpec.position > 0L) writer.write("Range: bytes=${dataSpec.position}-\r\n")
             writer.write("\r\n")
@@ -122,6 +142,22 @@ internal class MeloXLanRelayDataSource(
         uri = null
         remaining = C.LENGTH_UNSET.toLong()
         transferEnded()
+    }
+
+    private fun resolveRelayAddresses(host: String): List<java.net.InetAddress> {
+        val guard = com.lladlam.melox.core.network.SsrfGuard
+        if (!guard.isAllowedLiteralHost(host, com.lladlam.melox.core.network.SsrfGuard.Policy.LanPeer)) {
+            throw java.io.IOException("Relay host blocked")
+        }
+        val addresses = try {
+            java.net.InetAddress.getAllByName(host).toList()
+        } catch (error: Exception) {
+            throw java.io.IOException("Relay host unresolvable", error)
+        }
+        if (addresses.isEmpty() ||
+            addresses.any { !guard.isAllowedAddress(it, com.lladlam.melox.core.network.SsrfGuard.Policy.LanPeer) }
+        ) throw java.io.IOException("Relay host blocked")
+        return addresses
     }
 
     private fun readLine(stream: InputStream): String? {

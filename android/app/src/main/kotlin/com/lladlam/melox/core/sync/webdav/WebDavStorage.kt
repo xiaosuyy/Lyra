@@ -26,6 +26,7 @@ class WebDavStorage(private val context: Context) {
         private const val KEY_PASSWORD = "password"
     private const val KEY_LAST_SYNC_TIME = "last_sync_time"
     private const val KEY_AUTO_SYNC_ENABLED = "auto_sync_enabled"
+    private const val KEY_ALLOW_INSECURE_TLS = "allow_insecure_tls"
     private const val KEY_LAST_REMOTE_FINGERPRINT = "last_remote_fingerprint"
     private const val KEY_DEVICE_ID = "device_id"
 
@@ -87,6 +88,18 @@ class WebDavStorage(private val context: Context) {
 
     fun isAutoSyncEnabled(): Boolean =
         encryptedPrefs.getBoolean(KEY_AUTO_SYNC_ENABLED, DEFAULT_AUTO_SYNC_ENABLED)
+
+    /**
+     * Explicit opt-in for self-signed WebDAV servers. Defaults to false for
+     * every existing configuration too: previously trust-all was implicit,
+     * so nobody has consented yet — the settings toggle is the consent.
+     */
+    fun isAllowInsecureTls(): Boolean =
+        encryptedPrefs.getBoolean(KEY_ALLOW_INSECURE_TLS, false)
+
+    fun setAllowInsecureTls(allow: Boolean) {
+        encryptedPrefs.edit { putBoolean(KEY_ALLOW_INSECURE_TLS, allow) }
+    }
 
     fun saveLastRemoteFingerprint(fingerprint: String) {
         encryptedPrefs.edit { putString(KEY_LAST_REMOTE_FINGERPRINT, fingerprint) }

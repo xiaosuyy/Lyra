@@ -149,7 +149,7 @@ internal fun MeloXLanDialog(
                     client?.close()
                     client = created
                     selected = device
-                    remoteTrusted = created.trusted || device.trusted
+                    remoteTrusted = created.trusted
                     pinRequired = false
                     pin = ""
                     created.request("state").let { response ->
@@ -220,7 +220,7 @@ internal fun MeloXLanDialog(
                 Spacer(Modifier.height(8.dp))
                 MeloXGlassTextField(
                     value = pin,
-                    onValueChange = { value -> pin = value.filter(Char::isDigit).take(4) },
+                    onValueChange = { value -> pin = value.filter(Char::isDigit).take(6) },
                     placeholder = { Text(stringResource(R.string.lan_pin_hint_short)) },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
                 )
@@ -428,18 +428,11 @@ internal fun MeloXLanDialog(
                         Column(Modifier.weight(1f).padding(start = 12.dp)) {
                             Text(device.name, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text(
-                                "${device.platform} · ${device.playback.title.ifBlank { stringResource(R.string.lan_idle) }}",
+                                "${device.platform} · ${device.address}",
                                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = .52f),
                                 fontSize = 11.sp,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        if (device.trusted) {
-                            MeloXSymbolIcon(
-                                symbol = MeloXSymbol.Check,
-                                modifier = Modifier.size(16.dp),
-                                color = MaterialTheme.colorScheme.primary,
                             )
                         }
                     }

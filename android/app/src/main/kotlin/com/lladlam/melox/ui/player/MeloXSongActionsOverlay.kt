@@ -638,16 +638,16 @@ fun MeloXSongActionsOverlay(
                                 if (busy && comments.isEmpty()) LoadingRow(stringResource(R.string.player_loading_comments))
                                 if (hotComments.isNotEmpty()) Text(stringResource(R.string.player_hot_comments), color = MaterialTheme.colorScheme.onSurface.copy(alpha = .55f), fontSize = 12.sp)
                                 LazyColumn(Modifier.fillMaxWidth().height(360.dp)) {
-                                    items(hotComments, key = { "hot-${it.id}" }) { c -> Column(Modifier.fillMaxWidth().clickable { selectedComment = c; repliesPage = null; page = SongActionPage.CommentReplies; scope.launch { loadReplies(c, false) } }.padding(vertical = 9.dp)) { CommentRow(c) } }
+                                    itemsIndexed(hotComments, key = { index, c -> "hot-$index-${c.id}" }) { _, c -> Column(Modifier.fillMaxWidth().clickable { selectedComment = c; repliesPage = null; page = SongActionPage.CommentReplies; scope.launch { loadReplies(c, false) } }.padding(vertical = 9.dp)) { CommentRow(c) } }
                                     if (comments.isNotEmpty()) item { Text(stringResource(R.string.player_latest_comments, commentsPage?.totalCount ?: comments.size), color = MaterialTheme.colorScheme.onSurface.copy(alpha = .55f), fontSize = 12.sp) }
-                                    items(comments, key = { "latest-${it.id}" }) { c -> Column(Modifier.fillMaxWidth().clickable { selectedComment = c; repliesPage = null; page = SongActionPage.CommentReplies; scope.launch { loadReplies(c, false) } }.padding(vertical = 9.dp)) { CommentRow(c) } }
+                                    itemsIndexed(comments, key = { index, c -> "latest-$index-${c.id}" }) { _, c -> Column(Modifier.fillMaxWidth().clickable { selectedComment = c; repliesPage = null; page = SongActionPage.CommentReplies; scope.launch { loadReplies(c, false) } }.padding(vertical = 9.dp)) { CommentRow(c) } }
                                 }
                                 if (commentsPage?.hasMore == true) ActionItem(stringResource(R.string.player_load_more_comments), "+") { if (!busy) scope.launch { loadComments(true) } }
                                 ActionItem(stringResource(R.string.player_back), "‹") { page = SongActionPage.Main }
                             }
                             SongActionPage.ShareContacts -> {
                                 if (busy && shareContacts.isEmpty()) LoadingRow(stringResource(R.string.player_loading_contacts))
-                                LazyColumn(Modifier.fillMaxWidth().height(350.dp)) { items(shareContacts, key = { "share-${it.id}" }) { contact -> Row(Modifier.fillMaxWidth().clickable(enabled = !busy) { busy = true; scope.launch { runCatching { social.sendSongToUser(song.id, contact.id) }.onSuccess { message = context.getString(R.string.player_sent_to, contact.name); page = SongActionPage.Main }.onFailure { message = it.message ?: context.getString(R.string.player_send_failed) }; busy = false } }.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) { AsyncImage(contact.avatarUrl, null, contentScale = ContentScale.Crop, modifier = Modifier.size(44.dp)); Column(Modifier.weight(1f).padding(start = 10.dp)) { Text(contact.name, color = Color.White); if (contact.signature.isNotBlank()) Text(contact.signature, color = Color.White.copy(alpha = .45f), fontSize = 11.sp, maxLines = 1) } } } }
+                                LazyColumn(Modifier.fillMaxWidth().height(350.dp)) { itemsIndexed(shareContacts, key = { index, contact -> "share-$index-${contact.id}" }) { _, contact -> Row(Modifier.fillMaxWidth().clickable(enabled = !busy) { busy = true; scope.launch { runCatching { social.sendSongToUser(song.id, contact.id) }.onSuccess { message = context.getString(R.string.player_sent_to, contact.name); page = SongActionPage.Main }.onFailure { message = it.message ?: context.getString(R.string.player_send_failed) }; busy = false } }.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) { AsyncImage(contact.avatarUrl, null, contentScale = ContentScale.Crop, modifier = Modifier.size(44.dp)); Column(Modifier.weight(1f).padding(start = 10.dp)) { Text(contact.name, color = Color.White); if (contact.signature.isNotBlank()) Text(contact.signature, color = Color.White.copy(alpha = .45f), fontSize = 11.sp, maxLines = 1) } } } }
                                 ActionItem(stringResource(R.string.player_back), "‹") { page = SongActionPage.Main }
                             }
                             SongActionPage.CommentReplies -> {
@@ -659,7 +659,7 @@ fun MeloXSongActionsOverlay(
                                 }
                                 if (busy && replies == null) LoadingRow(stringResource(R.string.player_loading_replies))
                                 LazyColumn(Modifier.fillMaxWidth().height(280.dp)) {
-                                    items(replies?.replies.orEmpty(), key = { it.id }) { reply -> CommentRow(reply) }
+                                    itemsIndexed(replies?.replies.orEmpty(), key = { index, reply -> "reply-$index-${reply.id}" }) { _, reply -> CommentRow(reply) }
                                 }
                                 replies?.let {
                                     Text(
@@ -729,7 +729,7 @@ fun MeloXSongActionsOverlay(
                             SongActionPage.Wiki -> {
                                 if (busy) LoadingRow(stringResource(R.string.player_loading_wiki))
                                 LazyColumn(Modifier.fillMaxWidth().height(360.dp)) {
-                                    items(wiki, key = { it.title + it.lines.hashCode() }) { section ->
+                                    itemsIndexed(wiki, key = { index, section -> "wiki-$index-${section.title}-${section.lines.hashCode()}" }) { _, section ->
                                         Column(Modifier.fillMaxWidth().padding(vertical = 9.dp)) {
                                             Text(section.title, color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.Bold, fontSize = 16.sp)
                                             section.lines.forEach { line ->

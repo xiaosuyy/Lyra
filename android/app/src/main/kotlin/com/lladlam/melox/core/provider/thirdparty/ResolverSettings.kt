@@ -1,6 +1,7 @@
 package com.lladlam.melox.core.provider.thirdparty
 
 import android.content.Context
+import com.lladlam.melox.core.account.SecureSessionPreferences
 import java.security.MessageDigest
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
@@ -38,10 +39,12 @@ internal fun validResolverEndpoint(value: String): Boolean = value.trim().toHttp
     it.username.isEmpty() && it.password.isEmpty() && it.fragment == null
 } == true
 
-/** Read legacy preference names so existing CHKSZ keys and settings are preserved. */
+/** Read legacy preference names so existing CHKSZ keys and settings are preserved.
+ *  Stores are encrypted at rest; SecureSessionPreferences migrates each
+ *  legacy plaintext file (same name) on first open and clears it. */
 internal object ResolverSettingsStore {
     fun read(context: Context, kind: ResolverKind): ResolverSettings {
-        val prefs = context.applicationContext.getSharedPreferences(kind.preferencesName, Context.MODE_PRIVATE)
+        val prefs = SecureSessionPreferences.open(context, kind.preferencesName)
         val endpoint = prefs.getString("baseurl", "").orEmpty().trim().ifEmpty {
             if (kind == ResolverKind.Chksz) "https://api.chksz.com" else ""
         }
@@ -57,7 +60,7 @@ internal object ResolverSettingsStore {
 
     fun write(context: Context, settings: ResolverSettings) {
         require(settings.endpoint.isBlank() || validResolverEndpoint(settings.endpoint)) { "Invalid HTTP(S) endpoint" }
-        context.applicationContext.getSharedPreferences(settings.kind.preferencesName, Context.MODE_PRIVATE).edit()
+        SecureSessionPreferences.open(context, settings.kind.preferencesName).edit()
             .putString("baseurl", settings.endpoint.trim())
             .putString(if (settings.kind == ResolverKind.Chksz) "apikey" else "auth", settings.credential.trim())
             .putString("servers", settings.servers.trim())
@@ -66,7 +69,7 @@ internal object ResolverSettingsStore {
     }
 
     fun clear(context: Context, kind: ResolverKind) {
-        context.applicationContext.getSharedPreferences(kind.preferencesName, Context.MODE_PRIVATE).edit()
+        SecureSessionPreferences.open(context, kind.preferencesName).edit()
             .remove("baseurl").remove("apikey").remove("auth").remove("servers")
             .putBoolean("enabled", false).apply()
     }

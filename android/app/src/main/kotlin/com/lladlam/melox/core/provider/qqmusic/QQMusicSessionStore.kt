@@ -2,6 +2,7 @@ package com.lladlam.melox.core.provider.qqmusic
 
 import android.content.Context
 import android.webkit.CookieManager
+import com.lladlam.melox.core.account.SecureSessionPreferences
 
 data class QQMusicSession(
     val cookie: String,
@@ -12,7 +13,7 @@ data class QQMusicSession(
         get() = uin.isNotBlank() && musicKey.isNotBlank()
 }
 
-/** QQ Music login state is stored only in the app's local preferences. */
+/** QQ Music login state, encrypted at rest; legacy plaintext prefs migrate on first open. */
 object QQMusicSessionStore {
     private const val PreferencesName = "melox_qq_music_session"
     private const val PlaybackPreferencesName = "melox_qq_music_playback_session"
@@ -44,8 +45,7 @@ object QQMusicSessionStore {
 
     fun read(context: Context, playback: Boolean = false): QQMusicSession =
         parse(
-            context.applicationContext
-                .getSharedPreferences(if (playback) PlaybackPreferencesName else PreferencesName, Context.MODE_PRIVATE)
+            preferences(context, playback)
                 .getString(KeyCookie, "")
                 .orEmpty(),
         )
@@ -53,8 +53,7 @@ object QQMusicSessionStore {
     fun write(context: Context, cookie: String, playback: Boolean = false): QQMusicSession {
         val session = parse(cookie)
         require(session.isLoggedIn) { "QQ音乐登录态不完整" }
-        context.applicationContext
-            .getSharedPreferences(if (playback) PlaybackPreferencesName else PreferencesName, Context.MODE_PRIVATE)
+        preferences(context, playback)
             .edit()
             .putString(KeyCookie, cookie.trim())
             .apply()
@@ -68,8 +67,7 @@ object QQMusicSessionStore {
      */
     fun clear(context: Context, clearWebCookies: Boolean = true, playback: Boolean = false) {
         val session = read(context, playback)
-        context.applicationContext
-            .getSharedPreferences(if (playback) PlaybackPreferencesName else PreferencesName, Context.MODE_PRIVATE)
+        preferences(context, playback)
             .edit()
             .clear()
             .apply()
@@ -80,6 +78,9 @@ object QQMusicSessionStore {
     fun clearWebLoginCookies() {
         clearProviderWebCookies("")
     }
+
+    private fun preferences(context: Context, playback: Boolean) =
+        SecureSessionPreferences.open(context, if (playback) PlaybackPreferencesName else PreferencesName)
 
     fun parse(cookie: String): QQMusicSession {
         val values = cookieValues(cookie)

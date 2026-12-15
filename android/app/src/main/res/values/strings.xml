@@ -238,9 +238,9 @@
     <string name="lan_connecting">Connecting…</string>
     <string name="lan_connect">Connect</string>
     <string name="lan_connect_failed">Couldn\'t connect to this device</string>
-    <string name="lan_pin_title">Enter the 4-digit PIN</string>
+    <string name="lan_pin_title">Enter the 6-digit PIN</string>
     <string name="lan_pin_hint">Shown on %1$s under Playback device → Nearby Lyra.</string>
-    <string name="lan_pin_hint_short">4-digit PIN</string>
+    <string name="lan_pin_hint_short">6-digit PIN</string>
     <string name="lan_trusted">trusted</string>
     <string name="lan_add_trusted">Add to common devices</string>
     <string name="lan_trust_added">Added to common devices</string>

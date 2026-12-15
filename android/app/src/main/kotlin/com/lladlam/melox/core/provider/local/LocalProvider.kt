@@ -132,18 +132,35 @@ class LocalProvider(context: Context) : MusicProvider, SearchCapability, Playbac
         val localByKey = repository.tracks().associateBy { it.fileKey }
         var recovered: Map<String, MusicTrack>? = null
         fun recover(key: String): MusicTrack? {
+            val parsed = parseLocalPlaylistTrackKey(key)
             val map = recovered ?: buildMap {
                 MeloXRecentPlayStore.entries(appContext).forEach { entry ->
-                    val resourceId = entry.resourceId ?: return@forEach
-                    if (resourceId in this) return@forEach
                     val track = entry.toMusicTrack() ?: return@forEach
-                    put(resourceId, track)
+                    // 全键优先；裸 value 只作旧数据兜底，先到先得不覆盖。
+                    if (localPlaylistTrackKey(track.id) !in this) put(localPlaylistTrackKey(track.id), track)
+                    if (track.id.value !in this) put(track.id.value, track)
                 }
-                MeloXUnifiedFavorites.tracks(appContext).forEach {
-                    if (it.id.value !in this) put(it.id.value, it)
+                MeloXUnifiedFavorites.tracks(appContext).forEach { track ->
+                    if (localPlaylistTrackKey(track.id) !in this) put(localPlaylistTrackKey(track.id), track)
+                    if (track.id.value !in this) put(track.id.value, track)
                 }
             }.also { recovered = it }
-            return map[key] ?: key.toLongOrNull()?.takeIf { it > 0L }?.let { id ->
+            map[key]?.let { return it }
+            if (parsed != null) {
+                // 新键带 source：恢复不到就按该 source 建占位，不能错认成网易云。
+                val numeric = parsed.value.toLongOrNull()?.takeIf { it > 0L }
+                return MusicTrack(
+                    id = parsed,
+                    title = "未知歌曲",
+                    artists = listOf(MusicArtistRef(name = "未知歌手")),
+                    providerMetadata = if (parsed.sourceId.builtIn == MusicSource.Netease && numeric != null) {
+                        ProviderTrackMetadata.Netease(numeric)
+                    } else {
+                        ProviderTrackMetadata.Empty
+                    },
+                )
+            }
+            return key.toLongOrNull()?.takeIf { it > 0L }?.let { id ->
                 MusicTrack(
                     id = MusicResourceId(MusicSource.Netease, key),
                     title = "未知歌曲",
@@ -153,8 +170,16 @@ class LocalProvider(context: Context) : MusicProvider, SearchCapability, Playbac
             }
         }
         return playlist.trackKeys.mapNotNull { key ->
-            localByKey[key]?.toMusicTrack()
+            val parsed = parseLocalPlaylistTrackKey(key)
+            // 本地文件：新键 local:fileKey 取 value 查曲库，旧裸键直接查。
+            val localRecord = when {
+                parsed == null -> localByKey[key]
+                parsed.sourceId.builtIn == MusicSource.Local -> localByKey[parsed.value]
+                else -> null
+            }
+            localRecord?.toMusicTrack()
                 ?: playlist.trackSnapshots[key]
+                ?: parsed?.let { playlist.trackSnapshots[it.value] }
                 ?: recover(key)
         }
     }
@@ -166,14 +191,19 @@ class LocalProvider(context: Context) : MusicProvider, SearchCapability, Playbac
         }
         val current = repository.playlists().firstOrNull { it.id == playlist.id.value }
             ?: LocalPlaylist(playlist.id.value, playlist.title)
+        val trackKey = localPlaylistTrackKey(track.id)
         repository.savePlaylist(
             current.copy(
-                trackKeys = (current.trackKeys + track.id.value).distinct(),
+                // 新键带 source；旧裸键若指向同一首歌，先移除避免一首歌两条。
+                trackKeys = current.trackKeys.filterNot { localPlaylistKeyMatches(it, track.id) } + trackKey,
                 // 记录重加时间：晚于删除墓碑的歌会复活（同步语义），并清掉本机墓碑。
-                trackAddedAt = current.trackAddedAt + (track.id.value to System.currentTimeMillis()),
-                trackSnapshots = current.trackSnapshots + (track.id.value to track),
+                trackAddedAt = current.trackAddedAt.filterKeys { !localPlaylistKeyMatches(it, track.id) } +
+                    (trackKey to System.currentTimeMillis()),
+                trackSnapshots = current.trackSnapshots.filterKeys { !localPlaylistKeyMatches(it, track.id) } +
+                    (trackKey to track),
             ),
         )
+        repository.clearPlaylistSongTombstone(playlist.id.value, trackKey)
         repository.clearPlaylistSongTombstone(playlist.id.value, track.id.value)
     }
 
@@ -204,12 +234,15 @@ class LocalProvider(context: Context) : MusicProvider, SearchCapability, Playbac
         }
         repository.playlists().firstOrNull { it.id == playlist.id.value }?.let {
             repository.savePlaylist(it.copy(
-                trackKeys = it.trackKeys.filterNot { key -> key == track.id.value },
-                trackSnapshots = it.trackSnapshots - track.id.value,
+                // 只删这首歌（source+value 全等；旧裸键按 value 兼容），
+                // 不再误删其他音源同 value 的歌。
+                trackKeys = it.trackKeys.filterNot { key -> localPlaylistKeyMatches(key, track.id) },
+                trackSnapshots = it.trackSnapshots.filterKeys { key -> !localPlaylistKeyMatches(key, track.id) },
+                trackAddedAt = it.trackAddedAt.filterKeys { key -> !localPlaylistKeyMatches(key, track.id) },
             ))
             // 记歌单内删歌墓碑：同步后另一台设备不把这首歌加回来。
             // （reorderPlaylistTrack 同样走 filterNot 但立即重加同 key，不能记。）
-            repository.recordPlaylistSongTombstone(it.id, track.id.value)
+            repository.recordPlaylistSongTombstone(it.id, localPlaylistTrackKey(track.id))
         }
     }
 
@@ -219,8 +252,8 @@ class LocalProvider(context: Context) : MusicProvider, SearchCapability, Playbac
             return
         }
         repository.playlists().firstOrNull { it.id == playlist.id.value }?.let {
-            val keys = it.trackKeys.filterNot { key -> key == track.id.value }.toMutableList()
-            keys.add(newIndex.coerceIn(0, keys.size), track.id.value)
+            val keys = it.trackKeys.filterNot { key -> localPlaylistKeyMatches(key, track.id) }.toMutableList()
+            keys.add(newIndex.coerceIn(0, keys.size), localPlaylistTrackKey(track.id))
             repository.savePlaylist(it.copy(trackKeys = keys))
         }
     }

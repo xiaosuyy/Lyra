@@ -694,7 +694,7 @@ fun SearchScreen(
                         Text(if (selectedPlugin == null) "✓ ${source.displayName}" else source.displayName)
                     }
                 }
-                items(enabledPluginProviders, key = { it.sourceId.value }) { provider ->
+                itemsIndexed(enabledPluginProviders, key = { index, provider -> "plugin-provider-$index-${provider.sourceId.value}" }) { _, provider ->
                     androidx.compose.material3.TextButton(onClick = { selectedPlugin = provider.sourceId.value; kind = MeloXSearchKind.Songs; MusicProviderSelectionStore.setSelectedSourceId(appContext, provider.sourceId) }) {
                         Text(if (selectedPlugin == provider.sourceId.value) "✓ ${provider.displayName}" else provider.displayName)
                     }
@@ -1081,7 +1081,7 @@ private fun SearchHistoryRow(
             contentPadding = PaddingValues(horizontal = 20.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            items(history, key = { it }) { item ->
+            itemsIndexed(history, key = { index, item -> "history-$index-$item" }) { _, item ->
                 MeloXGlassButton(
                     onClick = { onSearch(item) },
                     modifier = Modifier.height(36.dp),
@@ -1132,7 +1132,7 @@ internal fun ProviderSearchSongResults(
         if (values.isEmpty()) {
             item { SearchEmptyInline(stringResource(R.string.search_no_songs)) }
         } else {
-            items(values, key = { "provider:${it.id.sourceId.value}:${it.id.value}" }) { track ->
+            itemsIndexed(values, key = { index, track -> "provider:$index:${track.id.sourceId.value}:${track.id.value}" }) { _, track ->
                 SearchSwipeSongRow(
                     song = MeloXLegacyUiBridge.track(track),
                     onPlay = { onPlay(track) },
@@ -1171,7 +1171,7 @@ private fun ProviderSearchMediaResults(
         modifier = Modifier.meloXEdgeOverscrollHaptic(state),
         contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = MeloXBottomContentClearance),
     ) {
-        items(values, key = ProviderSearchDestination::key) { item ->
+        itemsIndexed(values, key = { index, item -> "destination-$index-${item.key}" }) { _, item ->
             val artworkShape = if (item.kind == MeloXSearchKind.Artists) CircleShape else RoundedCornerShape(8.dp)
             SearchCardVisibility(
                 destinationKey = item.key,
@@ -1306,7 +1306,7 @@ private fun SearchMediaResults(
         modifier = Modifier.meloXEdgeOverscrollHaptic(state),
         contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = MeloXBottomContentClearance),
     ) {
-        items(values, key = { "${it.kind}-${it.id}" }) { item ->
+        itemsIndexed(values, key = { index, item -> "collection-$index-${item.kind}-${item.id}" }) { _, item ->
             val destinationKey = SearchDetailDestination.Netease(item).key
             val artworkShape = if (item.kind == MeloXSearchKind.Artists || item.kind == MeloXSearchKind.Users) CircleShape else RoundedCornerShape(8.dp)
             SearchCardVisibility(

@@ -19,7 +19,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * 定向流量只影响「选哪条媒体地址」，不应改变请求身份（Cookie / Referer / User-Agent）。
+ * 定向流量只影响「选哪条媒体地址」，不应改变请求身份（Referer / User-Agent）；登录 Cookie 不得发往媒体 CDN。
  */
 class BilibiliDirectedTrafficPlaybackTest {
     private val session = BilibiliSession(
@@ -68,17 +68,17 @@ class BilibiliDirectedTrafficPlaybackTest {
         assertEquals(pcdnUrl, playable.url)
         assertEquals("https://www.bilibili.com/video/BVtest", playable.requestHeaders["Referer"])
         assertEquals(BilibiliProvider.UserAgent, playable.requestHeaders["User-Agent"])
-        assertEquals(session.cookie, playable.requestHeaders["Cookie"])
+        org.junit.Assert.assertNull(playable.requestHeaders["Cookie"])
     }
 
     @Test fun directedTrafficPrefersTheOfficialCdnBackup() = runBlocking {
         val result = provider(directedTraffic = true).resolvePlayback(track, AudioQualityTier.High)
         val playable = result as PlaybackResolution.Playable
         assertEquals(officialUrl, playable.url)
-        // 请求身份保持不变。
+        // 请求身份保持不变，且不带登录 Cookie。
         assertEquals("https://www.bilibili.com/video/BVtest", playable.requestHeaders["Referer"])
         assertEquals(BilibiliProvider.UserAgent, playable.requestHeaders["User-Agent"])
-        assertEquals(session.cookie, playable.requestHeaders["Cookie"])
+        org.junit.Assert.assertNull(playable.requestHeaders["Cookie"])
         assertTrue(playable.url.contains("bilivideo.com"))
     }
 }

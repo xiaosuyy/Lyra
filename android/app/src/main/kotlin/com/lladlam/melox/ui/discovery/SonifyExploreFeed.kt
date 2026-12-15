@@ -23,6 +23,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.PageSize
 import androidx.compose.foundation.pager.rememberPagerState
@@ -185,7 +186,7 @@ private fun ExploreCategorySection(
                 pageSize = PageSize.Fixed(cardWidth),
                 contentPadding = PaddingValues(horizontal = 20.dp),
                 pageSpacing = 12.dp,
-                key = { items[it].id },
+                key = { page -> "explore-hero-$page-${items[page].id}" },
             ) { page ->
                 ExploreHeroCard(items[page], category, cardWidth, compact, onCollection)
             }
@@ -297,7 +298,7 @@ private fun SonifyExploreCategoryPage(
                 horizontalArrangement = Arrangement.spacedBy(14.dp),
                 verticalArrangement = Arrangement.spacedBy(18.dp),
             ) {
-                items(items, key = { it.id }) { playlist ->
+                itemsIndexed(items, key = { index, playlist -> "explore-$index-${playlist.id}" }) { _, playlist ->
                     Column(
                         Modifier.clickable { onCollection(DiscoveryCollection.Netease(playlist)) },
                     ) {

@@ -184,8 +184,35 @@ fun ProviderServicesScreen(
             uris.forEachIndexed { index, uri ->
                 runCatching {
                     val script = withContext(Dispatchers.IO) {
-                        context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
-                            ?: error(context.getString(R.string.provider_source_unreadable))
+                        // Check the declared size before reading anything,
+                        // and bound the read itself in case the provider
+                        // under-reports (or does not report) the size.
+                        val declaredSize = runCatching {
+                            context.contentResolver.query(
+                                uri,
+                                arrayOf(android.provider.OpenableColumns.SIZE),
+                                null, null, null,
+                            )?.use { cursor ->
+                                if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getLong(0) else -1L
+                            } ?: -1L
+                        }.getOrDefault(-1L)
+                        require(declaredSize <= LxUserSourceStore.MaxScriptBytes) {
+                            "音乐源脚本过大（最大 9 MB）"
+                        }
+                        val bytes = context.contentResolver.openInputStream(uri)?.use { input ->
+                            val out = java.io.ByteArrayOutputStream()
+                            val buffer = ByteArray(8192)
+                            while (true) {
+                                val count = input.read(buffer)
+                                if (count < 0) break
+                                require(out.size() + count <= LxUserSourceStore.MaxScriptBytes) {
+                                    "音乐源脚本过大（最大 9 MB）"
+                                }
+                                out.write(buffer, 0, count)
+                            }
+                            out.toByteArray()
+                        } ?: error(context.getString(R.string.provider_source_unreadable))
+                        bytes.toString(Charsets.UTF_8)
                     }
                     withContext(Dispatchers.IO) { LxUserSourceStore.import(context, script) }
                 }.onSuccess {
@@ -629,11 +656,18 @@ fun ProviderServicesScreen(
                         val url = lxImportUrl.trim()
                         scope.launch {
                             runCatching {
-                                require(url.startsWith("https://") || url.startsWith("http://")) { context.getString(R.string.provider_invalid_http) }
+                                // Script import is code download: HTTPS only,
+                                // never cleartext HTTP.
+                                require(url.startsWith("https://", ignoreCase = true)) { context.getString(R.string.provider_invalid_http) }
                                 val script = withContext(Dispatchers.IO) {
                                     val request = okhttp3.Request.Builder().url(url).build()
-                                    val client = com.lladlam.melox.core.network.MeloXHttpClient.thirdPartyAndMedia
-                                        .newBuilder().callTimeout(20, java.util.concurrent.TimeUnit.SECONDS).build()
+                                    // Public-only DNS guard: an import URL must
+                                    // not reach loopback/LAN/link-local hosts.
+                                    val client = com.lladlam.melox.core.network.MeloXHttpClient.scriptHttp
+                                        .newBuilder().callTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
+                                        // No https -> http downgrade redirect for
+                                        // a code download.
+                                        .followSslRedirects(false).build()
                                     client.newCall(request).execute().use { response ->
                                         if (!response.isSuccessful) error(context.getString(R.string.provider_download_failed, response.code))
                                         require(response.body.contentLength() <= LxUserSourceStore.MaxScriptBytes &&

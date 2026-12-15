@@ -218,11 +218,20 @@ object MeloXUnifiedFavorites {
     ) = synchronized(writeLock) {
             val current = readTracks(context)
             val retainedIds = tracks.map { it.id }.toSet()
+            // 本地文件等不可同步的收藏不进 WebDAV 快照，同步落地时必须保留，
+            // 否则收藏的本地歌同步一次被清一次。被墓碑明确删除的除外。
+            val preserved = current.filter { track ->
+                track.id !in retainedIds &&
+                    identityKeyOf(track) !in tombstonedKeys &&
+                    (track.id.sourceId.builtIn == MusicSource.Local ||
+                        WebDavLyraCodec.stableKeyOf(track) == null)
+            }
+            val effectiveTracks = tracks + preserved
             // Tombstoned keys must also drop the stored record, otherwise
             // mergeFavoriteRecords would keep custom-provider copies alive.
-            val removed = (current.map { it.id }.toSet() - retainedIds) +
+            val removed = (current.map { it.id }.toSet() - effectiveTracks.map { it.id }.toSet()) +
                 current.filter { identityKeyOf(it) in tombstonedKeys }.map { it.id }
-            writeTracks(context, tracks, removed = removed)
+            writeTracks(context, effectiveTracks, removed = removed)
             if (tombstonedKeys.isNotEmpty() || tracks.isNotEmpty()) {
                 val tombstones = readTombstones(context).toMutableMap()
                 tracks.forEach { tombstones.remove(identityKeyOf(it)) }
@@ -231,7 +240,7 @@ object MeloXUnifiedFavorites {
             }
             val mergedAdded = readAddedAt(context).toMutableMap()
             addedAt.forEach { (key, at) -> mergedAdded[key] = maxOf(mergedAdded[key] ?: 0L, at) }
-            val presentKeys = tracks.mapTo(HashSet()) { identityKeyOf(it) }
+            val presentKeys = effectiveTracks.mapTo(HashSet()) { identityKeyOf(it) }
             mergedAdded.keys.retainAll { it in presentKeys }
             writeAddedAt(context, mergedAdded)
         }

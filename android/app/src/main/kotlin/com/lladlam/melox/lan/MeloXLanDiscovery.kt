@@ -31,8 +31,6 @@ internal fun localIpv4Address(): String? = runCatching {
 internal class MeloXLanDiscoveryResponder(
     private val identity: MeloXLanPreferences,
     private val controlPort: () -> Int,
-    private val snapshot: () -> MeloXLanPlayback,
-    private val isTrusted: (String) -> Boolean,
 ) {
     @Volatile private var running = false
     private var socket: DatagramSocket? = null
@@ -75,8 +73,9 @@ internal class MeloXLanDiscoveryResponder(
         if (message.optString("magic") != MELOX_LAN_MAGIC) return
         if (message.optInt("v", 0) != MELOX_LAN_VERSION) return
         if (message.optString("type") != "discover" && message.optString("type") != "announce") return
-        val peerId = message.optString("deviceId")
-        val trusted = isTrusted(peerId)
+        // The claimed deviceId is broadcast publicly and proves nothing, so
+        // discovery never treats a prober as trusted and never returns
+        // playback state. Trust is decided only after the PIN handshake.
         val reply = JSONObject()
             .put("magic", MELOX_LAN_MAGIC)
             .put("v", MELOX_LAN_VERSION)
@@ -87,14 +86,11 @@ internal class MeloXLanDiscoveryResponder(
             .put("model", android.os.Build.MODEL.orEmpty())
             .put("appVersion", identity.appVersion)
             .put("port", controlPort())
-            .put("pinRequired", !trusted)
-            .put("trusted", trusted)
+            .put("pinRequired", true)
+            .put("trusted", false)
             .put("capabilities", meloXJsonStringArray(listOf("control", "cast", "transfer", "together", MELOX_LAN_BARRIER)))
             .put("address", localIpv4Address().orEmpty())
             .put("nonce", message.optString("nonce").ifBlank { UUID.randomUUID().toString() })
-        // Playback state (title/artist/position) is personal data and is only
-        // announced to devices the user has explicitly paired with.
-        if (trusted) reply.put("state", snapshot().toJson())
         val bytes = reply.toString().toByteArray(Charsets.UTF_8)
         runCatching {
             socket.send(DatagramPacket(bytes, bytes.size, packet.address, packet.port))
@@ -160,7 +156,10 @@ internal object MeloXLanDiscovery {
                 if (message.optString("type") != "announce") continue
                 val deviceId = message.optString("deviceId")
                 if (deviceId.isBlank() || deviceId == identity.deviceId) continue
-                val address = message.optString("address").ifBlank { packet.address.hostAddress.orEmpty() }
+                // Prefer the packet's real source over the self-reported
+                // address field, which a fake announce can point anywhere.
+                val address = packet.address.hostAddress.orEmpty()
+                    .ifBlank { message.optString("address") }
                 val port = message.optInt("port", MELOX_LAN_DEFAULT_PORT)
                 devices[deviceId] = MeloXLanDevice(
                     deviceId = deviceId,
@@ -170,12 +169,13 @@ internal object MeloXLanDiscovery {
                     appVersion = message.optString("appVersion"),
                     address = address,
                     port = port,
-                    pinRequired = message.optBoolean("pinRequired", true),
-                    trusted = message.optBoolean("trusted"),
+                    // Unauthenticated announce: trust/state claims are ignored.
+                    pinRequired = true,
+                    trusted = false,
                     capabilities = message.optJSONArray("capabilities")?.let { array ->
                         (0 until array.length()).mapNotNull { array.optString(it) }.toSet()
                     }.orEmpty(),
-                    playback = MeloXLanPlayback.fromJson(message.optJSONObject("state")),
+                    playback = MeloXLanPlayback(),
                 )
             }
         } finally {

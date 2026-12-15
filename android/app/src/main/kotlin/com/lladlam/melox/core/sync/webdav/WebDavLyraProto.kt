@@ -358,9 +358,10 @@ internal object WebDavLyraProto {
         // album 位 = Lyra identity 渠道 hint，必须与歌曲 stableKey 的 channel
         // 规范化一致（"NETEASE"/"youtubeMusic" 等写法都归一），否则墓碑匹配不上歌。
         val channel = WebDavLyraCodec.normalizeChannel(album) ?: "netease"
-        val stableSongId = WebDavLyraCodec.songIdOf(channel, songId.toString())
+        // songId 本身已是 Lyra 身份哈希（songIdOf(channel, audioId)），
+        // 解码时不能再哈希一次，否则非网易云墓碑 key 永远匹配不上歌曲。
         return WebDavSyncPayload.LyraTombstone(
-            songId = stableSongId,
+            songId = songId,
             album = channel,
             deletedAt = deletedAt,
             deviceId = deviceId,
@@ -369,9 +370,10 @@ internal object WebDavLyraProto {
 
     private fun PlaylistSongDeletion.toInternalTombstone(): WebDavSyncPayload.LyraTombstone? {
         val channel = WebDavLyraCodec.normalizeChannel(album) ?: "netease"
-        val stableSongId = WebDavLyraCodec.songIdOf(channel, songId.toString())
+        // songId 本身已是 Lyra 身份哈希（songIdOf(channel, audioId)），
+        // 解码时不能再哈希一次，否则非网易云墓碑 key 永远匹配不上歌曲。
         return WebDavSyncPayload.LyraTombstone(
-            songId = stableSongId,
+            songId = songId,
             album = channel,
             deletedAt = deletedAt,
             deviceId = deviceId,

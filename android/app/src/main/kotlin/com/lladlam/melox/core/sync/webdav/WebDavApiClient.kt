@@ -40,6 +40,12 @@ class WebDavApiClient(
     context: Context,
     username: String,
     password: String,
+    /**
+     * Explicit user opt-in for self-signed / private-CA servers. Default
+     * false: normal platform certificate + hostname verification. Only the
+     * WebDAV settings toggle may turn this on; never infer it from the URL.
+     */
+    private val allowInsecureTls: Boolean = false,
 ) {
     private val appContext = context.applicationContext
     private val client: OkHttpClient = createClient()
@@ -183,12 +189,18 @@ class WebDavApiClient(
     }
 
     /**
-     * WebDAV 用户填的往往是自己的 NAS / 私人服务器，普遍使用自签名证书或
-     * 私有 CA，Android 默认信任链会直接拒绝（CertPathValidatorException）。
-     * WebDAV 凭证本就是用户为自己的服务器填写的，这里对该客户端信任一切
-     * 证书 + 不校验主机名；作用范围仅限这个实例，App 其它网络不受影响。
+     * Default: platform certificate + hostname verification, so a MITM
+     * cannot harvest the Basic credentials or tamper with the sync snapshot.
+     * Trust-all is applied only when the user explicitly opted in for their
+     * own self-signed NAS / private-CA server ([allowInsecureTls]); it is
+     * scoped to this client instance and never inferred from the URL.
      */
     private fun createClient(): OkHttpClient {
+        val builder = OkHttpClient.Builder()
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .writeTimeout(60, TimeUnit.SECONDS)
+        if (!allowInsecureTls) return builder.build()
         val trustManager = object : javax.net.ssl.X509TrustManager {
             override fun checkClientTrusted(chain: Array<java.security.cert.X509Certificate>, authType: String) {}
             override fun checkServerTrusted(chain: Array<java.security.cert.X509Certificate>, authType: String) {}
@@ -197,10 +209,7 @@ class WebDavApiClient(
         val socketFactory = javax.net.ssl.SSLContext.getInstance("TLS").apply {
             init(null, arrayOf<javax.net.ssl.TrustManager>(trustManager), java.security.SecureRandom())
         }.socketFactory
-        return OkHttpClient.Builder()
-            .connectTimeout(20, TimeUnit.SECONDS)
-            .readTimeout(60, TimeUnit.SECONDS)
-            .writeTimeout(60, TimeUnit.SECONDS)
+        return builder
             .sslSocketFactory(socketFactory, trustManager)
             .hostnameVerifier { _, _ -> true }
             .build()

@@ -1,7 +1,9 @@
 package com.lladlam.melox.core.provider.local
 
 import com.lladlam.melox.core.lyrics.LyricsDocument
+import com.lladlam.melox.core.music.model.MusicResourceId
 import com.lladlam.melox.core.music.model.MusicTrack
+import com.lladlam.melox.core.music.model.SourceId
 
 data class LocalTrackRecord(
     val fileKey: String,
@@ -43,3 +45,34 @@ data class LocalPlaylist(
     /** 跨源歌曲的完整快照（key → track），在线歌曲加入本地自建歌单后靠它落库与恢复。 */
     val trackSnapshots: Map<String, MusicTrack> = emptyMap(),
 )
+
+/**
+ * 本地自建歌单的曲目键：新写入一律 "source:value"，避免不同音源
+ * 同数字 id 撞键（只能进一首 / 删一首删全部 / 快照互相覆盖）。
+ * 旧数据是裸 value（本地 fileKey 或在线 id），读取时按裸键兼容解析。
+ */
+internal fun localPlaylistTrackKey(id: MusicResourceId): String = "${id.sourceId.value}:${id.value}"
+
+/**
+ * 解析 "source:value" 键；裸键（旧数据）或无法确认 source 前缀时返回 null，
+ * 调用方走旧的裸键解析路径。plugin source 本身含冒号（plugin:com.x），
+ * 因此 plugin 前缀取到第二个冒号为止；value 部分可含任意冒号。
+ */
+internal fun parseLocalPlaylistTrackKey(key: String): MusicResourceId? {
+    val separator = if (key.startsWith("plugin:")) {
+        key.indexOf(':', startIndex = "plugin:".length)
+    } else {
+        key.indexOf(':')
+    }
+    if (separator <= 0 || separator == key.lastIndex) return null
+    val sourceId = SourceId.parse(key.substring(0, separator)) ?: return null
+    val value = key.substring(separator + 1)
+    if (value.isBlank()) return null
+    return MusicResourceId(sourceId, value)
+}
+
+/** 键是否指向这首歌：新键按 source+value 全等，旧裸键按 value 兼容匹配。 */
+internal fun localPlaylistKeyMatches(key: String, id: MusicResourceId): Boolean {
+    val parsed = parseLocalPlaylistTrackKey(key)
+    return if (parsed != null) parsed == id else key == id.value
+}

@@ -53,6 +53,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.PageSize
@@ -303,7 +304,7 @@ private fun SonifyPodcastRail(items: List<SonifyHomePodcast>) {
         contentPadding = PaddingValues(start = 20.dp, end = 20.dp),
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        items(items, key = { it.key }) { item ->
+        itemsIndexed(items, key = { index, item -> "home-$index-${item.key}" }) { _, item ->
             Column(
                 Modifier
                     .width(150.dp)

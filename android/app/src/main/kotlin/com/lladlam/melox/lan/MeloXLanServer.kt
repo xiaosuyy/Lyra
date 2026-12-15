@@ -12,6 +12,7 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketTimeoutException
+import java.security.MessageDigest
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CoroutineScope
@@ -24,6 +25,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 private const val TAG = "MeloXLanServer"
+private const val MAX_LAN_ACTIONS_PER_SECOND = 30
 
 /**
  * The playback-related operations a LAN peer may invoke. Implemented by the
@@ -71,8 +73,12 @@ internal class MeloXLanServer(
     private var discovery: MeloXLanDiscoveryResponder? = null
     private val clients = CopyOnWriteArraySet<Client>()
     private val pendingHandshakes = java.util.concurrent.atomic.AtomicInteger(0)
+    // PIN failures/lockouts are keyed by source IP across connections, so
+    // reconnecting does not reset the budget. Lockouts escalate per repeat.
     private val pinFailures = java.util.concurrent.ConcurrentHashMap<String, Int>()
     private val pinLockedUntil = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val pinLockoutLevel = java.util.concurrent.ConcurrentHashMap<String, Int>()
+    @Volatile private var castOwner: Client? = null
     @Volatile private var togetherClient: Client? = null
     @Volatile private var togetherQueue: List<MeloXLanTrack> = emptyList()
     @Volatile private var togetherIndex: Int = 0
@@ -98,8 +104,6 @@ internal class MeloXLanServer(
         discovery = MeloXLanDiscoveryResponder(
             identity = identity,
             controlPort = { controlPort },
-            snapshot = { host.snapshot() },
-            isTrusted = { identity.isTrusted(it) },
         ).also { it.start() }
         eventJob = scope.launch {
             while (isActive) {
@@ -123,6 +127,7 @@ internal class MeloXLanServer(
         serverSocket = null
         clients.toList().forEach { it.close() }
         clients.clear()
+        castOwner = null
         if (togetherClient != null) {
             togetherClient = null
             onTogetherChanged?.invoke(false)
@@ -241,57 +246,75 @@ internal class MeloXLanServer(
             private set
         var trusted: Boolean = false
             private set
+        // Reader-thread only (handle() runs on startReader's coroutine).
+        private var actionWindowStartMs = 0L
+        private var actionCount = 0
 
         fun handshake(): Boolean {
             socket.soTimeout = 10_000
             val remoteAddress = runCatching { socket.inetAddress.hostAddress.orEmpty() }.getOrDefault("")
-            val lockedUntil = pinLockedUntil[remoteAddress] ?: 0L
-            if (lockedUntil > System.currentTimeMillis()) {
+            if (isPinLocked(remoteAddress)) {
                 send(JSONObject().put("type", "auth_failed").put("reason", "locked"))
                 close()
                 return false
             }
             return try {
                 var message = readJson() ?: return false
-                if (message.optString("type") != "hello") return false
-                deviceId = message.optString("deviceId")
-                deviceName = message.optString("deviceName").ifBlank { "MeloX" }
-                platform = message.optString("platform")
-                if (deviceId.isBlank()) return false
-                trusted = identity.isTrusted(deviceId)
-                // Discovery broadcasts every device ID, so an ID alone is public
-                // information and cannot authenticate a new socket. Trusted peers
-                // skip the trust prompt, not the PIN proof.
                 var authenticated = false
-                var attempts = 0
-                while (!authenticated && attempts < 5) {
-                    if (message.optString("pin") == identity.pin) {
-                        authenticated = true
-                        break
-                    }
-                    send(
-                        JSONObject()
-                            .put("type", "auth_required")
-                            .put("pinRequired", true)
-                            .put("attemptsLeft", 4 - attempts),
-                    )
-                    attempts++
-                    message = readJson() ?: return false
+                var hellos = 0
+                // Bound total hellos per connection; wrong PINs are counted
+                // per source IP across connections (see registerPinFailure).
+                while (!authenticated && hellos < 10) {
                     if (message.optString("type") != "hello") return false
-                    deviceId = message.optString("deviceId")
-                    deviceName = message.optString("deviceName").ifBlank { deviceName }
+                    hellos++
+                    val claimedId = message.optString("deviceId")
+                    if (claimedId.isBlank()) return false
+                    deviceId = claimedId
+                    deviceName = message.optString("deviceName").ifBlank { deviceName.ifBlank { "MeloX" } }
                     platform = message.optString("platform").ifBlank { platform }
+                    val suppliedPin = message.optString("pin")
+                    when {
+                        suppliedPin.isNotEmpty() && MessageDigest.isEqual(
+                            suppliedPin.toByteArray(Charsets.UTF_8),
+                            identity.pin.toByteArray(Charsets.UTF_8),
+                        ) -> authenticated = true
+                        suppliedPin.isEmpty() -> {
+                            // No PIN yet is the normal first step of pairing,
+                            // not a guess: prompt without counting a failure.
+                            send(
+                                JSONObject()
+                                    .put("type", "auth_required")
+                                    .put("pinRequired", true),
+                            )
+                            message = readJson() ?: return false
+                        }
+                        else -> {
+                            if (!registerPinFailure(remoteAddress)) {
+                                send(JSONObject().put("type", "auth_failed").put("reason", "locked"))
+                                close()
+                                return false
+                            }
+                            send(
+                                JSONObject()
+                                    .put("type", "auth_required")
+                                    .put("pinRequired", true)
+                                    .put("attemptsLeft", PIN_FAILURE_LIMIT - (pinFailures[remoteAddress] ?: 0)),
+                            )
+                            message = readJson() ?: return false
+                        }
+                    }
                 }
                 if (!authenticated) {
-                    val failures = pinFailures.merge(remoteAddress, 1, Int::plus) ?: 1
-                    if (failures >= PIN_FAILURE_LIMIT) {
-                        pinLockedUntil[remoteAddress] = System.currentTimeMillis() + PIN_LOCKOUT_MS
-                        pinFailures.remove(remoteAddress)
-                    }
                     send(JSONObject().put("type", "auth_failed").put("reason", "pin"))
                     close()
                     return false
                 }
+                pinFailures.remove(remoteAddress)
+                pinLockoutLevel.remove(remoteAddress)
+                // Discovery broadcasts every device ID, so an ID alone is
+                // public information; trust is only read now, after the PIN
+                // proof, from the final claimed ID.
+                trusted = identity.isTrusted(deviceId)
                 identity.rememberPeer(
                     deviceId = deviceId,
                     name = deviceName,
@@ -315,6 +338,20 @@ internal class MeloXLanServer(
                 close()
                 false
             }
+        }
+
+        private fun isPinLocked(remoteAddress: String): Boolean =
+            (pinLockedUntil[remoteAddress] ?: 0L) > System.currentTimeMillis()
+
+        /** Counts one wrong PIN for [remoteAddress]; false once it locks. */
+        private fun registerPinFailure(remoteAddress: String): Boolean {
+            val failures = pinFailures.merge(remoteAddress, 1, Int::plus) ?: 1
+            if (failures < PIN_FAILURE_LIMIT) return true
+            val level = (pinLockoutLevel.merge(remoteAddress, 1, Int::plus) ?: 1).coerceAtMost(4)
+            val lockoutMs = minOf(PIN_LOCKOUT_MS shl (level - 1), PIN_LOCKOUT_MAX_MS)
+            pinLockedUntil[remoteAddress] = System.currentTimeMillis() + lockoutMs
+            pinFailures.remove(remoteAddress)
+            return false
         }
 
         fun startReader() {
@@ -347,6 +384,15 @@ internal class MeloXLanServer(
                 val response = JSONObject().put("type", "response").put("id", id).apply(builder)
                 send(response)
             }
+            val nowMs = System.currentTimeMillis()
+            if (nowMs - actionWindowStartMs >= 1_000L) {
+                actionWindowStartMs = nowMs
+                actionCount = 0
+            }
+            if (++actionCount > MAX_LAN_ACTIONS_PER_SECOND) {
+                respond { put("ok", false).put("error", "rate_limited") }
+                return
+            }
             when (val action = request.optString("action")) {
                 "state" -> respond {
                     put("ok", true)
@@ -363,7 +409,9 @@ internal class MeloXLanServer(
                 }
                 "transfer" -> {
                     val track = MeloXLanTrack.fromJson(request.optJSONObject("track"))
-                    if (track == null) {
+                    if ((request.optJSONArray("queue")?.length() ?: 0) > MAX_LAN_QUEUE_TRACKS) {
+                        respond { put("ok", false).put("error", "queue_too_large") }
+                    } else if (track == null) {
                         respond { put("ok", false).put("error", "invalid_track") }
                     } else {
                         val ok = host.transfer(
@@ -376,12 +424,17 @@ internal class MeloXLanServer(
                     }
                 }
                 "cast.start" -> {
+                    if (castOwner != null && castOwner !== this) {
+                        respond { put("ok", false).put("error", "cast_busy") }
+                        return
+                    }
                     val handshake = host.startCast(
                         MeloXLanCastFormat.fromJson(request.optJSONObject("format")),
                     )
                     if (handshake == null) {
                         respond { put("ok", false).put("error", "cast_unavailable") }
                     } else {
+                        castOwner = this
                         respond {
                             put("ok", true)
                             put("castPort", handshake.port)
@@ -401,6 +454,13 @@ internal class MeloXLanServer(
                     }
                 }
                 "cast.stop" -> {
+                    // Only the connection that started the cast may stop it;
+                    // no recorded owner means nothing LAN-started to protect.
+                    if (castOwner != null && castOwner !== this) {
+                        respond { put("ok", false).put("error", "not_owner") }
+                        return
+                    }
+                    castOwner = null
                     host.stopCast()
                     respond { put("ok", true) }
                     clients.forEach {
@@ -408,6 +468,10 @@ internal class MeloXLanServer(
                     }
                 }
                 "together.start" -> {
+                    if (togetherClient != null && togetherClient !== this) {
+                        respond { put("ok", false).put("error", "together_busy") }
+                        return
+                    }
                     preparation?.cancel()
                     togetherSession = ""
                     val queue = MeloXLanTrack.fromJsonArray(request.optJSONArray("queue"))
@@ -439,7 +503,8 @@ internal class MeloXLanServer(
                     val session = request.optString("sessionId")
                     val generation = request.optLong("generation", -1L)
                     val queue = MeloXLanTrack.fromJsonArray(request.optJSONArray("queue"))
-                    if (session.isBlank() || generation < 0L || queue.isEmpty() ||
+                    if ((togetherClient != null && togetherClient !== this) ||
+                        session.isBlank() || generation < 0L || queue.isEmpty() ||
                         (session == togetherSession && generation <= togetherGeneration)) {
                         respond { put("ok", false).put("error", "stale_or_invalid_round") }
                         return
@@ -463,11 +528,20 @@ internal class MeloXLanServer(
                     }
                 }
                 "together.stop" -> {
-                    preparation?.cancel()
-                    togetherSession = ""
-                    host.stopTogether()
-                    togetherClient = null
-                    onTogetherChanged?.invoke(false)
+                    // Only the session owner may stop it. With no owner the
+                    // session (if any) is locally hosted: acknowledge as a
+                    // no-op instead of tearing it down for a remote peer.
+                    if (togetherClient != null && togetherClient !== this) {
+                        respond { put("ok", false).put("error", "not_owner") }
+                        return
+                    }
+                    if (togetherClient === this) {
+                        preparation?.cancel()
+                        togetherSession = ""
+                        host.stopTogether()
+                        togetherClient = null
+                        onTogetherChanged?.invoke(false)
+                    }
                     respond { put("ok", true) }
                     broadcastState()
                 }
@@ -531,6 +605,7 @@ internal class MeloXLanServer(
         fun close() {
             if (!closed.compareAndSet(false, true)) return
             clients.remove(this)
+            if (castOwner === this) castOwner = null
             if (togetherClient === this) {
                 preparation?.cancel()
                 togetherSession = ""

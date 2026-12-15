@@ -153,8 +153,14 @@ class ThirdPartyPlaybackResolver private constructor(
                     ThirdPartyOutcome(null, error)
                 }
                 outcome.error?.let { lastError = it }
-                val result = outcome.result
-                if (result == null || !isPlayableUrl(result.url)) return@repeat
+                val rawResult = outcome.result
+                if (rawResult == null || !isPlayableUrl(rawResult.url)) return@repeat
+                // Resolver-supplied Cookie/Authorization never travel over
+                // cleartext HTTP to the player either.
+                val result = rawResult.copy(
+                    requestHeaders = com.lladlam.melox.core.network.SsrfGuard
+                        .stripSensitiveHeaders(rawResult.url, rawResult.requestHeaders),
+                )
                 // 解析成功 ≠ 能播：第三方经常返回已过期 / 被 CDN 拒绝的地址，
                 // 直接交给 Media3 只会得到「来源错误 404」+「播放失败，请稍后重试」。
                 // 这里先做一次 512 字节分段探测，死链算本 racer 失败，继续等其它源。
@@ -186,8 +192,14 @@ class ThirdPartyPlaybackResolver private constructor(
         }
     }
 
-    private fun isPlayableUrl(url: String): Boolean =
-        url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true)
+    private fun isPlayableUrl(url: String): Boolean {
+        // Third-party resolver results are internet CDN URLs. Literal
+        // loopback/private/link-local hosts and localhost names are SSRF and
+        // are rejected even when probing is disabled; hostname resolution is
+        // re-checked by the probe's guarded DNS.
+        val guard = com.lladlam.melox.core.network.SsrfGuard
+        return guard.isAllowedLiteralUrl(url, com.lladlam.melox.core.network.SsrfGuard.Policy.PublicOnly)
+    }
 
     private fun probe(track: ThirdPartyTrack): Boolean =
         PlaybackUrlProbe.isPlayable(track.url, track.requestHeaders)

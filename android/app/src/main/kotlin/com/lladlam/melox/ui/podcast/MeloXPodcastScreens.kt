@@ -35,6 +35,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
@@ -362,7 +363,7 @@ private fun PodcastHome(
                             item(key = "all") {
                                 PodcastCategoryButton("为你推荐", selectedCategory == null) { selectedCategory = null }
                             }
-                            items(payload.categories, key = MeloXPodcastCategory::id) { category ->
+                            itemsIndexed(payload.categories, key = { index, category -> "podcast-category-$index-${category.id}" }) { _, category ->
                                 PodcastCategoryButton(category.name, selectedCategory?.id == category.id) {
                                     selectedCategory = category
                                 }
@@ -481,7 +482,7 @@ private fun PodcastSection(
                 contentPadding = PaddingValues(horizontal = 16.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                items(podcasts, key = MeloXPodcast::id) { podcast ->
+                itemsIndexed(podcasts, key = { index, podcast -> "podcast-$index-${podcast.id}" }) { _, podcast ->
                     val artworkKey = podcastArtworkKey(sectionKey, podcast.id)
                     PodcastCardVisibility(
                         artworkKey = artworkKey,

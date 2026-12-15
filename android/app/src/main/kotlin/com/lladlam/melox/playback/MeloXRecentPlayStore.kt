@@ -221,7 +221,10 @@ internal object MeloXRecentPlayStore {
 
     private fun readTombstones(context: Context): Map<String, Long> {
         val raw = prefs(context).getString(KeyTombstones, null) ?: return emptyMap()
-        val value = runCatching { JSONObject(raw) }.getOrNull() ?: return emptyMap()
+        val value = runCatching { JSONObject(raw) }.getOrNull() ?: run {
+            backupCorruptValue(context, KeyTombstones, raw)
+            return emptyMap()
+        }
         return buildMap { value.keys().forEach { key -> put(key, value.optLong(key)) } }
     }
 
@@ -233,7 +236,12 @@ internal object MeloXRecentPlayStore {
 
     private fun read(context: Context): List<Entry> {
         val raw = prefs(context).getString(KeyEntries, null) ?: return emptyList()
-        val array = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
+        val array = runCatching { JSONArray(raw) }.getOrNull() ?: run {
+            // 解析失败当空表后，下一次 record 只写 1 条、历史全清；
+            // 先把原始串备份到独立 key（保留第一份）再按空处理。
+            backupCorruptValue(context, KeyEntries, raw)
+            return emptyList()
+        }
         return buildList {
             for (index in 0 until array.length()) {
                 val value = array.optJSONObject(index) ?: continue
@@ -276,6 +284,14 @@ internal object MeloXRecentPlayStore {
             )
         }
         prefs(context).edit().putString(KeyEntries, array.toString()).apply()
+    }
+
+    private fun backupCorruptValue(context: Context, key: String, raw: String) {
+        if (raw.isBlank()) return
+        val backupKey = "$key.corrupt_backup"
+        if (prefs(context).getString(backupKey, null) == null) {
+            prefs(context).edit().putString(backupKey, raw).apply()
+        }
     }
 
     private fun prefs(context: Context) =

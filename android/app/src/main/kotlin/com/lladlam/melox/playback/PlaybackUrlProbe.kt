@@ -24,14 +24,22 @@ internal object PlaybackUrlProbe {
             .readTimeout(3, TimeUnit.SECONDS)
             .callTimeout(4, TimeUnit.SECONDS)
             .followRedirects(true)
+            // Probed URLs come from third-party resolvers/scripts and must be
+            // internet addresses. Guarded DNS re-checks every redirect hop at
+            // connect time, so a public URL cannot bounce the probe into
+            // loopback/LAN/link-local space.
+            .dns(com.lladlam.melox.core.network.SsrfGuard.publicDns)
             .build()
     }
 
     fun isPlayable(url: String, headers: Map<String, String> = emptyMap()): Boolean = runCatching {
+        val guard = com.lladlam.melox.core.network.SsrfGuard
+        if (!guard.isAllowedLiteralUrl(url, com.lladlam.melox.core.network.SsrfGuard.Policy.PublicOnly)) return@runCatching false
+        val safeHeaders = guard.stripSensitiveHeaders(url, headers)
         val request = Request.Builder()
             .url(url)
             .header("User-Agent", "MeloX-Android")
-            .apply { headers.forEach { (name, value) -> header(name, value) } }
+            .apply { safeHeaders.forEach { (name, value) -> header(name, value) } }
             .get()
             .build()
         client.newCall(request).execute().use { response ->

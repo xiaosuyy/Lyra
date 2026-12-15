@@ -1479,7 +1479,7 @@ private fun MeloXHomeLayout(
                                 contentPadding = PaddingValues(horizontal = 20.dp),
                                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                             ) {
-                                items(block.values, key = { "podcast-${it.programId ?: it.id}" }) { podcast ->
+                                itemsIndexed(block.values, key = { index, podcast -> "podcast-$index-${podcast.programId ?: podcast.id}" }) { _, podcast ->
                                     Column(
                                         Modifier.width(150.dp)
                                             .clickable {
@@ -2183,7 +2183,7 @@ private fun CollectionRow(
         contentPadding = PaddingValues(horizontal = if (large) 24.dp else 20.dp),
         horizontalArrangement = Arrangement.spacedBy(if (large) 16.dp else 14.dp),
     ) {
-            itemsIndexed(values, key = { _, value -> value.key }) { index, collection ->
+            itemsIndexed(values, key = { index, value -> "collection-$index-${value.key}" }) { index, collection ->
                 // ⚠⚠⚠ 占位尺寸（宽 + 高）必须打在 `AnimatedVisibility` **外面这一层**（空的 `Box`），
             //   不能只挂在 `CollectionCard` 内容上：exit 结束、内容 dispose 后，挂在**内容**上的
             //   尺寸会跟着消失 ⇒ 该 item 宽/高塌成 0 ⇒ 后面卡片左移、anchor 跳变、下方 section
@@ -2230,7 +2230,7 @@ private fun ThreeLineSongCarousel(values: List<DiscoveryTrack>, onSelect: (Disco
         contentPadding = PaddingValues(horizontal = 20.dp),
         horizontalArrangement = Arrangement.spacedBy(18.dp),
     ) {
-        items(values.chunked(3), key = { group -> group.joinToString("-") { it.key } }) { group ->
+        itemsIndexed(values.chunked(3), key = { index, group -> "collection-group-$index-" + group.joinToString("-") { it.key } }) { _, group ->
             Column(
                 modifier = Modifier.width(if (window.supportsTwoPane) 390.dp else 320.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -2278,7 +2278,7 @@ private fun CollectionGrid(
                 }
             }
         }
-        items(values.drop(1), key = DiscoveryCollection::key) { collection ->
+        itemsIndexed(values.drop(1), key = { index, collection -> "collection-rest-$index-${collection.key}" }) { _, collection ->
             // ⚠ 同 `CollectionRow`：占位高度打在 `AnimatedVisibility` 外面的 `Box` 上，
             //   exit dispose 后该 item 仍占 254dp，下方 section 不再上跳（详见 `CollectionRow` 注释）。
                 Box(Modifier.animateItem().fillMaxWidth().height(254.dp)) {

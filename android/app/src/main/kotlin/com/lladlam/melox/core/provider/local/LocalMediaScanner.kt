@@ -45,6 +45,9 @@ class LocalMediaScanner(
     }
 
     suspend fun scanAll(): List<LocalTrackRecord> = withContext(Dispatchers.IO) {
+        // 扫描开始前已知的记录集合：扫描期间新导入的记录不在结果里时
+        // 不能被整表替换删掉；已知且文件已消失的照常移除。
+        val knownKeysAtScanStart = repository.tracks().mapTo(HashSet()) { it.fileKey }
         val records = coroutineScope {
             val mediaStore = async(Dispatchers.IO) { scanMediaStore() }
             val trees = repository.scanRoots().map { root ->
@@ -65,7 +68,11 @@ class LocalMediaScanner(
                 }.getOrDefault(false)
         }
         val merged = (downloaded + records).distinctBy(LocalTrackRecord::fileKey)
-        repository.replaceTracks(merged)
+        repository.replaceTracks(
+            merged,
+            mergeWithExisting = true,
+            knownKeysAtScanStart = knownKeysAtScanStart,
+        )
         extractMissingArtwork(merged)
         merged
     }

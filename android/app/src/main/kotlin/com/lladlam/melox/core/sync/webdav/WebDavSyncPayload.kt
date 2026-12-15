@@ -513,25 +513,43 @@ internal object WebDavSyncPayload {
                 )
             }
         }
-        if (!WebDavLyraCodec.looksLikeLyraJson(content)) return null
+        if (!WebDavLyraCodec.looksLikeLyraJson(content)) {
+            // 空文件 / HTML 登录页 / 任意非 JSON 内容：无法确认是旧格式，
+            // 绝不能按空远端覆盖，必须中止同步让用户处理。
+            throw IOException("远端备份内容无法识别（不是 Lyra 同步数据），已中止同步以免覆盖远端")
+        }
         val root = runCatching { JSONObject(String(content, Charsets.UTF_8)) }.getOrNull()
             ?: throw IOException("远端备份不是有效的 JSON 文本")
-        if (root.has("app")) return null // MeloX 旧私有格式 → 迁移
-        if (!root.has("playlists")) return null
+        // 只有能正向确认的 MeloX 旧私有格式（顶层 "app":"lyra"）才走迁移；
+        // 任意带 app 字段的未知 JSON 不算。
+        if (root.optString("app").equals("lyra", ignoreCase = true)) return null
+        if (!root.has("playlists")) {
+            throw IOException("远端备份缺少 playlists 段，格式无法识别，已中止同步以免覆盖远端")
+        }
         return runCatching { decodeLyra(root) }.getOrElse {
             throw IOException("Lyra JSON 解析失败：${it.message ?: it.javaClass.simpleName}")
         }
     }
 
     private fun decodeLyra(root: JSONObject): LyraSyncData {
+        // 已知段落类型不符时中止同步：静默跳过会让该段远端独有数据
+        // 在回写时被清掉，还报"同步成功"。
+        fun requireArray(owner: JSONObject, name: String): JSONArray? {
+            if (!owner.has(name) || owner.isNull(name)) return null
+            return owner.optJSONArray(name)
+                ?: throw IOException("远端备份的 $name 段格式不正确，已中止同步以免覆盖远端")
+        }
+        fun requireObject(array: JSONArray, index: Int, name: String): JSONObject =
+            array.optJSONObject(index)
+                ?: throw IOException("远端备份的 $name 段含有格式不正确的条目，已中止同步以免覆盖远端")
         val playlists = mutableListOf<LyraPlaylist>()
-        root.optJSONArray("playlists")?.let { array ->
+        requireArray(root, "playlists")?.let { array ->
             for (index in 0 until array.length()) {
-                val value = array.optJSONObject(index) ?: continue
+                val value = requireObject(array, index, "playlists")
                 val songs = mutableListOf<LyraSong>()
-                value.optJSONArray("songs")?.let { songArray ->
+                requireArray(value, "songs")?.let { songArray ->
                     for (i in 0 until songArray.length()) {
-                        songArray.optJSONObject(i)?.let { songs += LyraSong(it) }
+                        songs += LyraSong(requireObject(songArray, i, "songs"))
                     }
                 }
                 playlists += LyraPlaylist(
@@ -546,9 +564,9 @@ internal object WebDavSyncPayload {
             }
         }
         val favoritePlaylists = mutableListOf<LyraFavoritePlaylist>()
-        root.optJSONArray("favoritePlaylists")?.let { array ->
+        requireArray(root, "favoritePlaylists")?.let { array ->
             for (index in 0 until array.length()) {
-                val value = array.optJSONObject(index) ?: continue
+                val value = requireObject(array, index, "favoritePlaylists")
                 favoritePlaylists += LyraFavoritePlaylist(
                     id = value.optLong("id", 0L),
                     name = value.optJsonString("name").orEmpty(),
@@ -562,10 +580,11 @@ internal object WebDavSyncPayload {
             }
         }
         val recentPlays = mutableListOf<LyraRecentPlay>()
-        root.optJSONArray("recentPlays")?.let { array ->
+        requireArray(root, "recentPlays")?.let { array ->
             for (index in 0 until array.length()) {
-                val value = array.optJSONObject(index) ?: continue
-                val song = value.optJSONObject("song") ?: continue
+                val value = requireObject(array, index, "recentPlays")
+                val song = value.optJSONObject("song")
+                    ?: throw IOException("远端备份的 recentPlays 段含有缺少 song 的条目，已中止同步以免覆盖远端")
                 recentPlays += LyraRecentPlay(
                     song = LyraSong(song),
                     playedAt = value.optLong("playedAt", 0L),
@@ -575,10 +594,10 @@ internal object WebDavSyncPayload {
             }
         }
         fun decodeTombstones(name: String): Map<String, LyraTombstone> {
-            val array = root.optJSONArray(name) ?: return emptyMap()
+            val array = requireArray(root, name) ?: return emptyMap()
             val result = LinkedHashMap<String, LyraTombstone>()
             for (index in 0 until array.length()) {
-                val value = array.optJSONObject(index) ?: continue
+                val value = requireObject(array, index, name)
                 val songId = value.optLong("songId", 0L)
                 // album 位 = Lyra identity 渠道 hint，与歌曲 stableKey 的 channel
                 // 用同一套规范化（"youtubeMusic" -> "youtube_music" 等）。
@@ -586,15 +605,17 @@ internal object WebDavSyncPayload {
                 if (songId == 0L) continue
                 val deletedAt = value.optLong("deletedAt", 0L)
                 val deviceId = value.optJsonString("deviceId").orEmpty()
-                result["${songIdOf(album, songId.toString())}|$album|"] =
+                // songId 已是身份哈希，key 直接用 "$songId|$album|"，
+                // 与 LyraTombstone.stableKey 一致，不能二次哈希。
+                result["$songId|$album|"] =
                     LyraTombstone(songId, album, deletedAt, deviceId)
             }
             return result
         }
         val playbackStats = mutableListOf<LyraTrackStat>()
-        root.optJSONArray("playbackStats")?.let { array ->
+        requireArray(root, "playbackStats")?.let { array ->
             for (index in 0 until array.length()) {
-                val value = array.optJSONObject(index) ?: continue
+                val value = requireObject(array, index, "playbackStats")
                 val key = value.optJsonString("identityKey") ?: continue
                 playbackStats += LyraTrackStat(
                     identityKey = key,
@@ -609,9 +630,9 @@ internal object WebDavSyncPayload {
             }
         }
         val buckets = mutableListOf<LyraStatBucket>()
-        root.optJSONArray("playbackStatBuckets")?.let { array ->
+        requireArray(root, "playbackStatBuckets")?.let { array ->
             for (index in 0 until array.length()) {
-                val value = array.optJSONObject(index) ?: continue
+                val value = requireObject(array, index, "playbackStatBuckets")
                 val key = value.optJsonString("identityKey") ?: continue
                 buckets += LyraStatBucket(
                     dayStartAt = value.optLong("dayStartAt", 0L),
@@ -646,7 +667,6 @@ internal object WebDavSyncPayload {
         )
     }
 
-    private fun songIdOf(channel: String, audioId: String): Long = WebDavLyraCodec.songIdOf(channel, audioId)
 
     /** favoritePlaylists 里的"艺人"条目：Lyra 各源 *Artist + MeloX 手动添加。 */
     private fun LyraFavoritePlaylist.isArtistEntry(): Boolean =

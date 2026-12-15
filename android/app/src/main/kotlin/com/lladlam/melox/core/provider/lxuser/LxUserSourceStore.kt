@@ -59,7 +59,10 @@ object LxUserSourceStore {
 
     fun script(context: Context, id: String): String? =
         File(File(context.applicationContext.filesDir, "lx-user-sources"), "$id.js")
-            .takeIf(File::isFile)?.readText(Charsets.UTF_8)
+            // Size-check before reading: a tampered/oversized file on disk
+            // must not be loaded whole into memory.
+            .takeIf { it.isFile && it.length() <= MaxScriptBytes }
+            ?.readText(Charsets.UTF_8)
 
     fun remove(context: Context, id: String) {
         val app = context.applicationContext

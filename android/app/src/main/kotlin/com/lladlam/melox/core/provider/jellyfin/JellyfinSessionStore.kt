@@ -31,7 +31,9 @@ object JellyfinSessionStore {
                 userId = json.optString("userId"),
                 serverId = json.optString("serverId"),
                 userName = json.optString("userName"),
-                trustUserServer = json.optBoolean("trustUserServer", json.optString("serverUrl").startsWith("http://", true)),
+                // Legacy sessions without the flag never opted in: an http://
+                // URL alone must not silently grant trust-all/plaintext.
+                trustUserServer = json.optBoolean("trustUserServer", false),
             )
         }.getOrDefault(JellyfinSession())
     }

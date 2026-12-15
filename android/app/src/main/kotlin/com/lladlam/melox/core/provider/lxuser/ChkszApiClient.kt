@@ -121,7 +121,13 @@ class ChkszApiClient(
             .build()
         return httpClient.newCall(request).execute().use { response ->
             if (!response.isSuccessful) return@use null
+            // The endpoint is user-configured, but the returned media URL is
+            // server-supplied: it must be a public internet address, not a
+            // loopback/private/link-local SSRF target. Runs on resolver IO
+            // threads, so the DNS check here is safe.
+            val guard = com.lladlam.melox.core.network.SsrfGuard
             runCatching { findUrl(JSONObject(response.body.string())) }.getOrNull()
+                ?.takeIf { guard.isAllowedResolvingUrl(it, com.lladlam.melox.core.network.SsrfGuard.Policy.PublicOnly) }
         }
     }
 
