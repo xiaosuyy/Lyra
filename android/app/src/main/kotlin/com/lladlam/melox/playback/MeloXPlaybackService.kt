@@ -620,6 +620,29 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
             // deck if the outgoing deck reaches its boundary a few milliseconds
             // before the monitor promotes the already-playing incoming deck.
             if (mixStartedAt == 0L && hasPreparedMix()) cancelPreparedMix()
+            // 单曲循环 + 手动块：「添加到下一首」必须压过重复，否则手动项
+            // 永远排在当前曲后面等不到（观感 = 失效）。重复边界一到就跳到
+            // 手动块首项；手动项播完后单曲循环照常作用于它。手动 next 的
+            // 同口径处理在 onPlayerCommandRequest / seekToNextManual。
+            if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT) {
+                val act = player
+                if (act != null && act.playWhenReady &&
+                    act.repeatMode == Player.REPEAT_MODE_ONE &&
+                    act.mediaItemCount > 1
+                ) {
+                    PlaybackCommands.prioritizeManualQueue(act)
+                    val manualIndex = act.currentMediaItemIndex + 1
+                    if (manualIndex < act.mediaItemCount &&
+                        act.getMediaItemAt(manualIndex).mediaMetadata.extras
+                            ?.getString(PlaybackCommands.QUEUE_ORIGIN_KEY) ==
+                        PlaybackCommands.QUEUE_ORIGIN_MANUAL
+                    ) {
+                        act.seekToDefaultPosition(manualIndex)
+                        if (act.playbackState == Player.STATE_IDLE) act.prepare()
+                        if (act.playWhenReady) act.play()
+                    }
+                }
+            }
             // 切歌 ⇒ 当前索引变了，立即持久化索引（断点续播依赖它）。
             requestQueuePersist(force = true)
         }
@@ -851,6 +874,12 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
             if (playerCommand == Player.COMMAND_SEEK_TO_NEXT ||
                 playerCommand == Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM
             ) {
+                // 手动块先归位再切：智能队列/重排可能刚把手动项压到链后，
+                // 维护 tick 的归位还没跑到时点下一首，播的就不是手动项。
+                // UI next() 已同口径；通知/系统面板走这里补齐。
+                if (mixStartedAt == 0L) {
+                    player?.let { PlaybackCommands.prioritizeManualQueue(it) }
+                }
                 if (session.player.repeatMode == Player.REPEAT_MODE_ONE &&
                     session.player.mediaItemCount > 1
                 ) {
@@ -1010,13 +1039,24 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
             }
         }
         val items = List(active.mediaItemCount) { active.getMediaItemAt(it) }
+        // 目标换人（典型：预备窗口内「添加到下一首」把手动项顶到队首）时，
+        // preparedIncomingSeekMs 与 analyzedMixPlan 都是**旧目标**的
+        // 跳过前奏偏移/混音计划，套到新目标上会让手动项从半首开始播。
+        // 目标没变（智能队列搬移/手动块归位）则保留已缓冲的 seek。
+        val targetChanged = items[nextIndex].mediaId != preparedMixTargetId
+        val seekMs = if (targetChanged) 0L else preparedIncomingSeekMs.coerceAtLeast(0L)
         runCatching {
-            incoming.setMediaItems(
-                items, nextIndex, preparedIncomingSeekMs.coerceAtLeast(0L),
-            )
+            incoming.setMediaItems(items, nextIndex, seekMs)
             incoming.volume = 0f
             incoming.prepare()
             preparedMixTargetId = items[nextIndex].mediaId
+            if (targetChanged) {
+                preparedIncomingSeekMs = -1L
+                analyzedMixPlan = null
+                mixAnalysisJob?.cancel()
+                mixAnalysisJob = null
+                mixAnalysisSourceId = null
+            }
             Log.i(TAG, "AutoMix prepared deck mirrored queue edit: target=$preparedMixTargetId")
         }.onFailure {
             Log.w(TAG, "AutoMix prepared-deck mirror failed; cancelling mix", it)
@@ -1878,6 +1918,8 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
                 val nowRealtimeMs = android.os.SystemClock.elapsedRealtime()
                 if (nowRealtimeMs - lastSkipRealtimeMs < 300L) return@let
                 lastSkipRealtimeMs = nowRealtimeMs
+                // 与 UI next() 同口径：手动块先归位，下一首才是手动项。
+                if (mixStartedAt == 0L) PlaybackCommands.prioritizeManualQueue(player)
                 if (player.repeatMode == Player.REPEAT_MODE_ONE && player.mediaItemCount > 1) {
                     player.seekToDefaultPosition(
                         if (player.currentMediaItemIndex + 1 < player.mediaItemCount) {
@@ -2214,31 +2256,59 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
         // （按 mediaItemCount 建）看着就是空的。
         // 断点续排：`tailMediaId()` 是消费顺序的最后一首，从它的当前位置继续延伸；
         // 若用户手动跳到链之后，就丢弃旧链尾，从当前播放项重新起链。
+        //
+        // ★ 手动块（「添加到下一首」）是硬边界：链匹配只能插到手动块**之后**。
+        // 旧实现 insertAt = chainStart+1，chainStart 停在当前曲时整条已分析链
+        // 会逐首插到手动项前面，把它顶到链尾——用户看到的就是「下一首失效」。
+        // modeMonitor 每 100 ms 调一次本函数，而把手动块拉回队首的
+        // prioritizeManualQueue 只在 1 s 维护 tick 跑，手动项大半时间被压在
+        // 链后；AutoMix 预备 deck 镜像到的也可能是被压后的顺序。
+        PlaybackCommands.prioritizeManualQueue(active)
         val current = active.currentMediaItemIndex.coerceIn(0, active.mediaItemCount - 1)
-        val tailId = MeloXSmartQueueBuilder.tailMediaId()
-        val tailPosition = tailId?.let { id ->
-            (0 until active.mediaItemCount).indexOfFirst { active.getMediaItemAt(it).mediaId == id }
-        }?.takeIf { it >= 0 } ?: current
+        var manualEnd = current
+        while (manualEnd + 1 < active.mediaItemCount &&
+            active.getMediaItemAt(manualEnd + 1).mediaMetadata.extras
+                ?.getString(PlaybackCommands.QUEUE_ORIGIN_KEY) ==
+            PlaybackCommands.QUEUE_ORIGIN_MANUAL
+        ) {
+            manualEnd += 1
+        }
+        // 链尾按 entry key 定位，不按 mediaId 首个出现：同一首歌在历史里
+        // 出现过时 indexOfFirst 会指到历史位置，chainStart 退回当前曲，
+        // 于是每 tick 都把链重新插到手动块前面（与上面的顶压叠加）。
+        val tailKey = MeloXSmartQueueBuilder.tailEntryKey()
+        val tailPosition = tailKey?.let { key ->
+            (current until active.mediaItemCount).firstOrNull { index ->
+                MeloXSmartQueueBuilder.keyOf(active.getMediaItemAt(index)) == key
+            }
+        } ?: current
         val chainStart = tailPosition.coerceAtLeast(current)
         var sourceId = active.getMediaItemAt(chainStart).mediaId
-        var insertAt = chainStart + 1
+        var insertAt = maxOf(chainStart, manualEnd) + 1
 
         while (insertAt <= active.mediaItemCount - 1) {
             val match = MeloXSmartQueueBuilder.bestAnalyzedMatch(expectedGeneration, sourceId) ?: break
             val consumed = MeloXSmartQueueBuilder.consume(expectedGeneration, match.item.mediaId) ?: break
-            // 当前播放项在 begin() 时就已计入 consumedIds，候选里不会出现 ⇒ from != current。
-            val from = (0 until active.mediaItemCount).indexOfFirst {
-                active.getMediaItemAt(it).mediaId == consumed.mediaId
-            }
-            if (from < 0 || from == insertAt) break
-            active.moveMediaItem(from, insertAt)
+            // 消费项按 entry key 在 insertAt 之后定位：按 mediaId 全队首个
+            // 出现会把历史/当前同名 occurrence 搬进未来（队列错乱、当前
+            // 索引漂移），手动复制当前曲时必中。
+            val consumedKey = MeloXSmartQueueBuilder.keyOf(consumed)
+            val from = (insertAt until active.mediaItemCount).firstOrNull { index ->
+                MeloXSmartQueueBuilder.keyOf(active.getMediaItemAt(index)) == consumedKey
+            } ?: (insertAt until active.mediaItemCount).firstOrNull { index ->
+                active.getMediaItemAt(index).mediaId == consumed.mediaId
+            } ?: -1
+            if (from < 0) break
+            if (from != insertAt) active.moveMediaItem(from, insertAt)
             // 混音目标 deck 是 prepareIncoming 整份拷贝的，镜像同一次搬移，交接后顺序一致。
             val incoming = incomingPlayer
             if (preparedMixSourceId != null && incoming != null) {
                 runCatching {
-                    val at = (0 until incoming.mediaItemCount).indexOfFirst {
-                        incoming.getMediaItemAt(it).mediaId == consumed.mediaId
-                    }
+                    val at = (insertAt until incoming.mediaItemCount).firstOrNull { index ->
+                        MeloXSmartQueueBuilder.keyOf(incoming.getMediaItemAt(index)) == consumedKey
+                    } ?: (insertAt until incoming.mediaItemCount).firstOrNull { index ->
+                        incoming.getMediaItemAt(index).mediaId == consumed.mediaId
+                    } ?: -1
                     if (at >= 0 && insertAt <= incoming.mediaItemCount - 1 && at != insertAt) {
                         incoming.moveMediaItem(at, insertAt)
                     }
@@ -3121,6 +3191,16 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
             }
             Log.d(TAG, "AutoMix prepared source mismatch: prepared=$preparedMixSourceId, current=$sourceId")
             if (mixStartedAt > 0L) completeAutoMix(active, incoming) else cancelPreparedMix()
+            return
+        }
+        // 队列编辑的镜像是 350 ms 合并延迟的（mirrorQueueIntoPreparedDeck）。
+        // 若淡入在这 350 ms 内开始，镜像 runnable 因 mixStartedAt>0 被跳过，
+        // 交接后 incoming deck 里没有刚插入的手动项、旧 deck 又被清空——
+        // 「添加到下一首」在歌尾附近点必丢。淡入前发现签名不一致就同步
+        // 镜像并等下一 tick（新目标重新缓冲；来不及就自然切到手动项）。
+        if (mixStartedAt == 0L && queueSignature(active) != queueSignature(incoming)) {
+            handler.removeCallbacks(mirrorPreparedDeckRunnable)
+            mirrorQueueIntoPreparedDeckNow(active)
             return
         }
         val candidate = when (settings.mode) {

@@ -618,7 +618,7 @@ fun MeloXSongActionsOverlay(
                                         // 播放页内（playbackState != null）此前只关面板、不入队，
                                         // 是死点击；与下方「加入队列」同口径走 addCurrentToQueue
                                         // （手动队列块 FIFO 插入，playNext/addToQueue 本就是同一实现）。
-                                        if (playbackState != null) playbackState.addCurrentToQueue()
+                                        if (playbackState != null) playbackState.addCurrentToQueue(playNext = true)
                                         else PlaybackCommands.playNext(context, song)
                                         onDismiss()
                                     },

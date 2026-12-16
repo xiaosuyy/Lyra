@@ -135,17 +135,27 @@ object PlaybackCommands {
         if (selectedProviderTrack != null) {
             val providerTracks = songs.mapNotNull(SearchSong::providerTrack)
             if (providerTracks.isEmpty()) {
+                // Generation was already bumped above: mark it dispatched
+                // or every later withController queue edit (play-next)
+                // waits out the pending guard on a queue that never lands.
+                markPlayQueueDispatched(generation)
                 MeloXPlaybackNotice.show(appContext, MeloXPlaybackNotice.EMPTY_QUEUE)
                 return
             }
-            ProviderPlaybackCommands.playQueue(
-                context = context,
-                tracks = providerTracks,
-                selectedTrackId = selectedProviderTrack.id,
-                startPositionMs = startPositionMs,
-                onFailure = onFailure,
-                generation = generation,
-            )
+            runCatching {
+                ProviderPlaybackCommands.playQueue(
+                    context = context,
+                    tracks = providerTracks,
+                    selectedTrackId = selectedProviderTrack.id,
+                    startPositionMs = startPositionMs,
+                    onFailure = onFailure,
+                    generation = generation,
+                )
+            }.onFailure { error ->
+                markPlayQueueDispatched(generation)
+                Log.e(TAG, "Provider queue dispatch failed", error)
+                onFailure?.invoke(error)
+            }
             return
         }
 
@@ -166,17 +176,27 @@ object PlaybackCommands {
                     ).randomPlaylistIds(playlistId, seedSongId)
                 }.getOrNull()
                 if (!isCurrentPlayQueueGeneration(generation)) return@launch
-                dispatchNeteaseQueue(
-                    context = context,
-                    songs = songs,
-                    selectedSongId = selectedSongId,
-                    startPositionMs = startPositionMs,
-                    heartMode = heartMode,
-                    onFailure = onFailure,
-                    playlistId = playlistId,
-                    serverOrder = serverOrder,
-                    generation = generation,
-                )
+                // A synchronous throw here (token/controller build) must
+                // not strand the generation as pending forever: later
+                // play-next edits would wait out the guard, then land on
+                // the old timeline and be overwritten by the next queue.
+                runCatching {
+                    dispatchNeteaseQueue(
+                        context = context,
+                        songs = songs,
+                        selectedSongId = selectedSongId,
+                        startPositionMs = startPositionMs,
+                        heartMode = heartMode,
+                        onFailure = onFailure,
+                        playlistId = playlistId,
+                        serverOrder = serverOrder,
+                        generation = generation,
+                    )
+                }.onFailure { error ->
+                    markPlayQueueDispatched(generation)
+                    Log.e(TAG, "Cloud-shuffle queue dispatch failed", error)
+                    onFailure?.invoke(error)
+                }
             }
             return
         }
@@ -385,7 +405,14 @@ object PlaybackCommands {
         // a queue edit must not land on the old timeline and then be
         // overwritten (or, for insert-on-empty, replace the pending queue
         // with a single song). Wait for dispatch, then edit the new queue.
-        if (isPlayQueuePending() && attempt < 30) {
+        // The cap must outlast the slowest dispatch: cloud shuffle does a
+        // weapi POST plus an eapi fallback (20 s call timeout each), so
+        // the old 30×100 ms cap gave up mid-fetch and the play-next edit
+        // landed on the old timeline, then setMediaItems erased it —
+        // 「添加到下一首失效」. 600×100 ms = 60 s; dispatch paths now
+        // always mark their generation, so this is only a stuck-queue
+        // safety net, not the normal path.
+        if (isPlayQueuePending() && attempt < 600) {
             mainHandler.postDelayed({ withController(context, attempt + 1, block) }, 100L)
             return
         }
@@ -423,16 +450,18 @@ object PlaybackCommands {
         )
     }
 
-    fun addToQueue(context: Context, song: SearchSong) = insertManual(context, song)
+    fun addToQueue(context: Context, song: SearchSong) =
+        insertManual(context, song, notice = "已加入队列")
 
     /**
      * "Play next" appends to the manual next-block (FIFO): the first
      * song queued this way plays first, later ones follow in request
      * order, ahead of the base queue.
      */
-    fun playNext(context: Context, song: SearchSong) = insertManual(context, song)
+    fun playNext(context: Context, song: SearchSong) =
+        insertManual(context, song, notice = "已添加到下一首")
 
-    private fun insertManual(context: Context, song: SearchSong) {
+    private fun insertManual(context: Context, song: SearchSong, notice: String) {
         val appContext = context.applicationContext
         val quality = com.lladlam.melox.core.audio.MeloXNetworkQualityPolicy
             .effectiveQuality(appContext)
@@ -477,6 +506,10 @@ object PlaybackCommands {
                 )
             }
             controller.addMediaItem(insertion, item)
+            // Zero feedback made a successful insert indistinguishable
+            // from a dead click (the menu just closes); confirm it.
+            // Notice is throttled, so rapid multi-adds don't spam.
+            MeloXPlaybackNotice.show(appContext, notice)
         }
     }
 

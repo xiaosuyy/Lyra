@@ -1143,7 +1143,7 @@ class MeloXPlaybackUiState internal constructor(private val appContext: Context)
         refresh(rebuildQueue = true)
     }
 
-    fun addCurrentToQueue() {
+    fun addCurrentToQueue(playNext: Boolean = false) {
     val player = controller ?: return
     val item = player.currentMediaItem ?: return
     val extras = (item.mediaMetadata.extras ?: android.os.Bundle()).let { android.os.Bundle(it) }.apply {
@@ -1162,6 +1162,12 @@ class MeloXPlaybackUiState internal constructor(private val appContext: Context)
     val insertion = (current + 1 + manualCount).coerceIn(0, player.mediaItemCount)
     player.addMediaItem(insertion, copied)
     refresh(rebuildQueue = true)
+    // Same confirmation as PlaybackCommands.insertManual: a silent
+    // insert reads as a dead click when the ⋯ sheet just closes.
+    MeloXPlaybackNotice.show(
+        appContext,
+        if (playNext) "已添加到下一首" else "已加入队列",
+    )
 }
 
 // 冷启动队列恢复已收归 Service 侧 `MeloXPlaybackQueueStore` + `restorePersistedQueue`。

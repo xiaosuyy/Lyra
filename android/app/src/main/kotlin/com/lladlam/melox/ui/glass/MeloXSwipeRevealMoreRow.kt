@@ -48,8 +48,8 @@ import kotlin.math.roundToInt
 
 /**
  * 左滑露出「更多」的行容器（对齐 Lyra 的 SwipeRevealMoreRow）：
- * 行尾常驻可见的「更多」按钮（手势图谱：⋮ 不藏在左滑后面），左滑时整行
- * 左移、前导列（编号/封面）淡出，右侧滑入统一的圆形更多按钮；两者点开
+ * 左滑时整行左移、前导列（编号/封面）淡出，右侧滑入统一的圆形
+ * 更多按钮（行上不再常驻显示更多，避免与左滑露出的重复）；点开
  * 同一个 [moreMenu]。松手按 45% 阈值吸附/回弹，同一时刻仅一行展开。
  * 长按开同一菜单由调用方把 rowModifier 的 clickable 换成
  * combinedClickable(onLongClick = onMoreClick) 实现。
@@ -69,7 +69,7 @@ fun MeloXSwipeRevealMoreRow(
     leading: (@Composable () -> Unit)? = null,
     moreMenu: (@Composable () -> Unit)? = null,
     /** Always-visible trailing more button; opt out only for non-action rows. */
-    showMoreButton: Boolean = true,
+    showMoreButton: Boolean = false,
     content: @Composable RowScope.() -> Unit,
 ) {
     val density = LocalDensity.current
