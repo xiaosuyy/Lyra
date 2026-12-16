@@ -1,7 +1,7 @@
 [versions]
-kotlin = "2.3.21"
-ktor = "3.5.2"
-serialization = "1.11.0"
+kotlin = "2.5.0"
+ktor = "3.6.2"
+serialization = "1.13.0"
 newpipe = "v0.26.4"
 
 [libraries]
