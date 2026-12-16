@@ -215,7 +215,7 @@ PlaybackResolutionNotice.clear()
 }
 
 @Test
-fun lowConfidenceMatchIsNotPlayed() {
+fun lowConfidenceMatchPlaysAsLastResort() {
 val chain = PlaybackFallbackChain(
 crossProvider = null,
 thirdParty = ThirdPartyPlaybackResolver(
@@ -236,7 +236,10 @@ validatePlaybackUrl = false,
 val outcome = chain.resolveOutcome(
 track(MusicSource.Netease), AudioQualityTier.High, membershipFailure = true,
 )
-assertNull(outcome.resolution)
+// Revert-to-working (1.0.3): unverified full match plays as the
+// last resort, labelled matchVerified=false.
+assertEquals("https://third.example/unverified", outcome.resolution?.url)
+assertEquals(false, outcome.resolution?.matchVerified)
 }
 
 @Test

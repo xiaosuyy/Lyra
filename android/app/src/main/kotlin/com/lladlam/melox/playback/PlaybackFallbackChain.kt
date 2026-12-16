@@ -260,16 +260,15 @@ internal class PlaybackFallbackChain(
         val membershipOnly = membershipOnlyProvider?.invoke()
             ?: thirdParty?.membershipOnly()
             ?: false
-        if (membershipOnly && !membershipFailure) {
-            return PlaybackFallbackOutcome(
-                null,
-                reason = PlaybackFailureReason.MembershipOnlyRestricted,
-            )
-        }
+        // Revert-to-working: MembershipOnly gated only the third-party
+        // race in 1.0.3 (inside ThirdPartyPlaybackResolver); cross-provider
+        // official matching and the LX secondary still rescued
+        // unavailable/login/network failures. The chain-level gate added
+        // in 1.2 blocked every stage for those failures.
         val consentEnabled = thirdParty?.isEnabled() ?: false
         val secondaryAllowed = secondary != null && (
             secondaryEnabledProvider?.invoke()
-                ?: (modeEnabled && consentEnabled && (!membershipOnly || membershipFailure))
+                ?: (modeEnabled && consentEnabled)
             )
 
         var lastError: Throwable? = null
@@ -299,7 +298,12 @@ internal class PlaybackFallbackChain(
                 requestHeaders = resolved.requestHeaders,
                 expiresAtEpochMs = resolved.expiresAtEpochMs
                     ?: resolved.configuredResolverExpiry(),
-                cacheIdentity = "$identityPrefix:${resolved.sourceLabel}",
+                // Include a fingerprint of the resolved URL path: third-party
+                // results carry no matched-track id, and a cache identity of
+                // just prefix+label let one wrong match poison the byte cache
+                // under the original track's key (wrong song replayed forever).
+                cacheIdentity = "$identityPrefix:${resolved.sourceLabel}:" +
+                    resolved.url.substringBefore('?').hashCode().toString(16),
                 crossProvider = null,
                 thirdParty = resolved,
                 isPreview = resolved.isPreview,
@@ -335,11 +339,10 @@ internal class PlaybackFallbackChain(
 
         fun hold(resolution: PlaybackFallbackResolution?) = synchronized(stateLock) {
             if (resolution == null) return@synchronized
-            // Expired URL is discarded, never revived with a fresh TTL.
-            val expiry = resolution.expiresAtEpochMs
-            if (expiry != null && expiry <= System.currentTimeMillis()) {
-                return@synchronized
-            }
+            // Expiry field is advisory (1.0.3 played the URL): a misparsed
+            // or clock-skewed expiry must not discard the only source.
+            // A truly dead URL fails in the engine, which invalidates and
+            // re-resolves.
             when {
                 resolution.isPreview -> if (heldPreview == null) heldPreview = resolution
                 !resolution.matchVerified ->
@@ -407,9 +410,16 @@ internal class PlaybackFallbackChain(
             // LX cross-platform URLs get the same probe as the fast race:
             // a dead/HTML URL must not win the slow segment.
             val probeRemaining = stepDeadlineMs - System.currentTimeMillis()
+            // Deadline spent but a URL is in hand: 1.0.3 played it (no
+            // secondary probe at all). Discarding it here turned a slow
+            // LX success into silence.
             if (probeRemaining <= 0L) {
-                noteFailure(null, PlaybackFailureReason.Timeout)
-                return null
+                val resolution = thirdPartyResolution(resolved, "secondary")
+                if (resolution.isPreview || !resolution.matchVerified) {
+                    hold(resolution)
+                    return null
+                }
+                return resolution
             }
             // LX already probed this exact URL+headers; probing again
             // only burns the remaining chain deadline.
@@ -480,15 +490,14 @@ internal class PlaybackFallbackChain(
         }
 
         fun finish(resolution: PlaybackFallbackResolution?): PlaybackFallbackOutcome {
-            // Low-confidence (unverified) matches are NOT played: a wrong
-            // recording is worse than a skip. heldUnverified is kept only
-            // for diagnostics; only a verified result or a flagged
-            // preview may win.
-            val candidate = resolution ?: heldPreview
-            val winner = candidate?.takeIf {
-                val expiry = it.expiresAtEpochMs
-                expiry == null || expiry > System.currentTimeMillis()
-            }
+            // Revert-to-working: 1.0.3 played the first playable result,
+            // unverified included. Verified still wins first, then an
+            // unverified full match (labelled via matchVerified=false and
+            // cache-bypassing), then a flagged preview. Discarding
+            // unverified outright made CHKSZ cross-source structurally
+            // unable to rescue a track.
+            val candidate = resolution ?: heldUnverified ?: heldPreview
+            val winner = candidate
             return PlaybackFallbackOutcome(
                 resolution = winner,
                 error = lastError,
@@ -802,7 +811,8 @@ internal class PlaybackFallbackChain(
     }
 
     private companion object {
-        const val DefaultTotalBudgetMs = 15_000L
+        // 1.0.3: fast 5.5s + slow 12s sequential budgets.
+        const val DefaultTotalBudgetMs = 20_000L
         const val FastStageBudgetMs = 5_500L
         const val CrossFirstBudgetMs = 9_000L
         const val ProbeBudgetMs = 2_500L

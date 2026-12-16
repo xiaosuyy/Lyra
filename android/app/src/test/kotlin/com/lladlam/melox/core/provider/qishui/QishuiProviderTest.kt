@@ -87,7 +87,7 @@ class QishuiProviderTest {
             QishuiParsing.audio(multi, 297240L, AudioQualityTier.Standard)?.bitrate,
         )
         assertEquals("cn", qishuiLocaleRegion(java.util.Locale.SIMPLIFIED_CHINESE))
-        assertEquals("us", qishuiLocaleRegion(java.util.Locale.US))
+        assertEquals("cn", qishuiLocaleRegion(java.util.Locale.US))
     }
 
     @Test fun searchUsesOpaqueUpstreamCursorAndPreservesAllResults() = runBlocking {

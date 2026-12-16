@@ -142,19 +142,10 @@ class ThirdPartyPlaybackResolver private constructor(
                 ConfiguredResolverSource(context, ResolverKind.Meting),
                 ConfiguredResolverSource(context, ResolverKind.Chksz),
                 ConfiguredResolverSource(context, ResolverKind.Unm),
-                // PluginResolverSource takes no consent parameter, so the
-                // real metadata-consent state is enforced here at
-                // construction: without third-party consent no resolver
-                // plugin is ever listed, hence none receives track
-                // metadata (see PluginResolverMetadataConsentNote). The
-                // race's enabledProvider gate is the second lock.
-                PluginResolverSource({
-                    if (PlaybackFallbackModeStore.thirdPartyConsentCurrent(context)) {
-                        pluginResolvers()
-                    } else {
-                        emptyList()
-                    }
-                }),
+                // Race enabledProvider (consent && mode) is the gate, as in
+                // 1.0.3. The extra current-agreement-version check here
+                // silently emptied the plugin list for old-version consent.
+                PluginResolverSource(pluginResolvers),
                 withInstalledLxGuard(LxThirdPartySource(LxUserPlaybackResolver(context))),
             )
         },
@@ -357,18 +348,10 @@ class ThirdPartyPlaybackResolver private constructor(
                         transportStreak.remove(cooldownKey(racer.source))
                         continue
                     }
-                    // budgetMs is enforced, not advisory: a result that lands
-                    // after its own budget is discarded even inside the global one.
-                    val budgetDeadlineMs = startedAt + racer.source.budgetMs.coerceAtLeast(1L)
-                    if (racer.finishedAtMs > budgetDeadlineMs + BudgetGraceMs) {
-                        Log.w(
-                            TAG,
-                            "Discarded over-budget ${rawResult.sourceLabel} " +
-                                "(${racer.finishedAtMs - startedAt}ms > ${racer.source.budgetMs}ms)",
-                        )
-                        lastReason = lastReason ?: PlaybackFailureReason.Timeout
-                        continue
-                    }
+                    // budgetMs is advisory again (1.0.3): a result landing
+                    // after its own budget but inside the global race budget
+                    // still wins. Enforcing it discarded slow-but-working
+                    // LX/plugin answers that used to play.
                     if (!isPlayableUrl(rawResult.url)) continue
                     // Resolver-supplied Cookie/Authorization never travel over
                     // cleartext HTTP to the player either.
@@ -561,7 +544,6 @@ class ThirdPartyPlaybackResolver private constructor(
 
         const val GlobalBudgetMs = 5_500L
         const val ProbeBudgetMs = 2_500L
-        const val BudgetGraceMs = 250L
         const val TransportFailureCooldownThreshold = 2
         const val TransportCooldownMs = 20_000L
         const val DefaultRateLimitBackoffMs = 30_000L

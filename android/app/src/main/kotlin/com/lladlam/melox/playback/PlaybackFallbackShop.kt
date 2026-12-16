@@ -47,8 +47,9 @@ object PlaybackFallbackShop {
             val thirdPartyResolver = ThirdPartyPlaybackResolver(
                 context = app,
                 enabledProvider = {
-                    // Consent must be under the current agreement version.
-                    PlaybackFallbackModeStore.thirdPartyConsentCurrent(app) &&
+                    // Consent as in 1.0.3; agreement-version check
+                    // silently disabled download fallback.
+                    com.lladlam.melox.core.music.provider.ThirdPartyMusicSourceConsentStore.enabled(app) &&
                         PlaybackFallbackModeStore.enabled(app)
                 },
                 membershipOnlyProvider = { PlaybackFallbackModeStore.membershipOnly(app) },

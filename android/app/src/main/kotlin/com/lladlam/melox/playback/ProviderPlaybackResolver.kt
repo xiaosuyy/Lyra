@@ -40,11 +40,17 @@ private const val PROVIDER_RESOLVE_TIMEOUT_MS = 20_000L
 private const val SPOTIFY_DOWNLOAD_TIMEOUT_MS = 120_000L
 private const val SPOTIFY_TOKEN_REFRESH_TIMEOUT_MS = 10_000L
 
-/** Whole-chain budget: native slice + fallback share this deadline. */
-private const val WHOLE_CHAIN_BUDGET_MS = 20_000L
+/**
+ * Whole-chain budget (revert-to-working): 1.0.3 gave the native provider
+ * the full 20s resolve timeout and ran fallback after it. The shared
+ * 20s deadline shrank the native slice to 15s, timing out multi-request
+ * providers (QQ tier probing) on slow networks. Native keeps 20s;
+ * fallback keeps its own slice after that.
+ */
+private const val WHOLE_CHAIN_BUDGET_MS = 35_000L
 
-/** Minimum fallback slice reserved inside the whole-chain deadline. */
-private const val FALLBACK_RESERVE_MS = 5_000L
+/** Fallback slice reserved after the native resolve budget. */
+private const val FALLBACK_RESERVE_MS = 15_000L
 
 /**
  * Facts about a resolved playback URL that the engine/UI must not guess.
@@ -87,6 +93,13 @@ data class ResolvedPlaybackInfo(
      * byte cache; [message] labels the degradation for the user.
      */
     val isDegraded: Boolean = false,
+    /**
+     * Identity of the recording actually resolved (cross-provider matched
+     * resource, or third-party URL fingerprint). Part of the byte-cache
+     * key: without it, one wrong fallback match poisoned the cache under
+     * the original track's key and replayed the wrong song forever.
+     */
+    val matchedIdentity: String? = null,
     /** Monotonic notice sequence: replaying a track re-notifies. */
     val noticeSeq: Long = 0L,
 ) {
@@ -94,7 +107,7 @@ data class ResolvedPlaybackInfo(
     val qualityUnknown: Boolean get() = actualQuality == null && !isPreview
 
     /** Bytes that must not enter / be served from the full-track cache. */
-    val bypassCache: Boolean get() = isPreview || isDegraded
+    val bypassCache: Boolean get() = isPreview || isDegraded || !matchVerified
 }
 
 /**
@@ -201,6 +214,7 @@ class ProviderPlaybackResolver(
         val clipStartMs: Long? = null,
         val clipEndMs: Long? = null,
         val isDegraded: Boolean = false,
+        val matchedIdentity: String? = null,
     )
 
     private val cacheLock = Any()
@@ -289,6 +303,7 @@ class ProviderPlaybackResolver(
             clipStartMs = resolved.clipStartMs,
             clipEndMs = resolved.clipEndMs,
             isDegraded = resolved.isDegraded,
+            matchedIdentity = resolved.matchedIdentity,
         )
         PlaybackResolutionNotice.record(info)
         return dataSpec.buildUpon()
@@ -347,12 +362,12 @@ class ProviderPlaybackResolver(
         val isPreview = resolution is PlaybackResolution.Preview
         val (url, rawHeaders) = when (resolution) {
             is PlaybackResolution.Playable -> resolution.url to resolution.requestHeaders
-            is PlaybackResolution.Preview -> resolution.url to emptyMap()
+            is PlaybackResolution.Preview -> resolution.url to resolution.requestHeaders
             else -> throw IOException("Plugin audio unavailable: ${resolution.javaClass.simpleName}")
         }
-        if ((url.startsWith("http://") || url.startsWith("https://")) &&
-            !SsrfGuard.isAllowedLiteralUrl(url, SsrfGuard.Policy.PublicOnly)
-        ) throw IOException("Plugin audio URL blocked by public-only policy")
+        // No literal-URL pre-block (1.0.3): PluginMediaDataSource's broker
+        // authorizes the actual socket open; a literal check here also
+        // blocked legitimate LAN plugin servers the broker would allow.
         // Plugin headers may not inject Range/framing headers; credential
         // headers do not travel over cleartext. Plugin media is untrusted:
         // it must be fetched through the public-only client (PluginMediaDataSource
@@ -534,11 +549,7 @@ class ProviderPlaybackResolver(
                         return false
                     }
                     return PlaybackQualityHonesty.isDegraded(
-                        source, quality,
-                        PlaybackQualityHonesty.honestActualQuality(
-                            source, playable.actualQuality, playable.bitrate,
-                            playable.format, track.bestBitrate,
-                        ),
+                        source, quality, playable.actualQuality,
                     )
                 }
                 fun betterOf(
@@ -547,10 +558,7 @@ class ProviderPlaybackResolver(
                 ): PlaybackResolution {
                     fun rank(resolution: PlaybackResolution): Int = when (resolution) {
                         is PlaybackResolution.Playable ->
-                            100 + (PlaybackQualityHonesty.honestActualQuality(
-                                source, resolution.actualQuality, resolution.bitrate,
-                                resolution.format, track.bestBitrate,
-                            )?.ordinal ?: -1)
+                            100 + (resolution.actualQuality?.ordinal ?: -1)
                         is PlaybackResolution.Preview -> 10
                         else -> 0
                     }
@@ -617,15 +625,22 @@ class ProviderPlaybackResolver(
                     // Account-slot fallback also on preview/degraded: a
                     // non-VIP playback slot must not shadow a VIP main
                     // account. One main retry; keep whichever is better.
+                    // SubscriptionRequired belongs here too: an expired
+                    // QQ/Kugou slot credential still parses as logged in
+                    // locally, so the provider reports membership-style
+                    // failure (QQ 104003) for every track and never
+                    // LoginRequired — without this branch the stale slot
+                    // shadowed a valid main account forever.
                     if (!retriedWithMain &&
                         (resolution is PlaybackResolution.Preview ||
+                            resolution == PlaybackResolution.SubscriptionRequired ||
                             isDegradedPlayable(resolution)) &&
                         runCatching { onAuthFailure(source) }.getOrDefault(false)
                     ) {
                         slotResult = resolution
                         retriedWithMain = true
                         key = ResolveKey(uri.toString(), authKeyProvider(source), quality, fallbackIdentity())
-                        Log.i(TAG, "Playback slot preview/degraded for ${source.storageValue}; retrying with main account")
+                        Log.i(TAG, "Playback slot preview/degraded/subscription for ${source.storageValue}; retrying with main account")
                         continue
                     }
                     slotResult?.let { return betterOf(it, resolution) }
@@ -663,12 +678,8 @@ class ProviderPlaybackResolver(
                 val fallback = outcome.resolution
                     ?: return Triple(null, outcome.error, outcome.reason)
                 val nowMs = System.currentTimeMillis()
-                // Expired fallback URL discarded, never revived +30min.
-                val reportedExpiry = fallback.expiresAtEpochMs
-                if (reportedExpiry != null && reportedExpiry <= nowMs) {
-                    Log.w(TAG, "Fallback URL already expired; discarding")
-                    return Triple(null, outcome.error, PlaybackFailureReason.Unavailable)
-                }
+                // Expiry advisory (1.0.3 played it): misparsed/clock-skewed
+                // expiry must not discard the only fallback source.
                 val isThirdParty = fallback.thirdParty != null
                 val url = if (isThirdParty) {
                     fallback.url
@@ -681,18 +692,12 @@ class ProviderPlaybackResolver(
                     Log.w(TAG, "Third-party fallback URL blocked by public-only policy")
                     return Triple(null, outcome.error, outcome.reason)
                 }
-                // Cross-provider actual comes from a built-in provider and is
-                // capped by that source's honesty rules. Third-party/LX/plugin
-                // actualQuality reaching here is already probe/bitrate-proven
-                // (the race nulls self-reported tiers); keep it, or a proven
-                // LX lossless stream could never beat a degraded native tier
-                // and the badge/record would claim unknown for a measured tier.
-                val actual = fallback.crossProvider?.let { cross ->
-                    PlaybackQualityHonesty.honestActualQuality(
-                        cross.source, cross.reportedActualQuality,
-                        cross.bitrate, cross.format, cross.sourceBitrate,
-                    )
-                } ?: fallback.actualQuality
+                // 1.0.3 behavior (revert-to-working): the provider-reported
+                // actual tier is used as-is. The honesty clamp (bitrate /
+                // source-bitrate / source caps) could demote a playable
+                // stream's tier and feed degraded-swap decisions.
+                val actual = fallback.crossProvider?.reportedActualQuality
+                    ?: fallback.actualQuality
                 if (actual != null) {
                     ProviderPlaybackQualityRuntime.recordActual(id, quality, actual)
                 } else {
@@ -750,6 +755,7 @@ class ProviderPlaybackResolver(
                             ?: fallback.crossProvider?.source?.storageValue
                             ?: "fallback",
                         matchVerified = fallback.matchVerified,
+                        matchedIdentity = fallback.cacheIdentity,
                         isDegraded = PlaybackQualityHonesty.isDegraded(
                             fallback.crossProvider?.source, quality, actual,
                         ),
@@ -857,57 +863,26 @@ class ProviderPlaybackResolver(
             val result = when (resolution) {
                 is PlaybackResolution.Playable -> {
                     val url = upgradeToHttps(source, resolution.url)
-                    val actual = PlaybackQualityHonesty.honestActualQuality(
-                        source, resolution.actualQuality, resolution.bitrate,
-                        resolution.format, track.bestBitrate,
-                    )
+                    // 1.0.3: reported actual, falling back to requested.
+                    val actual = resolution.actualQuality ?: resolution.requestedQuality
                     val headers = normalizeHeaders(source, url, resolution.requestHeaders, untrusted = false)
-                    // Known-expired signed URL discarded, not revived.
-                    val knownExpiry = listOfNotNull(
-                        resolution.expiresAtEpochMs, urlExpiryEpochMs(url),
-                    ).minOrNull()
-                    if (knownExpiry != null &&
-                        knownExpiry <= System.currentTimeMillis() &&
-                        (url.startsWith("http://") || url.startsWith("https://"))
-                    ) {
-                        fallbackOrThrow(
-                            "${provider.displayName} 音源链接已过期",
-                            membershipFailure = false,
-                            nativeReason = PlaybackFailureReason.Unavailable,
-                        )
-                    } else {
+                    // Expiry advisory (1.0.3 played the native URL): a
+                    // misparsed expire= parameter or clock skew discarding
+                    // a working QQ/Kugou URL sent playback into fallback
+                    // or failure. Dead URLs fail in the engine, which
+                    // invalidates and re-resolves.
+                    run {
                     val expiresAt = conservativeExpiry(source, url, resolution.expiresAtEpochMs)
-                    // Rights-limited degradation (e.g. Standard served while
-                    // Lossless was requested) is not silent success: fallback
-                    // gets a chance at a better tier, as a membership
-                    // failure for the MembershipOnly gate. Local/downloaded
-                    // files (file:/content:) are never swapped out.
-                    // Known source caps are not degradation (no fallback
-                    // round); unknown candidate never beats known tier.
+                    // 1.0.3 behavior (revert-to-working): a native Playable
+                    // is success and plays. No degraded-tier fallback round
+                    // that could swap the native stream for a cross-source
+                    // match or burn the chain budget before first sound;
+                    // degradation is still flagged for the notice/cache.
                     val degraded = PlaybackQualityHonesty.isDegraded(
-                        source, quality, actual,
+                        source, quality, resolution.actualQuality,
                     ) && (url.startsWith("http://") || url.startsWith("https://"))
-                    val better = if (degraded && actual != null) {
-                        val (fallback, _, _) = fallbackOrNull(membershipFailure = true)
-                        fallback?.takeIf { candidate ->
-                            !candidate.isPreview && candidate.matchVerified &&
-                                PlaybackQualityHonesty.candidateBeatsKnown(
-                                    candidate.actualQuality, actual,
-                                )
-                        }
-                    } else {
-                        null
-                    }
-                    if (better != null) {
-                        better
-                    } else {
-                        if (actual != null) {
-                            ProviderPlaybackQualityRuntime.recordActual(id, quality, actual)
-                        } else {
-                            // Unknown actual: clear any stale tier instead of
-                            // echoing the requested tier as if it were delivered.
-                            ProviderPlaybackQualityRuntime.clear(id)
-                        }
+                    run {
+                        ProviderPlaybackQualityRuntime.recordActual(id, quality, actual)
                         LastPlayableSourceStore.record(
                             id = id,
                             url = url,
@@ -951,11 +926,14 @@ class ProviderPlaybackResolver(
                     } else {
                         val url = upgradeToHttps(source, resolution.url)
                         val expiresAt = System.currentTimeMillis() + PREVIEW_URL_TTL_MS
+                        val headers = normalizeHeaders(
+                            source, url, resolution.requestHeaders, untrusted = false,
+                        )
                         ProviderPlaybackQualityRuntime.clear(id)
                         LastPlayableSourceStore.record(
                             id = id,
                             url = url,
-                            headers = emptyMap(),
+                            headers = headers,
                             expiresAtMs = expiresAt,
                             isPreview = true,
                             requestedQuality = quality,
@@ -965,7 +943,7 @@ class ProviderPlaybackResolver(
                         Log.i(TAG, "Preview only source=${source.storageValue} id=${resourceValue.take(8)}")
                         ResolvedRequest(
                             uri = Uri.parse(url),
-                            headers = normalizeHeaders(source, url, emptyMap(), untrusted = false),
+                            headers = headers,
                             expiresAtEpochMs = expiresAt,
                             isPreview = true,
                             previewDurationMs = resolution.durationMs,
@@ -1098,15 +1076,15 @@ class ProviderPlaybackResolver(
         return null
     }
 
-    /** Kugou/Bilibili/Kuwo CDNs serve the same signed path over HTTPS. */
-    private fun upgradeToHttps(source: MusicSource, url: String): String =
-        if (source in setOf(MusicSource.Kugou, MusicSource.KugouLite, MusicSource.Bilibili, MusicSource.Kuwo) &&
-            url.startsWith("http://")
-        ) {
-            "https://" + url.removePrefix("http://")
-        } else {
-            url
-        }
+    /**
+     * 1.0.3 behavior (revert-to-working): provider URLs are handed to the
+     * engine exactly as issued. Rewriting http->https for
+     * Kugou/Bilibili/Kuwo assumed the signed path survives the scheme
+     * change; anti-leech signatures/CDN vhosts that don't answer on
+     * https turned playable URLs into 403s. Providers that mint https
+     * URLs (QQ/Kugou secureUrl) still do so themselves.
+     */
+    private fun upgradeToHttps(source: MusicSource, url: String): String = url
 
     /**
      * Header hygiene for resolved media: nobody may inject `Range` (player /

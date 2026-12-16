@@ -139,15 +139,20 @@ class KuwoApiClient(
                 "Accept-Encoding" to "identity",
             )
 
-            // Paid tracks can return a 30/60s fragment with code=200. Treating
-            // it as Playable defeats cross-source fallback and poisons
-            // downloads, so classify it before handing the URL out. Try the
-            // next format first — occasionally only one format is fragmented.
-            val explicitPreviewMs = kuwoPreviewDurationMs(response, secure, track.durationMs)
-            val probe = if (explicitPreviewMs != null) {
-                ProbeResult.Preview(explicitPreviewMs)
+            // 1.0.3 behavior for playback (revert-to-working): the first
+            // code=200 URL plays. The size-probe preview classification
+            // (extra Range request + 128kbps size estimate) demoted full
+            // tracks to Preview/fallback. Classification is kept only on
+            // the download path, where saving a fragment is the harm.
+            val explicitPreviewMs = if (forDownload) {
+                kuwoPreviewDurationMs(response, secure, track.durationMs)
             } else {
-                probePreview(secure, headers, track.durationMs)
+                null
+            }
+            val probe = when {
+                !forDownload -> ProbeResult.Clear
+                explicitPreviewMs != null -> ProbeResult.Preview(explicitPreviewMs)
+                else -> probePreview(secure, headers, track.durationMs)
             }
             if (probe is ProbeResult.Unknown && forDownload) {
                 // Probe failure must not pass a download: an unverified
@@ -160,7 +165,7 @@ class KuwoApiClient(
             val previewMs = (probe as? ProbeResult.Preview)?.durationMs
             if (previewMs != null) {
                 Log.i(TAG, "Preview fragment detected: mid=$mid format=${candidate} previewMs=$previewMs trackMs=${track.durationMs}")
-                if (preview == null) preview = PlaybackResolution.Preview(secure, previewMs)
+                if (preview == null) preview = PlaybackResolution.Preview(secure, previewMs, requestHeaders = headers)
                 continue
             }
 

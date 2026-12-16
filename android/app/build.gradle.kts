@@ -176,7 +176,7 @@ android {
                 ?: throw GradleException("meloxVersionCode must be an integer, got: $raw")
         } ?: 120
         versionName = providers.gradleProperty("meloxVersionName").orNull?.trim()
-            ?.takeIf(String::isNotBlank) ?: "1.2.1"
+            ?.takeIf(String::isNotBlank) ?: "1.2.2"
         // 应用名默认走 @string/app_name；Lyra 通道传 -PmeloxAppLabel=Lyra 直接写死标签。
         manifestPlaceholders["appLabel"] = providers.gradleProperty("meloxAppLabel").orNull?.trim()
             ?.takeIf(String::isNotBlank) ?: "@string/app_name"

@@ -12,7 +12,6 @@ import com.lladlam.melox.core.provider.lxuser.LxUserScript
 import com.lladlam.melox.core.provider.lxuser.LxUserSourceStore
 import com.lladlam.melox.core.provider.lxuser.buildLxMusicInfo
 import com.lladlam.melox.core.provider.lxuser.isNeteaseCdnUrl
-import com.lladlam.melox.core.provider.lxuser.sanitizeLxPlaybackHeaders
 import com.lladlam.melox.core.provider.lxuser.upgradeKnownCdnToHttps
 import com.lladlam.melox.core.lyrics.LrcLyricsParser
 import com.lladlam.melox.core.lyrics.LyricFileParser
@@ -74,10 +73,9 @@ class LxUserPlaybackResolver(
     }
 
     private fun lxMetadataAllowed(): Boolean =
-        // Current-version consent, not just the legacy boolean: an
-        // old-version acceptance must not keep sending metadata to LX
-        // scripts (artwork/lyrics included) after the terms changed.
-        PlaybackFallbackModeStore.thirdPartyConsentCurrent(appContext) &&
+        // Consent as in 1.0.3 (enabled boolean). The current-agreement-
+        // version check silently disabled LX for old-version consent.
+        com.lladlam.melox.core.music.provider.ThirdPartyMusicSourceConsentStore.enabled(appContext) &&
             PlaybackFallbackModeStore.read(appContext) == PlaybackFallbackMode.Smart
 
     internal fun resolveLyrics(track: MusicTrack): LyricsDocument? {
@@ -163,7 +161,7 @@ class LxUserPlaybackResolver(
         if (track.id.sourceId.builtIn == null) return null
         // Direct callers (prefetch/secondary) must not bypass consent/mode;
         // MembershipOnly itself is the caller's membershipFailure call.
-        if (!PlaybackFallbackModeStore.thirdPartyConsentCurrent(appContext) ||
+        if (!com.lladlam.melox.core.music.provider.ThirdPartyMusicSourceConsentStore.enabled(appContext) ||
             PlaybackFallbackModeStore.read(appContext) == PlaybackFallbackMode.Off) {
             return null
         }
@@ -369,13 +367,9 @@ class LxUserPlaybackResolver(
                 }
                 .distinct()
             for ((source, sourceQuality) in candidates) {
-                // Never ask a script for more than the user requested, even
-                // if it only declares higher tiers.
-                val requestedIndex =
-                    com.lladlam.melox.core.provider.lxuser.LX_QUALITY_ORDER.indexOf(lxQuality)
-                val candidateIndex =
-                    com.lladlam.melox.core.provider.lxuser.LX_QUALITY_ORDER.indexOf(sourceQuality)
-                if (requestedIndex >= 0 && candidateIndex > requestedIndex) continue
+                // 1.0.3 asked the script at whatever tier it declared; a
+                // script declaring only higher tiers must not be skipped
+                // into silence.
                 // Race abandoned / deadline spent: stop starting new
                 // script calls instead of burning quota after the chain
                 // already gave up.
@@ -442,14 +436,18 @@ class LxUserPlaybackResolver(
             Log.w(TAG, "LX script=$scriptId returned non-public url, trying next candidate")
             return null
         }
-        var headers = sanitizeLxPlaybackHeaders(value.headers, url)
+        // 1.0.3 dropped script headers entirely and still played; the
+        // five-header LX allowlist drops Authorization/custom headers
+        // some CDNs require. Pass the raw map through the same
+        // forbidden-only sanitizer as plugin media.
+        var headers = PluginResolverSource.sanitizePluginHeaders(url, value.headers)
         if ("Referer" !in headers && isNeteaseCdnUrl(url)) {
             headers = headers + ("Referer" to "https://music.163.com/")
         }
-        val probeRemainingMs = deadlineMs - System.currentTimeMillis()
-        if (probeRemainingMs <= 0L) return null
+        // Probe with a fixed budget even if the chain deadline just
+        // passed: the URL is in hand, and 1.0.3 probed without a deadline.
         val probe = PlaybackUrlProbe.probe(
-            url, headers, timeoutMs = minOf(probeRemainingMs, 4_000L),
+            url, headers, timeoutMs = 4_000L,
         )
         if (probe.verdict != PlaybackProbeVerdict.Playable) {
             // 这个脚本给的链接打不开：继续试下一个候选，而不是把死链交给播放器。

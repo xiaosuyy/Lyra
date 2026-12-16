@@ -771,7 +771,10 @@ class BilibiliProvider(
 
     companion object {
         const val UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36"
-        private val SafeAndroidAudioIds = setOf(30216, 30232, 30280, 30250, 30251)
+        // 30251 (Hi-Res FLAC) deliberately excluded, as in 1.0.3: Android's
+        // platform FLAC decoder can expose only a 32 KiB input buffer and
+        // 30251 frames exceed it, putting Media3 in a fatal state.
+        private val SafeAndroidAudioIds = setOf(30216, 30232, 30280, 30250)
         fun cleanTitle(value: String) = value.replace(Regex("</?em[^>]*>", RegexOption.IGNORE_CASE), "").trim()
         fun parseDuration(value: String): Long? {
             val parts = value.trim().split(':').mapNotNull(String::toLongOrNull)
@@ -796,13 +799,12 @@ private fun secure(value: String): String? = when {
 private fun AudioQualityTier.bilibiliAudioPreference() = when (this) {
     AudioQualityTier.Standard -> listOf(30216, 30232)
     AudioQualityTier.High -> listOf(30280, 30232, 30216)
-    // 30251 is the FLAC (Hi-Res) track: only chosen when the user actually
-    // asked for lossless-or-above, since some platform FLAC decoders have
-    // small input buffers. 30280 is 192 kbps AAC — High, never Lossless.
+    // 30251 FLAC excluded (see SafeAndroidAudioIds): 1.0.3 preference.
+    // 30280 is 192 kbps AAC — High, never Lossless.
     AudioQualityTier.Lossless,
     AudioQualityTier.HiResolution,
-    AudioQualityTier.Master -> listOf(30251, 30280, 30232, 30216)
-    AudioQualityTier.Immersive -> listOf(30250, 30251, 30280, 30232, 30216)
+    AudioQualityTier.Master -> listOf(30280, 30232, 30216)
+    AudioQualityTier.Immersive -> listOf(30250, 30280, 30232, 30216)
 }
 
 /** Honest tier for a DASH audio id: only FLAC/Dolby claim above High. */

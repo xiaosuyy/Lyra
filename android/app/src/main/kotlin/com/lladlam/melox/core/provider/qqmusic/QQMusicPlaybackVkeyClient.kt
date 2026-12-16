@@ -36,11 +36,11 @@ class QQMusicPlaybackVkeyClient(
             ?: ProviderTrackMetadata.QQMusic(songMid = track.id.value)
         val songMid = metadata.songMid.takeIf(String::isNotBlank) ?: track.id.value
         val session = sessionProvider()
-        // Anonymous vkey requests never produce a purl for QQ tracks: probing
-        // every tier first only burns ~5 requests and delays the fallback
-        // chain. LoginRequired is the fallback-eligible classification the
-        // resolver uses to try another source / prompt for login.
-        if (!session.isLoggedIn) return@withContext PlaybackResolution.LoginRequired
+        // 1.0.3 behavior (revert-to-working): probe the tiers even when the
+        // local session looks logged out — anonymous/free tracks can still
+        // return a purl, and a stale/partial session classification must
+        // not hard-gate playback before QQ itself answers. LoginRequired
+        // is only the terminal classification when no tier produced a URL.
         val candidates = requestedQuality.qqPlaybackCandidates()
 
         var lastReason: String? = null
@@ -58,6 +58,15 @@ class QQMusicPlaybackVkeyClient(
             if (!url.isNullOrBlank()) {
                 return@withContext PlaybackResolution.Playable(
                     url = url,
+                    // QQ CDN anti-leech keys on the signed vkey/guid query,
+                    // but serve the stream under the same identity that
+                    // minted it instead of whatever default UA the engine
+                    // happens to send (NetEase gets its Referer the same
+                    // way in ProviderPlaybackResolver.normalizeHeaders).
+                    requestHeaders = mapOf(
+                        "Referer" to "https://y.qq.com/",
+                        "User-Agent" to "QQMusic 14090008(android 15)",
+                    ),
                     requestedQuality = requestedQuality,
                     actualQuality = candidate.actualTier,
                     bitrate = candidate.bitrate,
@@ -74,7 +83,9 @@ class QQMusicPlaybackVkeyClient(
             }
         }
 
-        run {
+        if (!session.isLoggedIn) {
+            PlaybackResolution.LoginRequired
+        } else {
             // 业务码决定"到底是会员受限还是版权受限"：只有翻译成
             // SubscriptionRequired / CopyrightRestricted，播放器的兜底链路才知道
             // 这是"官方音源拿不到"，用户打开的「遇到会员歌曲时再调用（第三方解析）」
@@ -84,15 +95,7 @@ class QQMusicPlaybackVkeyClient(
                 TAG,
                 "QQ vkey failed codes=$businessCodes lastReason=$lastReason requested=${requestedQuality.name}",
             )
-            when {
-                104003 in businessCodes -> PlaybackResolution.SubscriptionRequired
-                101404 in businessCodes -> PlaybackResolution.CopyrightRestricted
-                else -> PlaybackResolution.Unavailable(
-                    reason = businessCodes.qqVkeyFinalReason()
-                        ?: lastReason
-                        ?: "QQ音乐没有返回可播放的 ${requestedQuality.qqDisplayName()} 音源",
-                )
-            }
+            qqVkeyFailureResolution(businessCodes, lastReason, requestedQuality)
         }
     }
 
@@ -168,7 +171,14 @@ class QQMusicPlaybackVkeyClient(
                     .mapNotNull { index -> sip.optString(index).trim().takeIf(String::isNotBlank) }
                     .firstOrNull()
                 ?: "https://isure.stream.qqmusic.qq.com/"
-            return secureUrl(domain + purl)
+            // sip entries normally end in "/" and purl never starts with
+            // one; join defensively so a slash-less sip cannot produce a
+            // malformed host+path concatenation.
+            val joined = when {
+                domain.endsWith("/") || purl.startsWith("/") -> domain + purl
+                else -> "$domain/$purl"
+            }
+            return secureUrl(joined)
         }
     }
 
@@ -194,6 +204,32 @@ internal fun qqVkeyBusinessReason(code: Int): String = when (code) {
     104004 -> "QQ音乐 VKey 获取失败（104004）"
     104013 -> "QQ音乐当前播放设备受限（104013）"
     else -> "QQ音乐音源授权失败（$code）"
+}
+
+/**
+ * Terminal classification when no candidate produced a purl.
+ *
+ * 104004 (VKey 获取失败） with no 104003 anywhere is an auth-shaped failure:
+ * an expired musickey still parses as "logged in" locally, so QQ answers
+ * 104004 for every tier instead of a login error. Mapping it to
+ * [PlaybackResolution.LoginRequired] is what lets the resolver retry with
+ * the main account (playback-slot bypass) and surface 登录已过期； as plain
+ * Unavailable it did neither and every QQ track failed identically.
+ * 104003 stays SubscriptionRequired (genuine VIP gating looks the same).
+ */
+internal fun qqVkeyFailureResolution(
+    businessCodes: Set<Int>,
+    lastReason: String?,
+    requestedQuality: AudioQualityTier,
+): PlaybackResolution = when {
+    104003 in businessCodes -> PlaybackResolution.SubscriptionRequired
+    101404 in businessCodes -> PlaybackResolution.CopyrightRestricted
+    businessCodes == setOf(104004) -> PlaybackResolution.LoginRequired
+    else -> PlaybackResolution.Unavailable(
+        reason = businessCodes.qqVkeyFinalReason()
+            ?: lastReason
+            ?: "QQ音乐没有返回可播放的 ${requestedQuality.qqDisplayName()} 音源",
+    )
 }
 
 internal fun Set<Int>.qqVkeyFinalReason(): String? = when {
@@ -228,21 +264,15 @@ internal data class QQPlaybackCandidate(
 internal fun AudioQualityTier.qqPlaybackCandidates(): List<QQPlaybackCandidate> = when (this) {
     AudioQualityTier.Standard -> listOf(
         QQPlaybackCandidate("M500", ".mp3", AudioQualityTier.Standard, 128_000),
-        QQPlaybackCandidate("C400", ".m4a", AudioQualityTier.Standard, 96_000),
-        QQPlaybackCandidate("C200", ".m4a", AudioQualityTier.Standard, 48_000),
     )
     AudioQualityTier.High -> listOf(
         QQPlaybackCandidate("M800", ".mp3", AudioQualityTier.High, 320_000),
         QQPlaybackCandidate("M500", ".mp3", AudioQualityTier.Standard, 128_000),
-        QQPlaybackCandidate("C400", ".m4a", AudioQualityTier.Standard, 96_000),
-        QQPlaybackCandidate("C200", ".m4a", AudioQualityTier.Standard, 48_000),
     )
     AudioQualityTier.Lossless -> listOf(
         QQPlaybackCandidate("F000", ".flac", AudioQualityTier.Lossless),
         QQPlaybackCandidate("M800", ".mp3", AudioQualityTier.High, 320_000),
         QQPlaybackCandidate("M500", ".mp3", AudioQualityTier.Standard, 128_000),
-        QQPlaybackCandidate("C400", ".m4a", AudioQualityTier.Standard, 96_000),
-        QQPlaybackCandidate("C200", ".m4a", AudioQualityTier.Standard, 48_000),
     )
     AudioQualityTier.HiResolution -> listOf(
         // QQ does not expose a generic "Hi-Res" file code matching MeloX's
@@ -251,8 +281,6 @@ internal fun AudioQualityTier.qqPlaybackCandidates(): List<QQPlaybackCandidate> 
         QQPlaybackCandidate("F000", ".flac", AudioQualityTier.Lossless),
         QQPlaybackCandidate("M800", ".mp3", AudioQualityTier.High, 320_000),
         QQPlaybackCandidate("M500", ".mp3", AudioQualityTier.Standard, 128_000),
-        QQPlaybackCandidate("C400", ".m4a", AudioQualityTier.Standard, 96_000),
-        QQPlaybackCandidate("C200", ".m4a", AudioQualityTier.Standard, 48_000),
     )
     AudioQualityTier.Immersive -> listOf(
         QQPlaybackCandidate("Q001", ".flac", AudioQualityTier.Immersive),
@@ -260,16 +288,12 @@ internal fun AudioQualityTier.qqPlaybackCandidates(): List<QQPlaybackCandidate> 
         QQPlaybackCandidate("F000", ".flac", AudioQualityTier.Lossless),
         QQPlaybackCandidate("M800", ".mp3", AudioQualityTier.High, 320_000),
         QQPlaybackCandidate("M500", ".mp3", AudioQualityTier.Standard, 128_000),
-        QQPlaybackCandidate("C400", ".m4a", AudioQualityTier.Standard, 96_000),
-        QQPlaybackCandidate("C200", ".m4a", AudioQualityTier.Standard, 48_000),
     )
     AudioQualityTier.Master -> listOf(
         QQPlaybackCandidate("AI00", ".flac", AudioQualityTier.Master),
         QQPlaybackCandidate("F000", ".flac", AudioQualityTier.Lossless),
         QQPlaybackCandidate("M800", ".mp3", AudioQualityTier.High, 320_000),
         QQPlaybackCandidate("M500", ".mp3", AudioQualityTier.Standard, 128_000),
-        QQPlaybackCandidate("C400", ".m4a", AudioQualityTier.Standard, 96_000),
-        QQPlaybackCandidate("C200", ".m4a", AudioQualityTier.Standard, 48_000),
     )
 }
 

@@ -21,8 +21,12 @@ import org.json.JSONObject
 internal class QishuiApiClient(
     private val sessionProvider: () -> QishuiSession,
     httpClient: OkHttpClient = com.lladlam.melox.core.network.MeloXHttpClient.shared,
-    private val regionProvider: () -> String = { qishuiLocaleRegion() },
-    private val timeZoneProvider: () -> String = { java.util.TimeZone.getDefault().id },
+    // Qishui is a mainland-only service: region/tz must stay cn /
+    // Asia/Shanghai regardless of device locale. Deriving them from the
+    // locale sent region=us (etc.) for non-cn locales and the API then
+    // answered region-restricted/preview-only for a mainland account.
+    private val regionProvider: () -> String = { "cn" },
+    private val timeZoneProvider: () -> String = { "Asia/Shanghai" },
 ) {
     private val http = httpClient.newBuilder().callTimeout(20, TimeUnit.SECONDS).followRedirects(false).build()
     private val cursors = ConcurrentHashMap<String, String>()
@@ -135,7 +139,6 @@ internal class QishuiApiClient(
     suspend fun playbackBody(track: MusicTrack, quality: AudioQualityTier): PlaybackBody {
         require(track.id.source == MusicSource.Qishui)
         var sawEncrypted = false
-        var previewBody: JSONObject? = null
         if (sessionProvider().isLoggedIn) {
             try {
                 val body = post("/luna/media-player", JSONObject().put("media_id", track.id.value)
@@ -146,12 +149,13 @@ internal class QishuiApiClient(
                 if (info != null) {
                     val normalized = JSONObject().put("track_player", info)
                     when (val result = QishuiParsing.audioResult(normalized, track.durationMs, quality)) {
+                        // 1.0.3 behavior (revert-to-working): a resolved
+                        // media-player result — preview included — is
+                        // returned at once instead of being held back for
+                        // the SEO endpoint, whose answer (or failure)
+                        // could leave nothing playable.
                         is QishuiParsing.AudioResult.Resolved ->
-                            if (!result.audio.preview) {
-                                return PlaybackBody(normalized, false)
-                            } else {
-                                previewBody = normalized
-                            }
+                            return PlaybackBody(normalized, false)
                         is QishuiParsing.AudioResult.Failed ->
                             if (result.failure == QishuiParsing.AudioFailure.Encrypted) {
                                 sawEncrypted = true
@@ -164,14 +168,7 @@ internal class QishuiApiClient(
                 // The H5 endpoint may still provide an explicitly identified preview.
             }
         }
-        return try {
-            PlaybackBody(seo(track.id), sawEncrypted)
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (error: IOException) {
-            // A labelled preview beats a hard failure when H5 is down.
-            previewBody?.let { PlaybackBody(it, sawEncrypted) } ?: throw error
-        }
+        return PlaybackBody(seo(track.id), sawEncrypted)
     }
 
     suspend fun profile(): MusicAccountSummary? {
@@ -257,11 +254,10 @@ internal fun scanLoginUrl(indexUrl: String, computerName: String): String? {
 }
 
 /**
- * Region for Qishui requests: the device/account locale country, lowercased.
- * Qishui is a mainland service, so an unknown locale falls back to "cn"
- * instead of sending an empty region the API rejects outright.
+ * Region for Qishui requests. Qishui is a mainland-only service, so this
+ * is always "cn" — deriving it from the device locale sent region=us for
+ * non-cn locales and broke playback for mainland accounts.
  */
-internal fun qishuiLocaleRegion(locale: java.util.Locale = java.util.Locale.getDefault()): String =
-    locale.country.takeIf { it.length == 2 && it.all(Char::isLetter) }
-        ?.lowercase(java.util.Locale.ROOT)
-        ?: "cn"
+internal fun qishuiLocaleRegion(
+    @Suppress("UNUSED_PARAMETER") locale: java.util.Locale = java.util.Locale.getDefault(),
+): String = "cn"

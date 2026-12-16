@@ -13,9 +13,14 @@ import okhttp3.Response
 /** One process-wide connection pool, dispatcher and bounded HTTP cache. */
 object MeloXHttpClient {
     /**
-     * Interceptors registered after clients are built (e.g. Jellyfin artwork
-     * header auth). Consulted live per request, so already-captured client
-     * instances (playback data source, Coil) see registrations made later.
+     * Interceptors registered after clients are built (Jellyfin artwork
+     * header auth). Consulted live per request on the shared/artwork
+     * clients only, so already-captured instances (Coil) see registrations
+     * made later. Deliberately NOT installed on [thirdPartyAndMedia]:
+     * the media playback client is back to its exact 1.0.3 shape (the
+     * last version where QQ + NetEase both played on device), and the
+     * registered interceptor only ever acted on Jellyfin /Images/ URLs,
+     * which are fetched through [artwork], never the media client.
      */
     private val dynamicInterceptors = CopyOnWriteArrayList<Interceptor>()
 
@@ -61,13 +66,14 @@ object MeloXHttpClient {
     }
 
     private val base = OkHttpClient.Builder()
-        // NOTE: applyUserServerTrust() was installed here in 1.2.0 and
-        // every online source stopped loading on device (local files
-        // fine) while debug/unit tests passed. The custom trust manager
-        // is the only global TLS change in that release, so the shared
-        // API/artwork client is back on platform TLS until the trust
-        // manager is proven on a real device. Jellyfin self-signed
-        // artwork may fail in the meantime; login keeps its own trust.
+        // NOTE: a custom user-server TrustManager was installed here in
+        // 1.2.0 and every online source stopped loading on device (local
+        // files fine) while debug/unit tests passed. It was removed in
+        // 1.2.1 and the class itself deleted in the revert-to-1.0.3
+        // pass: platform TLS everywhere, exactly as 1.0.3, until a
+        // trust manager is proven on a real device. Jellyfin
+        // self-signed artwork/media may fail in the meantime; login
+        // keeps its own scoped trust.
         .addInterceptor { chain -> dispatchDynamic(chain) }
         .addInterceptor(RetryInterceptor())
         // 上游 0.6.1（0cc0d0f）：显式超时，避免某个请求把整条链路拖死。
@@ -87,7 +93,7 @@ object MeloXHttpClient {
 
     /**
      * Artwork (Coil) client: same pool/cache/interceptors as [shared] —
-     * Jellyfin header auth and user-server trust must apply to covers —
+     * Jellyfin header auth must apply to covers —
      * but WITHOUT the API client's 20s call timeout and retry-with-sleep
      * interceptor. A slow CDN cover previously burned the whole call
      * timeout, then RetryInterceptor replayed it up to 4 times with
@@ -107,15 +113,18 @@ object MeloXHttpClient {
             return derived
         }
 
-    /** For user-installed source scripts and media only; never shares account cookies. */
+    /**
+     * For user-installed source scripts and media only; never shares
+     * account cookies. This is the playback stream client: keep it in
+     * its exact 1.0.3 shape — platform TLS, no dynamic-interceptor
+     * dispatch, no retry, connect 10s / read 15s, no call timeout.
+     * Every 1.2.x addition to this client (custom TrustManager, then
+     * dynamic dispatch) coincided with online playback breaking on
+     * device while unit tests passed.
+     */
     val thirdPartyAndMedia: OkHttpClient by lazy {
         RestrictedHttpClient.create(
             OkHttpClient.Builder()
-                // Platform TLS only for now — see the note on [base]:
-                // the custom user-server trust manager is suspected of
-                // breaking all online playback in 1.2.0. Self-signed
-                // Jellyfin streams may fail until it is re-proven.
-                .addInterceptor { chain -> dispatchDynamic(chain) }
                 .connectTimeout(10, TimeUnit.SECONDS)
                 .readTimeout(15, TimeUnit.SECONDS)
                 .build(),

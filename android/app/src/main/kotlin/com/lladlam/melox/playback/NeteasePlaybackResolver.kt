@@ -82,6 +82,7 @@ class NeteasePlaybackResolver(
         val matchVerified: Boolean = true,
         val noticeMessage: String? = null,
         val actualQuality: AudioQualityTier? = null,
+        val matchedIdentity: String? = null,
     )
     private data class RecentFailure(val error: Throwable, val atMs: Long)
 
@@ -200,7 +201,8 @@ class NeteasePlaybackResolver(
                 }
             }
         }
-        // Whole-chain deadline: native + fallback share one budget.
+        // Fallback budget starts when fallback starts (see catch below);
+        // this deadline only bounds in-flight waiters.
         val chainDeadlineMs = System.currentTimeMillis() + WHOLE_CHAIN_BUDGET_MS
         val pending = CompletableFuture<ResolvedRequest>()
         val existing = inFlight.putIfAbsent(key, pending)
@@ -351,17 +353,10 @@ class NeteasePlaybackResolver(
                         actual = actual.toMusicQuality(quality),
                     )
                 }
-                if (degraded) {
-                    // Native degraded is flagged and enters fallback as a
-                    // membership failure; kept only if nothing proven
-                    // better exists. Never cached under the lossless key.
-                    degradedNative = native
-                    degradedActual = actual
-                    throw NeteasePlaybackFailureException(
-                        NeteasePlaybackFailureKind.Membership,
-                        "网易云当前仅能以较低音质播放",
-                    )
-                }
+                // 1.0.3: native Playable plays, degraded or not. The
+                // degraded-into-fallback round delayed first sound by the
+                // whole chain and could swap in a cross-source match.
+                // Degradation stays flagged (notice + cache bypass).
                 native
             } catch (error: MeloXPlaybackUnavailableException) {
                 run {
@@ -370,18 +365,16 @@ class NeteasePlaybackResolver(
                 // (incl. degraded/preview) bypass MembershipOnly. A plain
                 // unavailable/non-membership failure must not.
                 val kind = (error as? NeteasePlaybackFailureException)?.kind
-                val membershipFailure = when (kind) {
-                    NeteasePlaybackFailureKind.Membership,
-                    NeteasePlaybackFailureKind.Region,
-                    NeteasePlaybackFailureKind.Copyright,
-                    NeteasePlaybackFailureKind.MembershipOrRights,
-                    -> true
-                    else -> degradedNative != null
-                }
+                // 1.0.3: terminal NetEase failure always counted as a
+                // membership failure for the fallback gates.
+                val membershipFailure = true
                 val outcome = track?.let {
                     fallbackChain.resolveOutcome(
                         it, quality.toCommonTier(), membershipFailure,
-                        deadlineMs = chainDeadlineMs,
+                        // Fresh fallback budget (1.0.3 ran fallback after
+                        // native with its own budgets, not a shared clock
+                        // the native attempt could exhaust).
+                        deadlineMs = System.currentTimeMillis() + WHOLE_CHAIN_BUDGET_MS,
                         manualPlay = manualPlay,
                     )
                 }
@@ -421,14 +414,7 @@ class NeteasePlaybackResolver(
                     return@run degradedNative!!
                 }
                 val nowMs = System.currentTimeMillis()
-                // Expired fallback URL discarded, never revived.
-                val reportedExpiry = fallback.expiresAtEpochMs
-                if (reportedExpiry != null && reportedExpiry <= nowMs) {
-                    degradedNative?.let { return@run it }
-                    throw playbackFailureException(
-                        PlaybackFailureReason.Unavailable, "网易云音乐", error,
-                    )
-                }
+                // Expiry advisory (1.0.3 played it).
                 fallback.crossProvider?.let { cross ->
                     cross.reportedActualQuality?.let { reported ->
                         MusicQualityRuntime.recordActual(
@@ -480,6 +466,7 @@ class NeteasePlaybackResolver(
                     previewDurationMs = fallback.previewDurationMs,
                     isDegraded = fallbackDegraded,
                     matchVerified = fallback.matchVerified,
+                    matchedIdentity = fallback.cacheIdentity,
                     noticeMessage = when {
                         fallback.isPreview ->
                             "当前仅能试听片段，登录或开通会员后可听完整版"
@@ -563,6 +550,7 @@ class NeteasePlaybackResolver(
             message = resolved.noticeMessage,
             matchVerified = resolved.matchVerified,
             isDegraded = resolved.isDegraded,
+            matchedIdentity = resolved.matchedIdentity,
         )
         PlaybackResolutionNotice.record(info)
         return dataSpec.buildUpon()
@@ -859,7 +847,7 @@ class NeteasePlaybackResolver(
         /** Signed NetEase/third-party URLs: conservative 30 minutes. */
         private const val SIGNED_URL_TTL_MS = 30L * 60L * 1_000L
         private const val PREVIEW_URL_TTL_MS = 5L * 60L * 1_000L
-        private const val WHOLE_CHAIN_BUDGET_MS = 20_000L
+        private const val WHOLE_CHAIN_BUDGET_MS = 35_000L
         private const val RATE_LIMIT_COOLDOWN_MS = 60_000L
         private const val TRANSPORT_COOLDOWN_MS = 15_000L
 

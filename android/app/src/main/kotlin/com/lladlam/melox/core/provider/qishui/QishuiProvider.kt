@@ -42,7 +42,10 @@ class QishuiProvider(
             )
         }
         // Preview is labelled as Preview (fallback-eligible), never Playable.
-        if (audio.preview) return PlaybackResolution.Preview(audio.url, audio.durationMs)
+        if (audio.preview) return PlaybackResolution.Preview(
+            audio.url, audio.durationMs,
+            requestHeaders = mapOf("User-Agent" to QishuiApiClient.WebAgent),
+        )
         return PlaybackResolution.Playable(
             audio.url, mapOf("User-Agent" to QishuiApiClient.WebAgent), quality,
             actualQuality = when {

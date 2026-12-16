@@ -57,6 +57,8 @@ internal object DlnaSession {
     }
     private var source: DlnaMediaSource? = null
     private var requestedMediaId: String? = null
+    /** Track change that arrived while a cast was busy; replayed after. */
+    private var pendingTrackId: String? = null
     private var proxy: DlnaHttpServer? = null
     private var polling: Job? = null
     private var switching: Job? = null
@@ -104,7 +106,8 @@ internal object DlnaSession {
     fun displayedPosition(): Long = (positionMs + if (playing) (SystemClock.elapsedRealtime() - sampledAt).coerceIn(0, 3_000) else 0)
         .coerceAtMost(durationMs.takeIf { it > 0 } ?: Long.MAX_VALUE)
 
-    suspend fun cast(context: Context, target: DlnaDevice): Boolean = withContext(Dispatchers.Main) {
+    suspend fun cast(context: Context, target: DlnaDevice): Boolean {
+        val result = withContext(Dispatchers.Main) {
         commands.withLock {
             busy = true
             error = null
@@ -131,6 +134,14 @@ internal object DlnaSession {
                 false
             } finally { busy = false }
         }
+        }
+        // A local track change during install used to be swallowed by the
+        // busy guard: renderer kept the old song, UI showed the new one,
+        // until the renderer finished. Replay the latest pending change.
+        val pending = pendingTrackId
+        pendingTrackId = null
+        if (pending != null && pending != source?.mediaId) localTrackChanged(pending)
+        return result
     }
 
     private suspend fun install(target: DlnaDevice, media: DlnaMediaSource) {
@@ -244,7 +255,13 @@ internal object DlnaSession {
     }
 
     fun localTrackChanged(id: String?) {
-        if (!active || busy || id == null || id == source?.mediaId || id == requestedMediaId) return
+        if (!active || id == null || id == source?.mediaId) return
+        if (busy) {
+            // Don't drop it: cast() replays the latest pending id.
+            if (id != requestedMediaId) pendingTrackId = id
+            return
+        }
+        if (id == requestedMediaId) return
         requestedMediaId = id
         MeloXLanRuntime.hostControl("pause")
         switching?.cancel()

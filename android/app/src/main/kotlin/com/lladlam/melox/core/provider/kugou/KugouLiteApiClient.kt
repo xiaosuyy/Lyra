@@ -300,7 +300,7 @@ internal class KugouLiteApiClient(
             onAuthExpired()
             return PlaybackResolution.LoginRequired
         }
-        preview?.let { return PlaybackResolution.Preview(it.url, it.durationMs) }
+        preview?.let { return PlaybackResolution.Preview(it.url, it.durationMs, requestHeaders = playbackHeaders()) }
         if (!session.isLoggedIn) return PlaybackResolution.LoginRequired
         val normalized = lastError.orEmpty().lowercase()
         return when {

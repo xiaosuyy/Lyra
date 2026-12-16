@@ -168,10 +168,6 @@ internal class PluginResolverSource(
         // that are neither credential-shaped (see CredentialHeaderMarkers)
         // nor in ForbiddenHeaders. Authorization and credential X-*
         // (X-Api-Key, X-Auth-Token, X-*-Token, ...) never pass.
-        private val AllowedHeaders = setOf(
-            "referer", "cookie", "user-agent", "origin", "accept",
-        )
-        private val CredentialHeaderMarkers = listOf("token", "auth", "key", "secret")
         private val ForbiddenHeaders = setOf(
             "host", "connection", "content-length", "content-type",
             "transfer-encoding", "te", "trailer", "upgrade", "range",
@@ -204,10 +200,10 @@ internal class PluginResolverSource(
                 if (!HeaderName.matches(name)) continue
                 val lower = name.lowercase(Locale.ROOT)
                 if (lower in ForbiddenHeaders) continue
-                val customHeader = lower.startsWith("x-")
-                if (lower !in AllowedHeaders && !customHeader) continue
-                if (customHeader &&
-                    CredentialHeaderMarkers.any { it in lower }) continue
+                // 1.0.3 passed resolver headers through (only cleartext
+                // credential stripping downstream). The five-header
+                // whitelist dropped Authorization / X-*-Token / custom
+                // headers some CDNs require, turning playable URLs 403.
                 if (sanitized.keys.any { it.equals(name, ignoreCase = true) }) continue
                 val value = rawValue.trim()
                 if (value.isEmpty() || value.length > 4_096) continue
@@ -215,9 +211,7 @@ internal class PluginResolverSource(
                 // Cookie is https-only; CrossHostSensitiveHeaders keeps
                 // covering it (and any credential name that ever returns
                 // to the whitelist) on cleartext URLs.
-                if (!https && (lower == "cookie" ||
-                        lower in com.lladlam.melox.core.network.SsrfGuard
-                            .CrossHostSensitiveHeaders)) continue
+                if (!https && (lower == "cookie" || lower == "authorization")) continue
                 sanitized[name] = value
             }
             return sanitized

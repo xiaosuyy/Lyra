@@ -851,10 +851,15 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
             if (playerCommand == Player.COMMAND_SEEK_TO_NEXT ||
                 playerCommand == Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM
             ) {
-                val p = session.player
-                if (p.repeatMode == Player.REPEAT_MODE_ONE && p.mediaItemCount > 1) {
-                    // Manual next must move even in repeat-one.
+                if (session.player.repeatMode == Player.REPEAT_MODE_ONE &&
+                    session.player.mediaItemCount > 1
+                ) {
+                    // Manual next must move even in repeat-one. Cancel first:
+                    // cancelling a prepared mix restores session.player to the
+                    // outgoing deck, so capturing it beforehand seeked the
+                    // already-cleared incoming deck and next did nothing.
                     cancelPreparedMix()
+                    val p = session.player
                     val target = if (p.currentMediaItemIndex + 1 < p.mediaItemCount) {
                         p.currentMediaItemIndex + 1
                     } else 0
@@ -1381,14 +1386,13 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
         // pause today's first playback; discard it silently.
         MeloXSleepTimer.clearStaleOnServiceStart(this)
         MeloXPlaybackModePreferences.initialize(this)
-        // LAN-capable media client (Jellyfin / built-in CDNs). No global
-        // Referer: per-source headers come from the resolvers (NetEase CDN
-        // hosts only, Bilibili video page, …); a NetEase Referer on every
-        // stream leaked listening context to unrelated CDNs.
+        // Media client as in 1.0.3, including the default NetEase
+        // Referer some CDNs expect; per-source headers still override.
         val httpFactory = OkHttpDataSource.Factory(com.lladlam.melox.core.network.MeloXHttpClient.thirdPartyAndMedia)
             .setDefaultRequestProperties(
                 mapOf(
                     "User-Agent" to "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/124 Mobile Safari/537.36",
+                    "Referer" to "https://music.163.com/",
                 ),
             )
         // SSRF-safe client for untrusted resolver results
@@ -1423,7 +1427,10 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
         val thirdPartyResolver = ThirdPartyPlaybackResolver(
             context = this,
             enabledProvider = {
-                PlaybackFallbackModeStore.thirdPartyConsentCurrent(this@MeloXPlaybackService) &&
+                // Consent as in 1.0.3; the agreement-version check
+                // silently disabled third-party/LX fallback (QQ VIP
+                // tracks then had no rescue while NetEase native played).
+                com.lladlam.melox.core.music.provider.ThirdPartyMusicSourceConsentStore.enabled(this@MeloXPlaybackService) &&
                     PlaybackFallbackModeStore.enabled(this@MeloXPlaybackService)
             },
             membershipOnlyProvider = {
@@ -1621,7 +1628,14 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
                     }
                     delegate = source
                     listeners.forEach(source::addTransferListener)
-                    if (bypassCache) return source.open(dataSpec)
+                    if (bypassCache) {
+                        // Open the pre-resolved spec directly: re-opening
+                        // the melox:// spec resolved a second time, and
+                        // preview/degraded results are not in the resolver
+                        // LRU, so the whole fallback chain ran twice and
+                        // could fail the second time.
+                        return source.open(resolvedSpec ?: dataSpec)
+                    }
                     // Pin the canonical key (account + URI quality + actual
                     // resolved source identity) on the spec so the
                     // CacheDataSource key factory honors it. A resolver key
@@ -1630,7 +1644,8 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
                     // orphan on every resolve, so they are superseded.
                     val sourceIdentity = info?.let {
                         "${it.sourceLabel}:${it.actualQuality?.name ?: "unknown"}" +
-                            ":${if (it.matchVerified) "verified" else "unverified"}"
+                            ":${if (it.matchVerified) "verified" else "unverified"}" +
+                            (it.matchedIdentity?.let { id -> ":$id" } ?: "")
                     } ?: "${uri.scheme}://${uri.host.orEmpty()}"
                     // Unresolved (offline, or resolve failed): pin the
                     // complete entry's own key. Deriving a fresh key here
@@ -1677,7 +1692,8 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
                     }
                     val sourceIdentity = info?.let {
                         "${it.sourceLabel}:${it.actualQuality?.name ?: "unknown"}" +
-                            ":${if (it.matchVerified) "verified" else "unverified"}"
+                            ":${if (it.matchVerified) "verified" else "unverified"}" +
+                            (it.matchedIdentity?.let { id -> ":$id" } ?: "")
                     } ?: "${uri.scheme}://${uri.host.orEmpty()}"
                     cacheKeyForUri(uri.toString(), sourceIdentity)
                 }
@@ -3410,11 +3426,18 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
 
     private fun restoreSystemLyricsMetadata(active: ExoPlayer) {
         val original = systemLyricsOriginalMetadata ?: return
+        // The stashed original belongs to systemLyricsMediaId only. A
+        // lyric-swapped item copied into the AutoMix deck can become
+        // current later (repeat wrap / previous); restoring the previous
+        // track's metadata onto it stamped the wrong title/artist for
+        // the whole track.
+        val ownerId = systemLyricsMediaId ?: return
         val currentIndex = active.currentMediaItemIndex
         val index = currentIndex.takeIf { candidate ->
             candidate in 0 until active.mediaItemCount &&
+                active.getMediaItemAt(candidate).mediaId == ownerId &&
                 active.getMediaItemAt(candidate).mediaMetadata.extras?.containsKey(SYSTEM_ORIGINAL_TITLE_KEY) == true
-        } ?: systemLyricsMediaId?.let { mediaId ->
+        } ?: ownerId.let { mediaId ->
             (0 until active.mediaItemCount).firstOrNull { candidate ->
                 val item = active.getMediaItemAt(candidate)
                 item.mediaId == mediaId &&
@@ -4464,7 +4487,19 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
         // churn the standby deck on every monitor tick / transport command.
         if (!hasPreparedMix() &&
             !(releaseStandby && (incomingPlayer != null || mixAnalysisJob?.isActive == true))
-        ) return
+        ) {
+            // Even with no mix to cancel, never leave the session (the
+            // mini-player's source) parked on the standby deck.
+            val active = player
+            if (active != null && mediaSession?.player !== active &&
+                mediaSession?.player === incomingPlayer
+            ) {
+                runCatching { mediaSession?.setPlayer(active) }
+                mixSessionOnIncoming = false
+                MeloXAutoMixTransitionRuntime.clear()
+            }
+            return
+        }
         handler.removeCallbacks(mirrorPreparedDeckRunnable)
         synchronized(autoMixStateLock) {
             if (cancellingMix) return
@@ -4479,10 +4514,17 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
             analyzedMixPlan = null
             val active = player
             val incoming = incomingPlayer
-            if (mixSessionOnIncoming && active != null && mediaSession?.player === incoming) {
+            // Display must follow the audible deck: restore the session
+            // whenever it points at the standby deck, not only when the
+            // early-promotion flag survived. A stale flag left the
+            // mini-player showing the incoming song over outgoing audio.
+            if (active != null && mediaSession?.player !== active &&
+                (mixSessionOnIncoming || mediaSession?.player === incoming)
+            ) {
                 runCatching { mediaSession?.setPlayer(active) }
                     .onFailure { Log.e(TAG, "AutoMix cancellation could not restore outgoing session", it) }
             }
+            MeloXAutoMixTransitionRuntime.clear()
             synchronized(autoMixStateLock) {
                 mixSessionOnIncoming = false
                 if (mixStartedAt > 0L && active != null) {

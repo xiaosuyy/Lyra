@@ -282,6 +282,13 @@ sealed interface PlaybackResolution {
     data class Preview(
         val url: String,
         val durationMs: Long? = null,
+        /**
+         * CDN headers the preview URL needs (Referer/User-Agent), same
+         * contract as [Playable.requestHeaders]. Dropping them made
+         * Kugou/Kuwo/Qishui preview clips 403 on CDNs that check Referer
+         * while the full-track URL (with headers) played fine.
+         */
+        val requestHeaders: Map<String, String> = emptyMap(),
     ) : PlaybackResolution
 
     data object LoginRequired : PlaybackResolution

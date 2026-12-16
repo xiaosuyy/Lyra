@@ -262,7 +262,13 @@ null -> "unavailable"
 )
 if (verdict == false) continue
 }
-val playbackBudgetMs = providerDeadlineMs - System.currentTimeMillis()
+// 1.0.3: search 2s, then playback resolve got its own 4s. The
+// per-provider slice made a slow search starve the playback resolve
+// of a match already found.
+val playbackBudgetMs = minOf(
+4_000L,
+effectiveDeadlineMs - System.currentTimeMillis(),
+)
 if (playbackBudgetMs <= 0L) {
 lastReason = lastReason?: PlaybackFailureReason.Timeout
 break
@@ -396,12 +402,10 @@ sourceTrack: MusicTrack,
 candidates: List<MusicTrack>,
 request: CrossProviderFallbackRequest,
 ): List<MusicTrack> {
-// Empty-duration / empty-artist candidates cannot be verified as the
-// same recording and are rejected outright (uploads included).
-val verifiable = candidates.filter { candidate ->
-(candidate.durationMs?: 0L) > 0L &&
-candidate.artists.any { it.name.isNotBlank()}
-}
+// 1.0.3 had no empty-duration/empty-artist pre-filter: Bilibili
+// uploader matches without a duration could still win. Ranking below
+// applies its own title/artist/duration rules per provider.
+val verifiable = candidates
 // 器乐/伴奏/翻唱/变速类一律不参与跨源匹配：这些版本时长往往和原曲
 // 一致，只靠标题/歌手/时长会被误判成原曲。原曲标题本身带该词时不受影响。
 val usable = verifiable.filterNot {
@@ -448,13 +452,8 @@ withTimeoutOrNull(budgetMs) {
 for (candidateQuality in qualities) {
 when (val attempt = playback.resolvePlayback(match, candidateQuality)) {
 is PlaybackResolution.Playable -> {
-val expiry = attempt.expiresAtEpochMs
-if (expiry != null && expiry <= System.currentTimeMillis()) {
-// Already-expired signed URL: discard, never revive it with a
-// fresh TTL and hand the player a dead link.
-lastReason = PlaybackFailureReason.Unavailable
-continue
-}
+// Expiry field advisory (1.0.3 accepted): misparsed expiry must
+// not discard the only matched source; engine invalidates on 403.
 return@withTimeoutOrNull MatchPlayback.Full(
 CrossProviderFallbackResult(
 source = provider.source,
@@ -475,7 +474,7 @@ preview = CrossProviderFallbackResult(
 source = provider.source,
 resourceId = match.id.value,
 url = attempt.url,
-requestHeaders = emptyMap(),
+requestHeaders = attempt.requestHeaders,
 expiresAtEpochMs = null,
 reportedActualQuality = null,
 isPreview = true,
@@ -495,15 +494,8 @@ lastReason = PlaybackFailureReason.LoginRequired
 is PlaybackResolution.Unavailable ->
 lastReason = PlaybackFailureReason.Unavailable
 }
-// Membership/region/copyright/login do not change with a
-// lower quality tier; only Unavailable/Preview may.
-if (lastReason == PlaybackFailureReason.Membership ||
-lastReason == PlaybackFailureReason.Region ||
-lastReason == PlaybackFailureReason.Copyright ||
-lastReason == PlaybackFailureReason.LoginRequired
-) {
-break
-}
+// 1.0.3 tried lower tiers after every non-playable answer; some
+// providers report membership at lossless but serve standard.
 }
 preview?.let { MatchPlayback.Preview(it)}
 ?: MatchPlayback.Failed(lastReason)

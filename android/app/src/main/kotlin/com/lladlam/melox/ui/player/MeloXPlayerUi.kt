@@ -534,7 +534,19 @@ class MeloXPlaybackUiState internal constructor(private val appContext: Context)
      */
     internal fun refreshProgress() {
         val player = controller ?: return
-        if (player.currentMediaItem == null) return
+        val currentItem = player.currentMediaItem ?: return
+        // Self-heal: title/mediaId/index are event-driven, this poll is
+        // progress-only. A single missed transition event (deck swap via
+        // MediaSession.setPlayer, session restart) used to freeze the
+        // mini-player/detail on the previous song for the whole track
+        // while progress tracked the real one. Detect divergence here
+        // (already read every tick) and full-refresh instead.
+        if (currentItem.mediaId != mediaId ||
+            player.currentMediaItemIndex != currentIndex
+        ) {
+            refresh(rebuildQueue = true)
+            return
+        }
         isPlaying = player.isPlaybackActiveForUi()
         positionMs = player.currentPosition.coerceAtLeast(0L)
         durationMs = player.duration

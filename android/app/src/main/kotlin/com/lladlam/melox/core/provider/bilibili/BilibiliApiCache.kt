@@ -114,7 +114,12 @@ class BilibiliApiCache private constructor(context: Context) {
 
         fun playbackExpiry(url: String, nowMs: Long = System.currentTimeMillis()): Long {
             val deadline = Regex("(?:[?&](?:deadline|expires)=)(\\d+)").find(url)?.groupValues?.get(1)?.toLongOrNull()
-            val parsed = deadline?.times(1_000L)?.minus(30_000L)
+            // Epoch seconds normally; a millisecond value must not be
+            // multiplied again into a far-future expiry that keeps a dead
+            // signed URL cached.
+            val parsed = deadline?.let {
+                (if (it > 100_000_000_000L) it else it * 1_000L) - 30_000L
+            }
             return parsed?.takeIf { it > nowMs } ?: nowMs + 90_000L
         }
 

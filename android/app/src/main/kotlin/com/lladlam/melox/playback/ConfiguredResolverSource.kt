@@ -37,7 +37,7 @@ internal class ConfiguredResolverSource(context: Context, private val kind: Reso
     ): ThirdPartyTrack? {
         val settings = ResolverSettingsStore.read(app, kind)
         for (candidate in resolverQualityFallbacks(quality)) {
-            if (System.currentTimeMillis() >= deadlineMs) return null
+            if (System.currentTimeMillis() >= deadlineMs) break
             // Manual play penetrates this identity's 429/transport
             // cooldown; prefetch respects it.
             val outcome = client.resolveOutcome(
@@ -68,43 +68,23 @@ internal class ConfiguredResolverSource(context: Context, private val kind: Reso
                     matchVerified = true,
                 )
             }
-            when {
-                outcome.httpStatus == 429 -> {
-                    // Same identity is rate-limited: do not burn the other
-                    // quality tiers or the CHKSZ cross-source call against it.
-                    throw PlaybackRateLimitedException(
-                        retryAfterMs = outcome.retryAfterMs,
-                        message = "${kind.label} rate limited",
-                    )
-                }
-                outcome.coolingDown -> return null
-                outcome.httpStatus == 401 -> {
-                    // Credential rejected: distinct from "no source".
-                    throw PlaybackStructuredException(PlaybackFailureReason.LoginRequired)
-                }
-                outcome.httpStatus == 403 -> {
-                    // Single-track rights failure: lower tiers hit the same
-                    // wall. Stop; identity itself is not banned (graded
-                    // cooldown in ResolverApiClient).
-                    return null
-                }
-                outcome.transportFailure || (outcome.httpStatus ?: 0) >= 500 -> {
-                    // Transport/server failure is not a quality problem.
-                    return null
-                }
-                // 200-but-no-URL is the only case where a lower tier may help.
-            }
+            // 1.0.3 tried every tier, then the CHKSZ cross-source call.
+            // Hard exits on 429/401/403/transport/cooldown killed that
+            // cross-source chance; break out of the tier loop instead and
+            // let the cross-source stage below run.
+            if (outcome.httpStatus == 429 || outcome.coolingDown ||
+                outcome.httpStatus == 401 || outcome.httpStatus == 403 ||
+                outcome.transportFailure || (outcome.httpStatus ?: 0) >= 500
+            ) break
         }
-        if (kind == ResolverKind.Chksz && track.id.source == MusicSource.Netease &&
-            System.currentTimeMillis() < deadlineMs
-        ) {
+        if (kind == ResolverKind.Chksz && track.id.source == MusicSource.Netease) {
             chksz.resolveCrossSource(
                 track.title,
                 track.artistText,
                 quality,
                 durationMs = track.durationMs,
                 penetrateCooldown = manualPlay,
-                deadlineMs = deadlineMs,
+                deadlineMs = maxOf(deadlineMs, System.currentTimeMillis() + 3_000L),
             )?.let { resolved ->
                 return ThirdPartyTrack(
                     url = resolved.url,

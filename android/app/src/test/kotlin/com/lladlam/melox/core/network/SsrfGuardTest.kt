@@ -68,6 +68,37 @@ class SsrfGuardTest {
     }
 
     @Test
+    fun dnsAnswersAllowFakeIpRangesButNotRealLanUla() {
+        // TUN fake-IP answers (Clash/Surge/sing-box defaults).
+        assertTrue(SsrfGuard.isAllowedDnsAnswer(java.net.InetAddress.getByName("198.18.0.5")))
+        assertTrue(SsrfGuard.isAllowedDnsAnswer(java.net.InetAddress.getByName("198.19.255.1")))
+        assertTrue(SsrfGuard.isAllowedDnsAnswer(java.net.InetAddress.getByName("fc00::1")))
+        assertTrue(SsrfGuard.isAllowedDnsAnswer(java.net.InetAddress.getByName("fc3f:ffff::1")))
+        // Real LAN / loopback / CGNAT answers stay blocked, and literal
+        // fake-IP hosts stay blocked even though DNS answers pass.
+        assertFalse(SsrfGuard.isAllowedDnsAnswer(java.net.InetAddress.getByName("fd00::1")))
+        assertFalse(SsrfGuard.isAllowedDnsAnswer(java.net.InetAddress.getByName("fc40::1")))
+        assertFalse(SsrfGuard.isAllowedDnsAnswer(java.net.InetAddress.getByName("192.168.1.1")))
+        assertFalse(SsrfGuard.isAllowedDnsAnswer(java.net.InetAddress.getByName("100.64.0.1")))
+        assertFalse(SsrfGuard.isAllowedLiteralUrl("http://198.18.0.5/audio", public))
+        assertFalse(SsrfGuard.isAllowedLiteralUrl("http://[fc00::1]/audio", public))
+    }
+
+    @Test
+    fun dnsAnswerFilteringKeepsAllowedSubsetOfMixedAnswers() {
+        val mixed = listOf("198.18.0.5", "fc00::5", "192.168.1.1", "8.8.8.8", "127.0.0.1")
+            .map { java.net.InetAddress.getByName(it) }
+        val allowed = SsrfGuard.filterAllowedDnsAnswers(mixed)
+        assertEquals(3, allowed.size)
+        assertTrue(allowed.all { SsrfGuard.isAllowedDnsAnswer(it) })
+        assertTrue(
+            SsrfGuard.filterAllowedDnsAnswers(
+                listOf(java.net.InetAddress.getByName("10.0.0.1")),
+            ).isEmpty(),
+        )
+    }
+
+    @Test
     fun stripsSensitiveHeadersOnlyForCleartext() {
         val headers = mapOf("Cookie" to "a=b", "Authorization" to "Bearer x", "Referer" to "https://example.com")
         assertEquals(

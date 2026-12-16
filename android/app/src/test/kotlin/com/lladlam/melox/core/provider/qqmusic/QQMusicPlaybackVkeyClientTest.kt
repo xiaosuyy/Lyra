@@ -1,6 +1,7 @@
 package com.lladlam.melox.core.provider.qqmusic
 
 import com.lladlam.melox.core.music.model.AudioQualityTier
+import com.lladlam.melox.core.music.model.PlaybackResolution
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -38,14 +39,15 @@ class QQMusicPlaybackVkeyClientTest {
         assertEquals(
             listOf(
                 AudioQualityTier.Lossless, AudioQualityTier.High,
-                AudioQualityTier.Standard, AudioQualityTier.Standard,
                 AudioQualityTier.Standard,
             ),
             candidates.map(QQPlaybackCandidate::actualTier),
         )
-        // AAC low tiers (C400/C200) are the last resort below M500 MP3.
+        // 1.0.3 candidate ladder (revert-to-working): no C400/C200 AAC
+        // tiers below M500 — they polluted the business-code set and
+        // added requests after the working ladder had already failed.
         assertEquals(
-            listOf("F000", "M800", "M500", "C400", "C200"),
+            listOf("F000", "M800", "M500"),
             candidates.map(QQPlaybackCandidate::prefix),
         )
     }
@@ -68,6 +70,20 @@ class QQMusicPlaybackVkeyClientTest {
     fun noPermissionBeatsGenericVkeyFailureInFinalReason() {
         val reason = linkedSetOf(104004, 104003).qqVkeyFinalReason().orEmpty()
         assertTrue(reason.contains("104003"))
+    }
+
+    @Test
+    fun vkeyFailureAloneIsLoginRequiredSoSlotRetryAndExpirySurface() {
+        // Expired musickey: every tier answers 104004, never a login error.
+        assertEquals(
+            PlaybackResolution.LoginRequired,
+            qqVkeyFailureResolution(setOf(104004), null, AudioQualityTier.Lossless),
+        )
+        // Genuine VIP gating (104003 present) stays membership.
+        assertEquals(
+            PlaybackResolution.SubscriptionRequired,
+            qqVkeyFailureResolution(setOf(104004, 104003), null, AudioQualityTier.Lossless),
+        )
     }
 
     @Test

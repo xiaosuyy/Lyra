@@ -170,13 +170,17 @@ internal object SsrfGuard {
         val addresses = runCatching { InetAddress.getAllByName(host).toList() }.getOrNull()
         // PublicOnly DNS answers use the same policy as the guarded DNS
         // clients (publicDns / RestrictedHttpClient), including the
-        // fake-IP 198.18/15 allowance: this pre-check rejecting what the
-        // fetch client would accept discarded CHKSZ/LX-artwork URLs for
-        // every fake-IP proxy user. Literal 198.18/15 hosts stay blocked
-        // by isAllowedLiteralUrl above.
-        return !addresses.isNullOrEmpty() && addresses.all {
-            if (policy == Policy.PublicOnly) isAllowedDnsAnswer(it)
-            else isAllowedAddress(it, policy)
+        // fake-IP allowances: this pre-check rejecting what the fetch
+        // client would accept discarded CHKSZ/LX-artwork URLs for
+        // every fake-IP proxy user. Literal fake-IP hosts stay blocked
+        // by isAllowedLiteralUrl above. The guarded clients filter the
+        // answer set down to allowed addresses before connecting, so
+        // one allowed answer is enough here; LanPeer callers connect
+        // to the unfiltered list, so every answer must pass there.
+        return !addresses.isNullOrEmpty() && if (policy == Policy.PublicOnly) {
+            addresses.any { isAllowedDnsAnswer(it) }
+        } else {
+            addresses.all { isAllowedAddress(it, policy) }
         }
     }
 
@@ -187,30 +191,51 @@ internal object SsrfGuard {
      */
     val publicDns: Dns = Dns { hostname ->
         if (isLocalhostName(hostname)) throw UnknownHostException("blocked host")
-        val addresses = Dns.SYSTEM.lookup(hostname)
-        if (addresses.isEmpty() || addresses.any { !isAllowedDnsAnswer(it) }) {
-            throw UnknownHostException("blocked host")
-        }
-        addresses
+        val allowed = filterAllowedDnsAnswers(Dns.SYSTEM.lookup(hostname))
+        if (allowed.isEmpty()) throw UnknownHostException("blocked host")
+        allowed
     }
 
     /**
+     * The subset of [addresses] a public-only client may connect to.
+     * Filtering instead of rejecting the whole answer set is equally
+     * SSRF-safe — blocked addresses are never handed to OkHttp, so no
+     * connect can reach them — while reject-if-any killed every
+     * third-party/LX/plugin stream whenever DNS returned a mixed set:
+     * dual-stack fake-IP (198.18/15 A plus fc00::/18 AAAA), a public
+     * AAAA next to a CGNAT/private A, or a PCDN node answering with
+     * one private address among public ones. Built-in sources use
+     * unguarded DNS and kept playing, which masked the failure as
+     * "only NetEase works" whenever the fallback chain was the path
+     * that had to carry a provider track.
+     */
+    fun filterAllowedDnsAnswers(addresses: List<InetAddress>): List<InetAddress> =
+        addresses.filter { isAllowedDnsAnswer(it) }
+
+    /**
      * DNS-answer policy for [publicDns]: public addresses, plus the
-     * 198.18.0.0/15 benchmarking range. That range is not routable to any
-     * LAN/loopback service; on device it only ever appears as a fake-IP
-     * answer from a local TUN proxy (Clash/Surge-style), which maps it
-     * back to the public hostname at connect time. Rejecting it made
-     * every third-party/LX/plugin stream fail for fake-IP users while
-     * built-in sources (unguarded DNS) worked. Literal 198.18/15 URLs
-     * stay blocked by [isAllowedLiteralHost] — only resolver answers
-     * for a hostname get this allowance.
+     * fake-IP ranges a local TUN proxy (Clash/Surge/sing-box-style)
+     * answers with — 198.18.0.0/15 for IPv4 and fc00::/18 for IPv6
+     * (the default fake-ip-range6; real LAN ULA addressing uses the
+     * locally-assigned fd00::/8, which stays blocked). Neither range
+     * is routable to a LAN/loopback service; the proxy maps the
+     * answer back to the public hostname at connect time. Rejecting
+     * them made every third-party/LX/plugin stream fail for fake-IP
+     * users while built-in sources (unguarded DNS) worked. Literal
+     * fake-IP URLs stay blocked by [isAllowedLiteralHost] — only
+     * resolver answers for a hostname get this allowance.
      */
     fun isAllowedDnsAnswer(address: InetAddress): Boolean {
         if (PluginHttpBroker.isPublicAddress(address)) return true
         val bytes = address.address
-        return bytes.size == 4 &&
-            (bytes[0].toInt() and 255) == 198 &&
-            (bytes[1].toInt() and 255) in 18..19
+        return when (bytes.size) {
+            4 -> (bytes[0].toInt() and 255) == 198 &&
+                (bytes[1].toInt() and 255) in 18..19
+            // fc00::/18: byte0 == 0xfc, top two bits of byte1 clear.
+            16 -> (bytes[0].toInt() and 255) == 0xfc &&
+                (bytes[1].toInt() and 0xc0) == 0
+            else -> false
+        }
     }
 
     /**
@@ -218,12 +243,21 @@ internal object SsrfGuard {
      * cleartext HTTP, where any on-path observer (or a downgrade redirect
      * target) can read them. Other headers (Referer, User-Agent, Range
      * tokens CDNs require) are left alone.
+     *
+     * The stripped set is the 1.0.3 set, deliberately: 1.2.x widened it
+     * to [CrossHostSensitiveHeaders] (x-api-key / x-emby-token /
+     * x-auth-token), which silently unauthenticated cleartext requests
+     * that legitimately carry those headers — e.g. a user-configured
+     * Jellyfin server on plain http://<LAN> whose stream/download
+     * headers carry X-Emby-Token. Cross-host redirects still strip the
+     * wider set via [stripCrossHostHeaders] / the RestrictedHttpClient
+     * network layer; only same-host cleartext keeps 1.0.3 behavior.
      */
     fun stripSensitiveHeaders(url: String, headers: Map<String, String>): Map<String, String> {
         val scheme = runCatching { URI(url.trim()).scheme?.lowercase(Locale.ROOT) }.getOrNull()
         if (scheme == "https") return headers
         return headers.filterKeys { name ->
-            name.lowercase(Locale.ROOT) !in CrossHostSensitiveHeaders
+            name.lowercase(Locale.ROOT) !in setOf("cookie", "authorization")
         }
     }
 
@@ -258,8 +292,9 @@ internal object SsrfGuard {
 
     /**
      * Public-only media client factory for third-party / LX / plugin media
-     * URLs: DNS answers with any non-public address are rejected at connect
-     * time (initial host and every redirect hop, closing the rebinding gap),
+     * URLs: DNS answers are filtered to public (or fake-IP) addresses at
+     * connect time (initial host and every redirect hop, closing the
+     * rebinding gap; see [filterAllowedDnsAnswers]),
      * no cookie jar / authenticator / shared cache is attached, and
      * credential headers are stripped on cross-origin redirects by
      * [RestrictedHttpClient]. The playback engine should route results

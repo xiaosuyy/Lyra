@@ -38,7 +38,6 @@ class ResolvedMediaDataSource(
     private var openedSpec: DataSpec? = null
     private var candidates: List<Uri> = emptyList()
     private var candidateIndex = 0
-    private var publicOnlyClient = false
     private var bytesRead = 0L
 
     override fun addTransferListener(transferListener: TransferListener) {
@@ -51,7 +50,6 @@ class ResolvedMediaDataSource(
         val info = dataSpec.customData as? ResolvedPlaybackInfo
             ?: return openDelegate(fallback.createDataSource(), dataSpec)
         openedSpec = dataSpec
-        publicOnlyClient = info.requiresPublicOnlyClient
         candidates = (listOf(dataSpec.uri) + info.backupUrls.map(Uri::parse))
             .distinct()
         bytesRead = 0L
@@ -129,9 +127,12 @@ class ResolvedMediaDataSource(
     private fun openCandidate(index: Int, position: Long, length: Long): Long {
         val spec = openedSpec ?: error("data source not opened")
         val uri = candidates[index]
-        val http = uri.scheme.equals("http", ignoreCase = true) ||
-            uri.scheme.equals("https", ignoreCase = true)
-        val factory = if (publicOnlyClient && http) publicOnly else fallback
+        // Revert-to-working: 1.0.3 fetched every resolved URL through the
+        // single media client. Routing third-party/LX URLs through the
+        // public-only client broke playback for fake-IP/proxy users whose
+        // DNS answers the guard rejects, while native sources kept
+        // playing. Backup-URL failover below is kept.
+        val factory = fallback
         val candidateSpec = spec.buildUpon()
             .setUri(uri)
             .setPosition(position)

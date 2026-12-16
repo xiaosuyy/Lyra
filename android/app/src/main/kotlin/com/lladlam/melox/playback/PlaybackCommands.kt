@@ -724,8 +724,16 @@ object PlaybackCommands {
                         NeteasePlaybackResolver.uriForSong(
                             songId = songId,
                             quality = effective,
-                            title = item.mediaMetadata.title?.toString(),
-                            artist = item.mediaMetadata.artist?.toString(),
+                            // Extras carry the real title/artist; metadata
+                            // title/artist may currently hold system-lyric
+                            // lines, and rebuilding the URI from those made
+                            // fallback search for the lyric text.
+                            title = item.mediaMetadata.extras
+                                ?.getString(PlaybackTrackIdentity.TitleExtra)
+                                ?: item.mediaMetadata.title?.toString(),
+                            artist = item.mediaMetadata.extras
+                                ?.getString(PlaybackTrackIdentity.ArtistExtra)
+                                ?: item.mediaMetadata.artist?.toString(),
                             durationMs = item.mediaMetadata.extras
                                 ?.getLong(PlaybackTrackIdentity.DurationMsExtra, 0L),
                         ),

@@ -62,31 +62,17 @@ internal class KugouAnonymousPlaybackClient(
             } else {
                 raw
             }
-            val ext = json.optString("extName").takeIf(String::isNotBlank)?.lowercase()
-                ?: secure.substringBefore('?').substringAfterLast('.', "")
-                    .lowercase().takeIf(String::isNotBlank)
-            // Tracker responses are untrusted input: https only, no
-            // userinfo, no literal private/loopback host, and a decodable
-            // extension whitelist (no ape).
-            if (!isValidatedTrackerUrl(secure, ext)) continue
+            // 1.0.3 behavior (revert-to-working): no extension-whitelist /
+            // URL validation gate. Tracker URLs are often extensionless
+            // signed paths; the whitelist rejected playable URLs whose
+            // extName was blank and whose path carried no audio suffix.
             return KugouAnonymousUrl(
                 url = secure,
                 bitRate = bitRate,
-                format = ext,
+                format = json.optString("extName").takeIf(String::isNotBlank),
             )
         }
         return null
-    }
-
-    private fun isValidatedTrackerUrl(value: String, ext: String?): Boolean {
-        if (!value.startsWith("https://", ignoreCase = true)) return false
-        if (ext !in setOf("mp3", "flac", "m4a", "aac", "ogg", "opus", "wav")) return false
-        val uri = runCatching { java.net.URI(value) }.getOrNull() ?: return false
-        if (uri.userInfo != null || uri.host.isNullOrBlank()) return false
-        return com.lladlam.melox.core.network.SsrfGuard.isAllowedLiteralHost(
-            uri.host,
-            com.lladlam.melox.core.network.SsrfGuard.Policy.PublicOnly,
-        )
     }
 
     private companion object {
@@ -133,9 +119,8 @@ internal fun kugouAnonymousQualityCandidates(quality: AudioQualityTier): List<St
     -> listOf("sq", "hq", "128")
 }
 
-internal fun kugouAnonymousActualTier(bitRate: Int?, format: String?): AudioQualityTier? = when {
+internal fun kugouAnonymousActualTier(bitRate: Int?, format: String?): AudioQualityTier = when {
     format.equals("flac", ignoreCase = true) -> AudioQualityTier.Lossless
     (bitRate ?: 0) >= 256_000 -> AudioQualityTier.High
-    (bitRate ?: 0) > 0 -> AudioQualityTier.Standard
-    else -> null
+    else -> AudioQualityTier.Standard
 }

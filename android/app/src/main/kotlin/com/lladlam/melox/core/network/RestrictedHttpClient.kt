@@ -38,9 +38,10 @@ internal object RestrictedHttpClient {
     internal class RealUrlTag(val url: HttpUrl)
 
     /**
-     * @param publicOnly when true, DNS answers containing a non-public
-     * address are rejected at connect time (initial host and every redirect
-     * hop). Used for LX script HTTP, which must never reach the LAN or
+     * @param publicOnly when true, DNS answers are filtered at connect
+     * time to public (or fake-IP) addresses only (initial host and every
+     * redirect hop; blocked answers are never handed to OkHttp). Used
+     * for LX script HTTP, which must never reach the LAN or
      * loopback; media playback keeps the unguarded variant because Jellyfin
      * and other user-configured LAN servers legitimately live there.
      */
@@ -89,10 +90,18 @@ internal object RestrictedHttpClient {
                     host == ALIAS_DOMAIN || host.endsWith(".$ALIAS_DOMAIN") -> throw UnknownHostException(host)
                     else -> upstreamDns.lookup(host)
                 }
-                if (publicOnly && (addresses.isEmpty() ||
-                        addresses.any { !SsrfGuard.isAllowedDnsAnswer(it) })
-                ) throw UnknownHostException("blocked host")
-                addresses
+                if (!publicOnly) {
+                    addresses
+                } else {
+                    // Filter, don't reject-if-any: blocked answers are
+                    // never handed to OkHttp, so no connect can reach
+                    // them, but a mixed answer set (dual-stack fake-IP,
+                    // public + CGNAT/private) must not kill the stream.
+                    // See SsrfGuard.filterAllowedDnsAnswers.
+                    SsrfGuard.filterAllowedDnsAnswers(addresses).ifEmpty {
+                        throw UnknownHostException("blocked host")
+                    }
+                }
             })
             .followRedirects(true)
             .followSslRedirects(true)

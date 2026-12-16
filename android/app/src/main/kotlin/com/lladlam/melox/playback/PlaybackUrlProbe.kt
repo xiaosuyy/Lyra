@@ -85,15 +85,16 @@ internal object PlaybackUrlProbe {
             if (!guard.isAllowedLiteralUrl(url, com.lladlam.melox.core.network.SsrfGuard.Policy.PublicOnly)) {
                 return@runCatching PlaybackProbeOutcome(PlaybackProbeVerdict.Rejected)
             }
+            // 1.0.3 probe semantics: plain GET, resolver headers as given
+            // (minus cleartext credentials). The Range probe + content-type
+            // plausibility gate rejected legitimate CDN answers (403 on
+            // Range, text/plain octet streams, chunked previews).
             val safeHeaders = guard.stripSensitiveHeaders(url, headers)
-                .filterKeys { !it.equals("Range", ignoreCase = true) }
             val request = Request.Builder()
                 .url(url)
                 .header("User-Agent", "MeloX-Android")
                 .tag(String::class.java, url)
                 .apply { safeHeaders.forEach { (name, value) -> header(name, value) } }
-                // Bounded Range probe: never pull a whole song to check it.
-                .header("Range", "bytes=0-1023")
                 .get()
                 .build()
             val call = client.newCall(request)
@@ -123,11 +124,6 @@ internal object PlaybackUrlProbe {
                     !response.isSuccessful -> PlaybackProbeOutcome(
                         PlaybackProbeVerdict.Rejected, response.code, contentType,
                     )
-                    !isPlausibleAudio(contentType, totalBytes ?: -1L) ->
-                        PlaybackProbeOutcome(
-                            PlaybackProbeVerdict.Rejected, response.code, contentType,
-                            totalBytes = totalBytes,
-                        )
                     else -> PlaybackProbeOutcome(
                         PlaybackProbeVerdict.Playable, response.code, contentType,
                         totalBytes = totalBytes,

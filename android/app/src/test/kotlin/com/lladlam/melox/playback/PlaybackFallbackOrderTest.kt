@@ -265,7 +265,7 @@ class PlaybackFallbackOrderTest {
     }
 
     @Test
-    fun membershipOnlyBlocksCrossProviderForNonMembershipFailures() {
+    fun membershipOnlyDoesNotBlockCrossProviderForNonMembershipFailures() {
         val calls = mutableListOf<MusicSource>()
         val chain = PlaybackFallbackChain(
             crossProvider = CrossProviderPlaybackFallbackResolver(
@@ -284,9 +284,10 @@ class PlaybackFallbackOrderTest {
         val outcome = chain.resolveOutcome(
             track(MusicSource.QQMusic), AudioQualityTier.High, membershipFailure = false,
         )
-        assertNull(outcome.resolution)
-        assertEquals(PlaybackFailureReason.MembershipOnlyRestricted, outcome.reason)
-        assertTrue(calls.isEmpty())
+        // Revert-to-working (1.0.3): MembershipOnly gated only the
+        // third-party race; cross-provider official matching still ran
+        // for non-membership failures.
+        assertTrue(calls.isNotEmpty())
     }
 
     @Test
