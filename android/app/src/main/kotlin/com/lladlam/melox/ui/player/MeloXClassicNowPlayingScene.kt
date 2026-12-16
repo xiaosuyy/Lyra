@@ -20,6 +20,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
@@ -50,6 +51,9 @@ internal fun MeloXClassicNowPlayingScene(
     onShowQuality: () -> Unit,
 ) {
     val window = rememberMeloXWindowInfo()
+    // 曲名菜单跳歌手/专辑前先收起播放页（与 iOS 壳同口径）；Classic 此前
+    // 没提供这个 local、曲名也只是纯文本 ⇒ Classic 下播放页无歌手入口。
+    CompositionLocalProvider(LocalMeloXPlayerCollapse provides onDismiss) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val wide = window.isLandscape || window.widthClass != MeloXWindowWidthClass.Compact
         val tabletPortrait = window.widthClass != MeloXWindowWidthClass.Compact && !window.isLandscape
@@ -81,7 +85,7 @@ internal fun MeloXClassicNowPlayingScene(
                         Modifier.weight(.46f).fillMaxWidth().classicArtworkGestures(state, page, onPageChanged).clip(RoundedCornerShape(18.dp)),
                     )
                     Column(Modifier.weight(.54f).widthIn(max = 560.dp), verticalArrangement = Arrangement.Center) {
-                        ClassicMetadata(state)
+                        ClassicMetadata(state, onPageChanged)
                         Spacer(Modifier.height(20.dp))
                         MeloXNowPlayingCoreControls(state, page, onPageChanged, onShowQuality)
                     }
@@ -93,7 +97,7 @@ internal fun MeloXClassicNowPlayingScene(
                         Modifier.size(if (tabletPortrait) 420.dp else minOf(availableWidth - 38.dp, availableHeight * .43f)).classicArtworkGestures(state, page, onPageChanged).clip(RoundedCornerShape(18.dp)),
                     )
                 }
-                ClassicMetadata(state)
+                ClassicMetadata(state, onPageChanged)
                 Spacer(Modifier.height(8.dp))
                 MeloXNowPlayingCoreControls(state, page, onPageChanged, onShowQuality)
             } else if (wide) {
@@ -119,7 +123,8 @@ internal fun MeloXClassicNowPlayingScene(
                     )
                 }
             } else {
-                ClassicMetadata(state)
+                // ClassicAlternatePage 自带曲名行，这里不再叠一份（此前竖屏
+                // 歌词/队列页两行曲名上下重复）。
                 ClassicAlternatePage(
                     state = state,
                     page = page,
@@ -130,6 +135,7 @@ internal fun MeloXClassicNowPlayingScene(
                 )
             }
         }
+    }
     }
 }
 
@@ -201,7 +207,7 @@ private fun ClassicAlternatePage(
     compactQueueControls: Boolean = false,
 ) {
     Column(modifier) {
-        ClassicMetadata(state)
+        ClassicMetadata(state, onPageChanged)
         Spacer(Modifier.height(12.dp))
         when (page) {
             MeloXNowPlayingPage.Lyrics -> MeloXIOSLyricsPanel(
@@ -230,9 +236,21 @@ private fun ClassicAlternatePage(
 }
 
 @Composable
-private fun ClassicMetadata(state: MeloXPlaybackUiState) {
-    Column(Modifier.fillMaxWidth()) {
-        Text(state.title, color = MaterialTheme.colorScheme.onSurface, fontSize = 23.sp, lineHeight = 28.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        Text(state.artist, color = MaterialTheme.colorScheme.onSurface.copy(alpha = .56f), fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-    }
+private fun ClassicMetadata(
+    state: MeloXPlaybackUiState,
+    onPageChanged: (MeloXNowPlayingPage) -> Unit,
+) {
+    // 与 iOS 壳共用曲名菜单（去歌手 / 去专辑 / 当前队列），颜色跟随 Classic
+    // 主题底色；此前 Classic 曲名是纯文本，歌手页在播放页内无入口。
+    MeloXPlaybackTitleMenu(
+        state = state,
+        onOpenQueue = { onPageChanged(MeloXNowPlayingPage.Queue) },
+        modifier = Modifier.fillMaxWidth(),
+        titleSize = 23.sp,
+        titleLineHeight = 28.sp,
+        artistSize = 16.sp,
+        artistLineHeight = 20.sp,
+        titleColor = MaterialTheme.colorScheme.onSurface,
+        artistColor = MaterialTheme.colorScheme.onSurface.copy(alpha = .56f),
+    )
 }

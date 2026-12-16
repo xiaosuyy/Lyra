@@ -63,7 +63,13 @@ object MeloXPlaybackStatsStore {
         val durationMs: Long = 0L,
     )
 
-    fun clearedAt(context: Context): Long = prefs(context).getLong(KeyClearedAt, 0L)
+    /** External wholesale replacement (local backup import): refresh UI. */
+    fun notifyExternalChange() { revisionState.intValue++ }
+
+    fun clearedAt(context: Context): Long =
+        // Defensive: a wrong-typed value (old backup / repurposed key)
+        // must not ClassCastException on every stats read.
+        (prefs(context).all[KeyClearedAt] as? Number)?.toLong() ?: 0L
 
     fun trackStats(context: Context): List<TrackStat> = synchronized(writeLock) { readTracks(context) }
 
@@ -274,7 +280,7 @@ object MeloXPlaybackStatsStore {
                 add(
                     TrackStat(
                         key,
-                        value.optInt("playCount"),
+                        value.optInt("playCount").coerceIn(0, 1_000_000),
                         value.optLong("lastPlayedAt"),
                         name = value.optString("name"),
                         artist = value.optString("artist"),
@@ -319,7 +325,7 @@ object MeloXPlaybackStatsStore {
                     DayBucket(
                         value.optLong("dayStartAt"),
                         key,
-                        value.optInt("playCount"),
+                        value.optInt("playCount").coerceIn(0, 1_000_000),
                         name = value.optString("name"),
                         artist = value.optString("artist"),
                         album = value.optString("album"),

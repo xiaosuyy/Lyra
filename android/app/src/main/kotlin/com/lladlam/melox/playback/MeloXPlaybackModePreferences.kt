@@ -49,27 +49,30 @@ object MeloXPlaybackModePreferences {
     internal fun preferences(context: Context) =
         context.applicationContext.getSharedPreferences(NAME, Context.MODE_PRIVATE)
 
+    // Type-safe reads: a value persisted by an older build under a
+    // different type makes getBoolean/getInt throw ClassCastException;
+    // initialize() runs in Service.onCreate, so that would crash-loop.
+    private fun bool(context: Context, key: String): Boolean =
+        runCatching { preferences(context).getBoolean(key, false) }.getOrDefault(false)
+
     /** Loads the process snapshot once so playback hot paths never poll SharedPreferences. */
     fun initialize(context: Context) {
         val preferences = preferences(context)
-        MeloXPlaybackModeRuntime.shuffleEnabled = preferences.getBoolean(KEY_SHUFFLE, false)
-        MeloXPlaybackModeRuntime.autoplayEnabled = preferences.getBoolean(KEY_AUTOPLAY, false)
-        MeloXPlaybackModeRuntime.autoMixEnabled = preferences.getBoolean(KEY_AUTOMIX, false)
-        MeloXPlaybackModeRuntime.heartModeEnabled = preferences.getBoolean(KEY_HEART, false)
-        MeloXPlaybackModeRuntime.smartQueueEnabled = preferences.getBoolean(KEY_SMART_QUEUE, false)
+        MeloXPlaybackModeRuntime.shuffleEnabled = runCatching { preferences.getBoolean(KEY_SHUFFLE, false) }.getOrDefault(false)
+        MeloXPlaybackModeRuntime.autoplayEnabled = runCatching { preferences.getBoolean(KEY_AUTOPLAY, false) }.getOrDefault(false)
+        MeloXPlaybackModeRuntime.autoMixEnabled = runCatching { preferences.getBoolean(KEY_AUTOMIX, false) }.getOrDefault(false)
+        MeloXPlaybackModeRuntime.heartModeEnabled = runCatching { preferences.getBoolean(KEY_HEART, false) }.getOrDefault(false)
+        MeloXPlaybackModeRuntime.smartQueueEnabled = runCatching { preferences.getBoolean(KEY_SMART_QUEUE, false) }.getOrDefault(false)
     }
 
     fun shuffle(context: Context): Boolean =
-        preferences(context)
-            .getBoolean(KEY_SHUFFLE, false)
+        bool(context, KEY_SHUFFLE)
 
     fun autoplay(context: Context): Boolean =
-        preferences(context)
-            .getBoolean(KEY_AUTOPLAY, false)
+        bool(context, KEY_AUTOPLAY)
 
     fun autoMix(context: Context): Boolean =
-        preferences(context)
-            .getBoolean(KEY_AUTOMIX, false)
+        bool(context, KEY_AUTOMIX)
 
     fun setShuffle(context: Context, enabled: Boolean) {
         MeloXPlaybackModeRuntime.shuffleEnabled = enabled
@@ -84,8 +87,7 @@ object MeloXPlaybackModePreferences {
     }
 
     fun heartMode(context: Context): Boolean =
-        preferences(context)
-            .getBoolean(KEY_HEART, false)
+        bool(context, KEY_HEART)
 
     fun setHeartMode(context: Context, enabled: Boolean) {
         MeloXPlaybackModeRuntime.heartModeEnabled = enabled
@@ -121,8 +123,7 @@ object MeloXPlaybackModePreferences {
     }
 
     fun smartQueue(context: Context): Boolean =
-        preferences(context)
-            .getBoolean(KEY_SMART_QUEUE, false)
+        bool(context, KEY_SMART_QUEUE)
 
     fun setSmartQueue(context: Context, enabled: Boolean) {
         MeloXPlaybackModeRuntime.smartQueueEnabled = enabled

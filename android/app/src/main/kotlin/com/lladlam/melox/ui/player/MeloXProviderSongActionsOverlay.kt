@@ -123,6 +123,8 @@ internal fun MeloXProviderSongActionsOverlay(
     onShowSkyline: (() -> Unit)? = null,
     track: MusicTrack? = null,
     onEditPlaylistTrack: (() -> Unit)? = null,
+    // 与网易云浮层同名参数：左滑「添加到歌单」打开后直接停在加歌单页。
+    openAddToPlaylist: Boolean = false,
 ) {
     // Route by SOURCE: a NetEase track always gets the full NetEase menu and
     // the NetEase download store, even if an entry point handed it here.
@@ -148,6 +150,7 @@ internal fun MeloXProviderSongActionsOverlay(
             onNavigateSearch = onNavigateSearch,
             onShowSkyline = onShowSkyline,
             onEditPlaylistTrack = onEditPlaylistTrack,
+            openAddToPlaylist = openAddToPlaylist,
         )
         return
     }
@@ -304,6 +307,14 @@ internal fun MeloXProviderSongActionsOverlay(
             writablePlaylists = emptyList()
         }
         playlistsLoading = false
+    }
+
+    // 左滑「添加到歌单」直接落到加歌单页（与网易云浮层同口径）。
+    LaunchedEffect(visible, openAddToPlaylist) {
+        if (visible && openAddToPlaylist) {
+            page = ProviderSongActionPage.Playlists
+            loadPlaylists()
+        }
     }
 
     // 海报预览替换操作面板；取消/完成分享只收起预览，回到操作面板，

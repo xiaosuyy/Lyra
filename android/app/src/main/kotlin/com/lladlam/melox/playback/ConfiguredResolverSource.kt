@@ -60,10 +60,12 @@ internal class ConfiguredResolverSource(context: Context, private val kind: Reso
                     expiresAtEpochMs = System.currentTimeMillis() + ResolverUrlTtlMs,
                     isPreview = outcome.isPreview || shortClip,
                     previewDurationMs = outcome.previewDurationMs,
-                    // UNM matches server-side across catalogues with no
-                    // strict title/artist/duration proof here: unverified,
-                    // so it must not race ahead of strict cross-source.
-                    matchVerified = kind != ResolverKind.Unm,
+                    // UNM resolves by NetEase song id (/match?id=), the
+                    // same id-based trust as Meting/CHKSZ direct resolves.
+                    // Marking it unverified made a user-configured UNM
+                    // source structurally unable to ever win (held
+                    // unverified results are never played or downloaded).
+                    matchVerified = true,
                 )
             }
             when {
@@ -102,6 +104,7 @@ internal class ConfiguredResolverSource(context: Context, private val kind: Reso
                 quality,
                 durationMs = track.durationMs,
                 penetrateCooldown = manualPlay,
+                deadlineMs = deadlineMs,
             )?.let { resolved ->
                 return ThirdPartyTrack(
                     url = resolved.url,

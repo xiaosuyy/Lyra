@@ -37,7 +37,7 @@ class MeloXApplication : Application() {
             add(com.lladlam.melox.core.plugin.PluginArtworkFetcher.Factory(context))
             // Route artwork through the shared client so Jellyfin header
             // auth + user-server trust apply to covers too.
-            add(coil3.network.okhttp.OkHttpNetworkFetcherFactory(callFactory = { MeloXHttpClient.shared }))
+            add(coil3.network.okhttp.OkHttpNetworkFetcherFactory(callFactory = { MeloXHttpClient.artwork }))
         }.build() }
         com.lladlam.melox.core.plugin.MeloXPlugins.start(this)
         // 让 Compose 侧的整页转场（首页 / 搜索 / 资料库 / 播客的一镜到底）跟随**与系统

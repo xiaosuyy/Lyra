@@ -678,19 +678,6 @@ private fun NeteaseHomeDataScreen(
         }
     }
 
-    val sonifyEntrances = remember(activeAction) {
-        listOf(
-            SonifyRecommendEntrance(
-                key = "netease-heart",
-                title = "心动模式",
-                subtitle = "喜欢与惊喜交替播放",
-                colors = listOf(Color(0xFFFF6EAC), Color(0xFF9B5DE5)),
-                icon = MeloXSymbol.HeartPulse,
-                loading = activeAction == "心动模式",
-                onClick = { playRealtimeRecommendation("心动模式") },
-            ),
-        )
-    }
 
     val account = session.profile?.let { profile ->
         HomeAccountUi(
@@ -701,7 +688,15 @@ private fun NeteaseHomeDataScreen(
                 ?: stringResource(R.string.home_profile_subtitle),
             onClick = { MeloXAccountActivity.launch(hostContext, profile.userId) },
         )
-    }
+    } ?: HomeAccountUi(
+        // 未登录/profile 未拉回时此前 account=null，首页右上角什么都没有，
+        // 登录入口在首页无处可点（provider 首页一直有兜底按钮）。落到设置页
+        // 的账号与服务（onOpenSettings），与 provider 分支同口径。
+        name = if (session.isLoggedIn) "网易云音乐" else "未登录",
+        avatarUrl = null,
+        subtitle = "点按前往账号与服务",
+        onClick = onOpenSettings,
+    )
 
     // 快捷入口处理抽成本地函数：歌单页错误态的「重试」也要走同一条链路。
     fun handleQuickAction(action: String) {
@@ -882,6 +877,46 @@ private fun NeteaseHomeDataScreen(
                 }
             }
             activeAction = null
+        }
+    }
+
+    // Sonify 外观没有经典快捷入口行（MeloXHomeLayout 里 QuickActions 被丢弃），
+    // 入口卡必须补齐经典行全部动作——此前网易云只放心动模式一张卡，每日推荐/
+    // 热歌榜/私人雷达/私人漫游/相似歌曲/听歌识曲/私信/播客/下载/云盘在 Sonify
+    // 首页全部无入口（provider 分支已补识曲/下载，网易云分支漏补）。显隐口径与
+    // HomeQuickActions 一致（placement 开关）。
+    val sonifyEntrances = buildList {
+        fun entrance(
+            key: String,
+            action: String,
+            subtitle: String,
+            colors: List<Color>,
+            icon: MeloXSymbol,
+        ) = SonifyRecommendEntrance(
+            key = key,
+            title = action,
+            subtitle = subtitle,
+            colors = colors,
+            icon = icon,
+            loading = activeAction == action,
+            onClick = { handleQuickAction(action) },
+        )
+        add(entrance("netease-daily", "每日推荐", "根据你的口味更新", listOf(Color(0xFFFF5B8A), Color(0xFFFF3147)), MeloXSymbol.Calendar))
+        add(entrance("netease-hot", "热歌榜", "大家都在听", listOf(Color(0xFFFFA14A), Color(0xFFFF5A36)), MeloXSymbol.Flame))
+        add(entrance("netease-heart", "心动模式", "喜欢与惊喜交替播放", listOf(Color(0xFFFF6EAC), Color(0xFF9B5DE5)), MeloXSymbol.HeartPulse))
+        add(entrance("netease-radar", "私人雷达", "你的专属雷达歌单", listOf(Color(0xFF6B7BFF), Color(0xFF8C52FF)), MeloXSymbol.RadioWaves))
+        add(entrance("netease-roam", "私人漫游", "随便听听", listOf(Color(0xFF26C6DA), Color(0xFF4285F4)), MeloXSymbol.Walk))
+        add(entrance("netease-similar", "相似歌曲", "与正在播放相似", listOf(Color(0xFF58C9A3), Color(0xFF159D9A)), MeloXSymbol.List))
+        add(entrance("netease-recognition", "听歌识曲", "识别正在播放的歌曲", listOf(Color(0xFF7B61FF), Color(0xFF36C5F0)), MeloXSymbol.Microphone))
+        add(entrance("netease-messages", "私信", "网易云好友消息", listOf(Color(0xFFFF6B8B), Color(0xFFFF3B30)), MeloXSymbol.Mail))
+        if (MeloXSettingsRuntime.podcastsEnabled && MeloXSettingsRuntime.podcastsHomePlacement) {
+            add(entrance("netease-podcasts", "播客", "订阅与精选播客", listOf(Color(0xFF8B5CF6), Color(0xFFEC4899)), MeloXSymbol.RadioWaves))
+        }
+        if (MeloXSettingsRuntime.downloadsEnabled && MeloXSettingsRuntime.downloadsHomePlacement) {
+            add(entrance("netease-downloads", "下载", "已下载的歌曲", listOf(Color(0xFF0EA5E9), Color(0xFF14B8A6)), MeloXSymbol.Download))
+        }
+        if (MeloXSettingsRuntime.cloudMusicEnabled && MeloXSettingsRuntime.cloudHomePlacement) {
+            add(entrance("netease-cloud", "云盘", "网易云音乐云盘", listOf(Color(0xFF64748B), Color(0xFF6366F1)), MeloXSymbol.Storage))
         }
     }
 
@@ -1984,6 +2019,9 @@ private fun NeteaseExploreDataScreen() {
             SonifyExploreFeed(
                 accountKey = accountKey,
                 categories = visibleCategories.filterNot { it == "播客" },
+                // 经典发现页有「播客」分类，Sonify 此前直接 filterNot 掉，
+                // Sonify 下发现页无播客入口；改为 feed 内一个播客分区入口。
+                showPodcast = "播客" in visibleCategories,
                 load = { client.explorePlaylists(it) },
                 onCollection = {
                     onDetailSelected()

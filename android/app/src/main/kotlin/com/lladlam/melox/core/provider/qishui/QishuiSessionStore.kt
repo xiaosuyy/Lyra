@@ -27,12 +27,28 @@ object QishuiSessionStore {
         "melox_qishui_session",
     )
 
+    // Identity minted while the encrypted store is on its in-memory
+    // fallback. It must never be written through: the fallback replay
+    // would overwrite the real device/install id once the keystore
+    // recovers, silently rotating this device's identity.
+    private val ephemeralIdentity = mutableMapOf<String, String>()
+
     @Synchronized
     fun read(context: Context): QishuiSession {
         val prefs = preferences(context)
-        fun identity(key: String): String = prefs.getString(key, null)?.takeIf(String::isNotBlank) ?: run {
+        fun identity(key: String): String {
+            prefs.getString(key, null)?.takeIf(String::isNotBlank)?.let {
+                ephemeralIdentity.remove(key)
+                return it
+            }
             val random = SecureRandom()
-            buildString { repeat(16) { append(random.nextInt(10)) } }.also { prefs.edit().putString(key, it).apply() }
+            val fresh = buildString { repeat(16) { append(random.nextInt(10)) } }
+            if (!SecureSessionPreferences.isDurable(prefs)) {
+                return ephemeralIdentity.getOrPut(key) { fresh }
+            }
+            ephemeralIdentity.remove(key)
+            prefs.edit().putString(key, fresh).apply()
+            return fresh
         }
         return QishuiSession(
             sessionId = prefs.getString("sessionid", "").orEmpty(),

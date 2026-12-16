@@ -407,10 +407,18 @@ fun SettingsScreen(
                 it.contains(normalized) || normalized.contains(it)
             }
         if (accountCardMatches) {
-            if (sourceId.builtIn == null) com.lladlam.melox.ui.provider.PluginServiceSection() else SettingsAccountCard(
+            // Plugin main source must not hide the account card: WebDAV and
+            // the music-services page (the only way back to a built-in
+            // source) stay reachable, plugin accounts go below it.
+            SettingsAccountCard(
+                onOpenAccount = onOpenAccount,
                 onOpenWebDavAccount = { MeloXSettingsDetailActivity.launch(context, SettingsRoute.WebDav, source) },
                 onOpenServices = onOpenServices,
             )
+            if (sourceId.builtIn == null) {
+                Spacer(Modifier.height(16.dp))
+                com.lladlam.melox.ui.provider.PluginServiceSection()
+            }
             Spacer(Modifier.height(24.dp))
         }
 
@@ -467,6 +475,31 @@ fun SettingsScreen(
             SettingsResetCard()
             Spacer(Modifier.height(18.dp))
             if (session.isLoggedIn) {
+                // Logout is destructive and was firing on a single tap here,
+                // unlike every other logout entry which confirms first.
+                var pendingLogoutAll by remember { mutableStateOf<Boolean?>(null) }
+                val lastPendingLogoutAll = rememberLastNonNull(pendingLogoutAll)
+                MeloXGlassDialog(visible = pendingLogoutAll != null, onDismiss = { pendingLogoutAll = null }) {
+                    lastPendingLogoutAll?.let { all ->
+                        MeloXGlassDialogScaffold(
+                            title = if (all) "全部退出网易云？" else "退出网易云主账号？",
+                            body = MeloXAccountSessionActions.logoutCopy(context, MusicSource.Netease) +
+                                if (all) "\n\n将同时退出主账号与播放账号。" else "",
+                            cancelText = stringResource(R.string.action_cancel),
+                            onCancel = { pendingLogoutAll = null },
+                            confirmText = if (all) "全部退出" else "退出登录",
+                            confirmTier = MeloXDialogButtonTier.Destructive,
+                            onConfirm = {
+                                if (all) {
+                                    MeloXAccountSessionActions.logoutAll(context, MusicSource.Netease, session)
+                                } else {
+                                    MeloXAccountSessionActions.logoutMain(context, MusicSource.Netease, session)
+                                }
+                                pendingLogoutAll = null
+                            },
+                        )
+                    }
+                }
                 // RetainedInvalidation.version 让过期标记变化时本区重组。
                 val expiryRevision = RetainedInvalidation.version
                 if (remember(expiryRevision) {
@@ -489,16 +522,12 @@ fun SettingsScreen(
                         lineHeight = 17.sp,
                         color = MaterialTheme.colorScheme.onBackground.copy(alpha = .58f),
                     )
-                    SettingsDangerButton("退出主账号") {
-                        MeloXAccountSessionActions.logoutMain(context, MusicSource.Netease, session)
-                    }
+                    SettingsDangerButton("退出主账号") { pendingLogoutAll = false }
                     Spacer(Modifier.height(10.dp))
-                    SettingsDangerButton("全部退出（主账号 + 播放账号）") {
-                        MeloXAccountSessionActions.logoutAll(context, MusicSource.Netease, session)
-                    }
+                    SettingsDangerButton("全部退出（主账号 + 播放账号）") { pendingLogoutAll = true }
                 } else {
                     SettingsDangerButton(stringResource(R.string.settings_sign_out)) {
-                        MeloXAccountSessionActions.logoutMain(context, MusicSource.Netease, session)
+                        pendingLogoutAll = false
                     }
                 }
             }
@@ -530,6 +559,7 @@ private fun SettingsSearchField(value: String, onValueChange: (String) -> Unit) 
 
 @Composable
 private fun SettingsAccountCard(
+    onOpenAccount: (() -> Unit)? = null,
     onOpenWebDavAccount: () -> Unit,
     onOpenServices: (() -> Unit)?,
 ) {
@@ -538,6 +568,15 @@ private fun SettingsAccountCard(
     val storage = remember(context) { WebDavSyncManager.get(context).storage() }
     SettingsGroupTitle(stringResource(R.string.accessibility_account))
     MeloXIosGroupedList(surfaceColor = MaterialTheme.colorScheme.surface) {
+        if (onOpenAccount != null) {
+            MeloXIosListRow(
+                title = "网易云账号",
+                leading = { SettingsLeadingIcon(MeloXSymbol.Person, variant = MeloXSymbolVariant.Emphasized) },
+                chevronTint = accent,
+                onClick = onOpenAccount,
+                showTopSeparator = false,
+            )
+        }
         if (storage.isConfigured()) {
             // WebDAV 账号行：profile 本体是 SharedPreferences 快照（非状态），
             // 必须显式订阅 [WebDavAccountProfileStore.revision] 才会在改名/换头像/
@@ -566,7 +605,7 @@ private fun SettingsAccountCard(
                 detail = "WebDAV",
                 chevronTint = accent,
                 onClick = onOpenWebDavAccount,
-                showTopSeparator = false,
+                showTopSeparator = onOpenAccount != null,
             )
         } else {
             MeloXIosListRow(
@@ -574,7 +613,7 @@ private fun SettingsAccountCard(
                 leading = { SettingsLeadingIcon(MeloXSymbol.Person, variant = MeloXSymbolVariant.Emphasized) },
                 chevronTint = accent,
                 onClick = onOpenWebDavAccount,
-                showTopSeparator = false,
+                showTopSeparator = onOpenAccount != null,
             )
         }
         if (onOpenServices != null) {
@@ -632,7 +671,13 @@ internal fun SettingsDetailScreen(route: SettingsRoute, source: MusicSource, ses
                     SettingsRoute.Recognition -> MeloXRecognitionPanel(context)
                     SettingsRoute.Messages -> MessagesSettings(context)
                     SettingsRoute.ListenTogether -> ListenTogetherSettings(context)
-                    SettingsRoute.KugouLiteVip -> if (source == MusicSource.KugouLite) KugouLiteVipSettings()
+                    SettingsRoute.KugouLiteVip -> {
+                        if (source == MusicSource.KugouLite) {
+                            KugouLiteVipSettings()
+                        } else {
+                            SettingsInfoCard("此页仅适用于酷狗概念版音源。请先在「音乐服务」中切换到酷狗概念版，再回来签到领取会员。")
+                        }
+                    }
                     SettingsRoute.Content -> ContentSettings(context)
                     SettingsRoute.Storage -> StorageSettings(context)
                     SettingsRoute.TabLayout -> TabLayoutSettings(context)
@@ -1370,6 +1415,7 @@ private fun WebDavAccountSettings(context: android.content.Context, source: Musi
             confirmTier = MeloXDialogButtonTier.Destructive,
             onConfirm = {
                 storage.clearAll()
+                allowInsecureTls = false
                 WebDavAccountProfileStore.clearAll(context)
                 statusMessage = null
                 errorMessage = null
@@ -1584,7 +1630,7 @@ private fun WebDavArtistsPage(context: android.content.Context) {
                 )
             }
             Text(
-                "跨设备同步关注的艺人，点一条可取消关注",
+                "跨设备同步关注的艺人，点一条查看艺人页（在艺人页可取消关注）",
                 modifier = Modifier.padding(top = 4.dp),
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = .55f),
@@ -2201,13 +2247,15 @@ private fun ExperimentalSettings(context: android.content.Context, source: Music
                 fontSizeSp = 12,
             )
         }
-        mcpError?.let {
-            MeloXInlineMessageText(
-                MeloXInlineMessage.error(stringResource(R.string.settings_mcp_failed, it)),
-                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                fontSizeSp = 12,
-            )
-        }
+    }
+    // Outside the mcpEnabled block: a bind failure leaves the toggle off,
+    // and the error is the only explanation for it flipping back.
+    mcpError?.let {
+        MeloXInlineMessageText(
+            MeloXInlineMessage.error(stringResource(R.string.settings_mcp_failed, it)),
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+            fontSizeSp = 12,
+        )
     }
     Spacer(Modifier.height(10.dp))
     var playbackEnabled by remember { mutableStateOf(PlaybackAccountStore.isEnabled(context)) }
@@ -5379,6 +5427,12 @@ private fun DeveloperSettings() {
             MeloXSettingsPreferences.setBoolean(context, "developer_automix_diagnostics", it)
         }
         if (diagnosticsVisible) {
+            Spacer(Modifier.height(8.dp))
+            SettingsInfoCard(
+                "进行中 ${diagnostics.activeAnalyses} · 已完成 ${diagnostics.completedAnalyses} · " +
+                    "失败 ${diagnostics.failedAnalyses} · 内存缓存 ${diagnostics.memoryCacheEntries} 条\n" +
+                    diagnostics.lastStatus,
+            )
             Spacer(Modifier.height(8.dp))
             SettingsActionButton(stringResource(R.string.settings_dev_refresh)) { diagnostics = MeloXAutoMixDiagnostics.snapshot() }
             Spacer(Modifier.height(10.dp))

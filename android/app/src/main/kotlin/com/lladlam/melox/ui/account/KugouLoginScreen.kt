@@ -93,8 +93,10 @@ fun KugouLoginScreen(
         lifecycle.addObserver(observer)
         onDispose { lifecycle.removeObserver(observer) }
     }
-    LaunchedEffect(refreshToken, resumed) {
-        if (!resumed) return@LaunchedEffect
+    // Not keyed on resumed: returning from the Kugou app must not rebuild
+    // (and invalidate) a QR code the user may already have scanned.
+    LaunchedEffect(refreshToken) {
+        while (!resumed) delay(300)
         error = null
         stateText = resources.getString(R.string.account_kugou_generating)
         val created = runCatching { client.createQrSession() }

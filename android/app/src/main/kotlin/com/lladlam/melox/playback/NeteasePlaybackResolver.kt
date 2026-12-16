@@ -52,7 +52,7 @@ class NeteasePlaybackResolver(
     private val providerLocalSourceProvider: (MusicResourceId) -> Uri? = { null },
     private val crossProviderFallback: CrossProviderPlaybackFallbackResolver? = null,
     private val providerPlaybackEnabled: (com.lladlam.melox.core.music.model.MusicSource) -> Boolean = { true },
-    private val thirdPartySourcesEnabled: () -> Boolean = { true },
+    private val fallbackEnabled: () -> Boolean = { true },
     private val thirdPartyResolver: ThirdPartyPlaybackResolver? = null,
     private val secondaryResolver: PlaybackSecondaryResolver? = null,
     /** See ProviderPlaybackResolver.onAuthFailure (playback-slot bypass + one main retry). */
@@ -832,7 +832,7 @@ class NeteasePlaybackResolver(
                 localSourceProvider = providerLocalSourceProvider,
                 authKeyProvider = ProviderPlaybackRuntime::authKey,
                 providerPlaybackEnabled = providerPlaybackEnabled,
-                thirdPartySourcesEnabled = thirdPartySourcesEnabled,
+                fallbackEnabled = fallbackEnabled,
                 crossProviderFallback = crossProviderFallback,
                 thirdPartyResolver = thirdPartyResolver,
                 secondaryResolver = secondaryResolver,

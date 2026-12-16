@@ -421,6 +421,7 @@ fun LibraryScreen(
     var selectedPlaylist by rememberRetainedPageState(source, accountKey) { mutableStateOf<NeteasePlaylistSummary?>(null) }
     var savedAlbums by rememberRetainedPageState(source, accountKey) { mutableStateOf<List<MusicAlbumSummary>>(emptyList()) }
     var followedArtists by rememberRetainedPageState(source, accountKey) { mutableStateOf<List<MusicArtistSummary>>(emptyList()) }
+    var collectionsLoadAttempted by remember(source, accountKey) { mutableStateOf(false) }
     var selectedAlbum by rememberRetainedPageState(source, accountKey) { mutableStateOf<MusicAlbumSummary?>(null) }
     var selectedArtist by rememberRetainedPageState(source, accountKey) { mutableStateOf<MusicArtistSummary?>(null) }
     var showLocalRecommendations by rememberSaveable(source) { mutableStateOf(false) }
@@ -571,10 +572,12 @@ fun LibraryScreen(
             if (source == MusicSource.Local) {
                 runCatching {
                     withContext(Dispatchers.IO) {
-                        val tracks = (provider as? LocalAggregationCapability)
-                            ?.aggregationTracks(page = 1, pageSize = 200)
-                            ?.items
+                        val aggregation = provider as? LocalAggregationCapability
                             ?: error("本地音乐库能力不可用")
+                        // 全量分页：只取第一页会让本地歌曲页静默截断在 200 首。
+                        val tracks = loadAllMusicPages(key = { it.id }) { page ->
+                            aggregation.aggregationTracks(page = page, pageSize = 200)
+                        }
                         providerAccount = MusicAccountSummary(
                             source = MusicSource.Local,
                             id = "local",
@@ -884,6 +887,21 @@ fun LibraryScreen(
         }
     }
 
+    // 经典专辑/艺人只在 refreshLibrary 里填充；快照命中新鲜缓存时冷启动
+    // 不刷新，两页会恒空且空态无重试。进入这两页且两表皆空时补拉一次
+    // （attempted 防真空账号反复请求；下拉刷新仍可手动重试）。
+    LaunchedEffect(selectedPage, source, accountKey, sonifyAppearance, loading) {
+        if (!sonifyAppearance &&
+            (selectedPage == MeloXLibraryPage.Albums ||
+                selectedPage == MeloXLibraryPage.Artists) &&
+            savedAlbums.isEmpty() && followedArtists.isEmpty() &&
+            !collectionsLoadAttempted && !loading
+        ) {
+            collectionsLoadAttempted = true
+            refreshLibrary()
+        }
+    }
+
     LaunchedEffect(
         source,
         MeloXSettingsRuntime.podcastsEnabled,
@@ -904,14 +922,17 @@ fun LibraryScreen(
 
     // Sonify 版音乐库恒有本地区五条（我喜欢/歌曲/艺人/歌单/最近播放），
     // 未登录也照常显示，所以登录占位只在传统外观下拦截。
-    if (!sonifyAppearance && source == MusicSource.Netease && !session.isLoggedIn && !MeloXUnifiedFavorites.enabled(appContext)) {
+    // 强制页（Downloads tab / 工具页）是本机数据，未登录也必须直达：
+    // 登录门控在这里拦截会让下载页在经典外观下变成登录页（与 Sonify 不一致）。
+    val forcedDownloads = forcedPageName == MeloXLibraryPage.Downloads.name
+    if (!forcedDownloads && !sonifyAppearance && source == MusicSource.Netease && !session.isLoggedIn && !MeloXUnifiedFavorites.enabled(appContext)) {
         MeloXLibraryLoginUnavailable(onLogin, source)
         return
     }
     // 未登录门控：provider 无账号时直接给登录入口。旧条件要求
     // errorMessage == null，但 refreshLibrary 未登录时必写 errorMessage，
     // 门控永远不成立，用户只看到报错 + 重新加载的死胡同。
-    if (!sonifyAppearance && source != MusicSource.Netease && source != MusicSource.Local &&
+    if (!forcedDownloads && !sonifyAppearance && source != MusicSource.Netease && source != MusicSource.Local &&
         !loading && providerAccount == null && snapshot == null
     ) {
         MeloXLibraryLoginUnavailable(onLogin, source)
@@ -1012,6 +1033,9 @@ fun LibraryScreen(
                             onRefresh = { scope.launch { refreshLibrary() } },
                             onOpenSettings = onOpenSettings,
                             onLogin = onLogin,
+                            forcedPageName = forcedPageName,
+                            playlistBackEnabled = playlistBackEnabled,
+                            onModalVisibilityChanged = onModalVisibilityChanged,
                         )
                         return@Column
                     }
@@ -1062,7 +1086,11 @@ fun LibraryScreen(
                         )
                     }
 
-                    if (errorMessage != null && snapshot == null) {
+                    // 下载页读本机 store，与在线快照无关：未登录/加载失败时
+                    // 不能被整页错误或转圈拦截（强制 Downloads 入口尤其如此）。
+                    if (selectedPage != MeloXLibraryPage.Downloads &&
+                        errorMessage != null && snapshot == null
+                    ) {
                         Box(
                             modifier = Modifier.fillMaxSize(),
                             contentAlignment = Alignment.Center,
@@ -1085,7 +1113,9 @@ fun LibraryScreen(
                                 )
                             }
                         }
-                    } else if (loading && snapshot == null) {
+                    } else if (selectedPage != MeloXLibraryPage.Downloads &&
+                        loading && snapshot == null
+                    ) {
                         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                             CircularProgressIndicator()
                         }
@@ -1207,7 +1237,10 @@ fun LibraryScreen(
                                         onFailure = { errorMessage = it.meloXUserMessage("播放失败") },
                                     )
                                 },
-                                onHeartMode = if (source == MusicSource.Netease) {
+                                // 无系统喜欢歌单 id 时心动模式无从启动，不给死入口。
+                                onHeartMode = if (source == MusicSource.Netease &&
+                                    data.likedPlaylistId != null && data.likedSongs.isNotEmpty()
+                                ) {
                                     {
                                         val seed = data.likedSongs.randomOrNull()
                                         val playlistId = data.likedPlaylistId
@@ -1717,6 +1750,26 @@ private fun MeloXLibraryDownloadsPage(downloads: MeloXDownloadStore) {
     BackHandler(enabled = page != MeloXDownloadsPage.Root) {
         page = if (page == MeloXDownloadsPage.PlaylistDetail) MeloXDownloadsPage.Playlists else MeloXDownloadsPage.Root
         if (page != MeloXDownloadsPage.PlaylistDetail) selectedPlaylistId = null
+    }
+    // 根页内的浏览分组/选择态也是层级：返回先退分组/选择，不直接切 tab/退出。
+    BackHandler(
+        enabled = page == MeloXDownloadsPage.Root &&
+            (browseGroup != null || selecting || providerSelectingGroup != null),
+    ) {
+        when {
+            providerSelectingGroup != null -> {
+                providerSelectingGroup = null
+                selectedProviderKeys = emptySet()
+            }
+            selecting -> {
+                selecting = false
+                selectedIds = emptySet()
+            }
+            else -> {
+                browseGroup = null
+                selectedIds = emptySet()
+            }
+        }
     }
 
     pendingDeleteIds?.let { ids ->
@@ -2876,14 +2929,37 @@ internal fun MeloXProviderArtistDetailScreen(
         if (loaded) { loading = false; return@LaunchedEffect }
         loading = true
         val reader = capability
-        if (reader == null) {
+        // 网易云艺人没有 ArtistCapability：经典关注艺人点击曾恒报能力缺失
+        // 且重试永远失败。网易云 id 走收藏详情客户端（与 Sonify 同链）。
+        val neteaseArtistId = artist.id.takeIf {
+            it.sourceId.builtIn == MusicSource.Netease
+        }?.value?.toLongOrNull()?.takeIf { it > 0L }
+        if (reader == null && neteaseArtistId == null) {
             loading = false
             errorMessage = resources.getString(R.string.library_capability_missing, artist.id.sourceId.displayName)
             return@LaunchedEffect
         }
         runCatching {
             withContext(Dispatchers.IO) {
-                reader.loadAllArtistTracks(artist).tracks.map(MeloXLegacyUiBridge::track)
+                if (neteaseArtistId != null) {
+                    val details = NeteaseCollectionDetailsClient(
+                        cookieProvider = {
+                            NeteaseSessionStore.readCookie(context.applicationContext)
+                        },
+                    )
+                    buildList {
+                        var offset = 0
+                        while (offset < 500) {
+                            val page = details.artistSongs(neteaseArtistId, 100, offset)
+                            if (page.isEmpty()) break
+                            addAll(page)
+                            if (page.size < 100) break
+                            offset += page.size
+                        }
+                    }.ifEmpty { details.artistDetail(neteaseArtistId).hotSongs }
+                } else {
+                    reader!!.loadAllArtistTracks(artist).tracks.map(MeloXLegacyUiBridge::track)
+                }
             }
         }.onSuccess {
             songs = it
@@ -2982,7 +3058,8 @@ private fun MeloXLibraryPlaylistsPage(
     sharedTransitionScope: SharedTransitionScope,
     animatedVisibilityScope: AnimatedVisibilityScope,
 ) {
-    if (playlists.isEmpty()) {
+    // 本地推荐行也在列表里：歌单为空但有推荐时不能整页空态把它吞掉。
+    if (playlists.isEmpty() && localRecommendations.isEmpty()) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(
@@ -3303,6 +3380,7 @@ internal fun MeloXUnifiedSongListDetailScreen(
     onRemoveFromPlaylist: ((SearchSong) -> Unit)? = null,
     domainLabel: String? = null,
     isNeteasePlaylist: Boolean? = null,
+    onModalVisibilityChanged: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current.applicationContext
     val client = remember(context) {
@@ -3315,7 +3393,7 @@ internal fun MeloXUnifiedSongListDetailScreen(
         onBack = onBack,
         sharedTransitionScope = shared,
         animatedVisibilityScope = visibility,
-        onModalVisibilityChanged = {},
+        onModalVisibilityChanged = onModalVisibilityChanged,
         providedSongs = songs,
         providedSource = source,
         onRefreshProvidedSongs = onRefresh,
@@ -3429,9 +3507,24 @@ internal fun MeloXUnifiedProviderAlbumDetailScreen(
     sharedTransitionScope: SharedTransitionScope? = null,
     animatedVisibilityScope: AnimatedVisibilityScope? = null,
     artworkSharedKey: String? = null,
+    onModalVisibilityChanged: (Boolean) -> Unit = {},
 ) {
+    // 网易云专辑没有 AlbumCapability（NeteaseProvider 不实现）：经典收藏
+    // 专辑点击曾落到 provider 详情恒报「不提供专辑详情能力」。网易云 id
+    // 直达统一专辑详情（与 Sonify CollectedAlbums 同一条链）。
+    val neteaseAlbumId = album.id.takeIf {
+        it.sourceId.builtIn == MusicSource.Netease
+    }?.value?.toLongOrNull()?.takeIf { it > 0L }
     val legacyId = remember(album.id) {
         album.id.toString().hashCode().toLong().let { value -> if (value >= 0L) -value - 1L else value }
+    }
+    if (neteaseAlbumId != null) {
+        MeloXUnifiedAlbumDetailScreen(
+            albumId = neteaseAlbumId,
+            onBack = onBack,
+            onModalVisibilityChanged = onModalVisibilityChanged,
+        )
+        return
     }
     val placeholder = remember(album, legacyId) {
         NeteasePlaylistSummary(
@@ -3453,7 +3546,7 @@ internal fun MeloXUnifiedProviderAlbumDetailScreen(
             onBack = onBack,
             sharedTransitionScope = sharedTransitionScope,
             animatedVisibilityScope = animatedVisibilityScope,
-            onModalVisibilityChanged = {},
+            onModalVisibilityChanged = onModalVisibilityChanged,
             providerAlbum = album,
             artworkSharedKey = artworkSharedKey,
         )
@@ -3466,7 +3559,7 @@ internal fun MeloXUnifiedProviderAlbumDetailScreen(
                     onBack = onBack,
                     sharedTransitionScope = this@SharedTransitionLayout,
                     animatedVisibilityScope = this,
-                    onModalVisibilityChanged = {},
+                    onModalVisibilityChanged = onModalVisibilityChanged,
                     providerAlbum = album,
                     artworkSharedKey = artworkSharedKey,
                 )
@@ -5342,7 +5435,12 @@ internal suspend fun sharePlaylistFromDetail(
     // columns mirror TuneMyMusic's own export, so the file can be re-imported
     // there and migrated to another platform.
     val localSongs = songs.orEmpty()
-    if (playlist.isMeloXLocal || (localSongs.isNotEmpty() && providerPlaylist == null && source == null)) {
+    // 真·网易云歌单（正 id、无 provider 背书）分享链接；只有 app 自有/
+    // 合成列表（负 id）才导出 CSV。旧条件把已加载歌曲的网易云歌单也
+    // 误判成本地列表，分享出去的是 CSV 而不是歌单链接。
+    if (playlist.isMeloXLocal ||
+        (providerPlaylist == null && source == null && playlist.id <= 0L)
+    ) {
         if (localSongs.isEmpty()) {
             MeloXToast.show(context, "歌单还没有歌曲")
             return

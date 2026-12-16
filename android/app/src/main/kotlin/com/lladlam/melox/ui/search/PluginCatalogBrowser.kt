@@ -2,6 +2,7 @@ package com.lladlam.melox.ui.search
 
 import com.lladlam.melox.ui.glass.MeloXAsyncImage
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.runtime.saveable.rememberSaveable
 import com.lladlam.melox.ui.state.rememberRetainedPageState
 
@@ -196,6 +197,9 @@ private fun PluginCatalogContent(
         }
         finally { if (isCurrent()) loading = false }
     }
+    // 详情内系统返回先回列表（此前无 BackHandler，返回直接被宿主切 tab/
+    // 退出吞掉，页面上的「返回列表」是唯一出路）。
+    BackHandler(enabled = collection != null) { collection = null }
     Column(Modifier.fillMaxSize()) {
         // Glass pill tabs (audit #10: was Material TextButton + "✓ " prefix).
         // Sections can outnumber a segmented control's fixed slots, so each

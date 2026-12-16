@@ -197,7 +197,8 @@ fun MeloXPodcastScreen(
     // 首页永远渲染：卡片封面的 sharedElement 一直活着，返回时才有配对对象可 morph 回。
     // AnimatedContent 的 if/else 互斥会让首页在详情显示期间被 dispose，返回时卡片是全新
     // 组合实例、配对窗口已错过 —— 那就是「只有进入没有返回」的根因。
-    SharedTransitionLayout(Modifier.fillMaxSize()) {
+    // modifier 必须落到根布局：此前声明了却没用，调用方传 weight/尺寸全被吞。
+    SharedTransitionLayout(modifier.fillMaxSize()) {
         val sharedScope = this
         // ⚠ hero push 时旧页也左移让出 1/3（与首页/发现同款）：与推入页走同一条弹簧
         //   （[MeloXPageSpec]），两页严格互补，观感与「无 hero 的整页推入」一致，

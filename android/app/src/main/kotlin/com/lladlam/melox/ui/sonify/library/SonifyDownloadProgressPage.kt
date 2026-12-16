@@ -46,8 +46,11 @@ import com.lladlam.melox.ui.glass.MeloXIosGroupedList
 import com.lladlam.melox.ui.glass.MeloXPinnedListPage
 
 /**
- * Settings-style download page. Only in-flight/paused tasks live here; completed
- * downloads are represented by the local library section.
+ * Settings-style download page: in-flight/paused tasks plus completed
+ * downloads. This page is also the Downloads tab's forced entry, so
+ * completed downloads must be visible/playable here exactly like the
+ * classic appearance — showing only tasks made the tab claim nothing
+ * was downloaded while the files sat in the local library.
  */
 @Composable
 internal fun SonifyDownloadProgressPage(
@@ -56,22 +59,40 @@ internal fun SonifyDownloadProgressPage(
 ) {
     val active = downloads.activeDownloads.values.toList()
     val paused = downloads.pausedDownloads.values.toList()
-    val context = LocalContext.current.applicationContext
+    val uiContext = LocalContext.current
+    val context = uiContext.applicationContext
     val providerDownloads = androidx.compose.runtime.remember(context) {
         MeloXProviderDownloadStore.get(context)
     }
     val providerAttempts = providerDownloads.attempts.entries.toList()
+    val completed = downloads.downloads.toList()
+    val providerCompleted = providerDownloads.downloads.toList()
+    var pendingDelete by androidx.compose.runtime.remember {
+        androidx.compose.runtime.mutableStateOf<Pair<String, () -> Unit>?>(null)
+    }
+    pendingDelete?.let { (title, delete) ->
+        com.lladlam.melox.ui.glass.MeloXGlassConfirmDialog(
+            title = "删除下载",
+            body = "确定删除已下载歌曲「$title」吗？本地文件将一并删除，此操作不可撤销。",
+            confirmLabel = "删除",
+            destructive = true,
+            onConfirm = { pendingDelete = null; delete() },
+            onDismiss = { pendingDelete = null },
+        )
+    }
     MeloXPinnedListPage(
         title = "下载",
         onNavigateBack = onBack,
         bottomPadding = MeloXBottomContentClearance,
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        if (active.isEmpty() && paused.isEmpty() && providerAttempts.isEmpty()) {
+        if (active.isEmpty() && paused.isEmpty() && providerAttempts.isEmpty() &&
+            completed.isEmpty() && providerCompleted.isEmpty()
+        ) {
             item("empty") {
                 MeloXIosGroupedList(surfaceColor = MaterialTheme.colorScheme.surface) {
                     Text(
-                        "没有正在下载的歌曲",
+                        "还没有下载的歌曲",
                         modifier = Modifier.fillMaxWidth().padding(18.dp),
                         color = MaterialTheme.colorScheme.onSurface.copy(alpha = .5f),
                         fontSize = 15.sp,
@@ -211,6 +232,98 @@ internal fun SonifyDownloadProgressPage(
                 }
             }
         }
+        if (completed.isNotEmpty() || providerCompleted.isNotEmpty()) {
+            item("completed-header") {
+                SectionLabel("已下载 · ${completed.size + providerCompleted.size} 首")
+            }
+            item("completed-group") {
+                MeloXIosGroupedList(surfaceColor = MaterialTheme.colorScheme.surface) {
+                    completed.forEachIndexed { index, item ->
+                        CompletedDownloadRow(
+                            title = item.song.name,
+                            subtitle = "${item.song.artists} · ${item.quality.title}",
+                            artworkUrl = downloads.localArtworkUri(item.song.id)
+                                ?: item.song.artworkUrl,
+                            showSeparator = index > 0,
+                            onPlay = {
+                                com.lladlam.melox.playback.PlaybackCommands.playQueue(
+                                    uiContext,
+                                    downloads.downloadedSongs,
+                                    item.song.id,
+                                )
+                            },
+                            onDelete = { pendingDelete = item.song.name to { downloads.remove(item.song.id) } },
+                        )
+                    }
+                    providerCompleted.forEachIndexed { index, item ->
+                        CompletedDownloadRow(
+                            title = item.track.title,
+                            subtitle = "${item.track.artistText} · " +
+                                item.track.id.sourceId.displayName,
+                            artworkUrl = item.track.artworkUrl,
+                            showSeparator = completed.isNotEmpty() || index > 0,
+                            onPlay = {
+                                com.lladlam.melox.playback.ProviderPlaybackCommands
+                                    .playQueue(
+                                        uiContext,
+                                        providerCompleted.map { it.track },
+                                        item.track.id,
+                                    )
+                            },
+                            onDelete = {
+                                pendingDelete = item.track.title to
+                                    { providerDownloads.remove(item.track.id) }
+                            },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CompletedDownloadRow(
+    title: String,
+    subtitle: String,
+    artworkUrl: Any?,
+    showSeparator: Boolean,
+    onPlay: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    val separator = MaterialTheme.colorScheme.onSurface.copy(alpha = .10f)
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .then(if (showSeparator) Modifier.drawTopSeparator(separator) else Modifier)
+            .clickable(onClick = onPlay)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        MeloXAsyncImage(
+            model = artworkUrl,
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.size(46.dp).clip(RoundedCornerShape(7.dp)),
+        )
+        Column(Modifier.weight(1f).padding(start = 12.dp)) {
+            Text(
+                title,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                color = MaterialTheme.colorScheme.onSurface,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.Medium,
+            )
+            Text(
+                subtitle,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = .5f),
+                fontSize = 12.sp,
+            )
+        }
+        ActionText("删除", MaterialTheme.colorScheme.error, onDelete)
     }
 }
 

@@ -137,17 +137,23 @@ internal object MeloXTrackJson {
     }
 
     /**
-     * Artwork URLs must never carry credentials into storage or sync
-     * payloads (Jellyfin covers used to embed the session token as a query
-     * parameter). Header auth is added at fetch time instead.
+     * Jellyfin artwork URLs must never carry credentials into storage or
+     * sync payloads (covers used to embed the session token as a query
+     * parameter). Header auth is added at fetch time instead. Scoped like
+     * JellyfinArtworkInterceptor: `api_key` is stripped anywhere, but the
+     * generic `token`/`access_token` names are only stripped on Jellyfin
+     * `/Images/` paths — signed CDN artwork legitimately carries them, and
+     * stripping broke persisted/synced covers for those providers.
      */
     internal fun sanitizeArtworkUrl(url: String): String {
         val queryStart = url.indexOf('?')
         if (queryStart < 0) return url
+        val isJellyfinImagePath = url.substring(0, queryStart).contains("/Images/")
         val fragmentStart = url.indexOf('#', queryStart)
         val query = url.substring(queryStart + 1, if (fragmentStart < 0) url.length else fragmentStart)
         val kept = query.split('&').filter { param ->
-            param.substringBefore('=').lowercase() !in setOf("api_key", "access_token", "token")
+            val name = param.substringBefore('=').lowercase()
+            name != "api_key" && !(isJellyfinImagePath && name in setOf("access_token", "token"))
         }
         return buildString {
             append(url.substring(0, queryStart))

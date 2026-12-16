@@ -158,8 +158,10 @@ fun QQMusicLoginScreen(
         lifecycle.addObserver(observer)
         onDispose { lifecycle.removeObserver(observer) }
     }
-    LaunchedEffect(method, refreshToken, resumed) {
-        if (!resumed) return@LaunchedEffect
+    // Not keyed on resumed: returning from QQ/WeChat must not rebuild
+    // (and invalidate) a QR code the user may already have scanned.
+    LaunchedEffect(method, refreshToken) {
+        while (!resumed) delay(300)
         sessionLoop@ while (true) {
             qrSession = null
             error = null

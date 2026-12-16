@@ -127,10 +127,47 @@ fun ProviderServicesScreen(
     var pendingAction by remember { mutableStateOf<Pair<MusicSource, ServicesAccountAction>?>(null) }
     var unifiedEnabled by remember { mutableStateOf(MusicProviderSelectionStore.unifiedEnabled(context)) }
     var unifiedSources by remember { mutableStateOf(MusicProviderSelectionStore.unifiedSources(context)) }
-    var thirdPartySourcesEnabled by remember { mutableStateOf(ThirdPartyMusicSourceConsentStore.enabled(context)) }
+    var thirdPartySourcesEnabled by remember {
+        mutableStateOf(
+            com.lladlam.melox.playback.PlaybackFallbackModeStore
+                .thirdPartyConsentCurrent(context),
+        )
+    }
     var membershipFallbackOnly by remember { mutableStateOf(ThirdPartyMusicSourceConsentStore.membershipFallbackOnly(context)) }
     var showThirdPartySourceConsent by remember { mutableStateOf(false) }
     var showThirdPartySourceAgreement by remember { mutableStateOf(false) }
+    // Whole-row toggle taps: the switch gesture does not consume the tap, so
+    // a tap on the switch can fire both switch and row. Timestamp guards
+    // make the second fire a no-op, matching SettingsToggleRow.
+    var lastThirdPartyToggleAt by remember { mutableStateOf(0L) }
+    var lastMembershipToggleAt by remember { mutableStateOf(0L) }
+    var lastUnifiedToggleAt by remember { mutableStateOf(0L) }
+    fun applyThirdPartySourcesEnabled(enabled: Boolean) {
+        val now = System.currentTimeMillis()
+        if (now - lastThirdPartyToggleAt < 400L) return
+        lastThirdPartyToggleAt = now
+        if (enabled) {
+            showThirdPartySourceConsent = true
+        } else {
+            ThirdPartyMusicSourceConsentStore.reject(context)
+            thirdPartySourcesEnabled = false
+        }
+    }
+    fun applyMembershipFallbackOnly(enabled: Boolean) {
+        val now = System.currentTimeMillis()
+        if (now - lastMembershipToggleAt < 400L) return
+        lastMembershipToggleAt = now
+        membershipFallbackOnly = enabled
+        ThirdPartyMusicSourceConsentStore.setMembershipFallbackOnly(context, enabled)
+    }
+    fun applyUnifiedEnabled(enabled: Boolean) {
+        val now = System.currentTimeMillis()
+        if (now - lastUnifiedToggleAt < 400L) return
+        lastUnifiedToggleAt = now
+        unifiedEnabled = enabled
+        MusicProviderSelectionStore.setUnifiedEnabled(context, enabled)
+        unifiedSources = MusicProviderSelectionStore.unifiedSources(context)
+    }
     var lxSources by remember { mutableStateOf(LxUserSourceStore.list(context)) }
     var showLxImportDialog by remember { mutableStateOf(false) }
     var lxImportUrl by remember { mutableStateOf("") }
@@ -526,15 +563,10 @@ fun ProviderServicesScreen(
                 trailing = {
                     MeloXGlassToggle(
                         checked = thirdPartySourcesEnabled,
-                        onCheckedChange = { enabled ->
-                            if (enabled) showThirdPartySourceConsent = true
-                            else {
-                                ThirdPartyMusicSourceConsentStore.reject(context)
-                                thirdPartySourcesEnabled = false
-                            }
-                        },
+                        onCheckedChange = { applyThirdPartySourcesEnabled(it) },
                     )
                 },
+                onClick = { applyThirdPartySourcesEnabled(!thirdPartySourcesEnabled) },
                 showTopSeparator = true,
             )
             if (thirdPartySourcesEnabled) {
@@ -545,12 +577,10 @@ fun ProviderServicesScreen(
                     trailing = {
                         MeloXGlassToggle(
                             checked = membershipFallbackOnly,
-                            onCheckedChange = {
-                                membershipFallbackOnly = it
-                                ThirdPartyMusicSourceConsentStore.setMembershipFallbackOnly(context, it)
-                            },
+                            onCheckedChange = { applyMembershipFallbackOnly(it) },
                         )
                     },
+                    onClick = { applyMembershipFallbackOnly(!membershipFallbackOnly) },
                     showTopSeparator = false,
                 )
                 ResolverSettingsRows()
@@ -601,13 +631,10 @@ fun ProviderServicesScreen(
                 trailing = {
                     MeloXGlassToggle(
                         checked = unifiedEnabled,
-                        onCheckedChange = {
-                            unifiedEnabled = it
-                            MusicProviderSelectionStore.setUnifiedEnabled(context, it)
-                            unifiedSources = MusicProviderSelectionStore.unifiedSources(context)
-                        },
+                        onCheckedChange = { applyUnifiedEnabled(it) },
                     )
                 },
+                onClick = { applyUnifiedEnabled(!unifiedEnabled) },
                 showTopSeparator = false,
             )
             if (unifiedEnabled) {

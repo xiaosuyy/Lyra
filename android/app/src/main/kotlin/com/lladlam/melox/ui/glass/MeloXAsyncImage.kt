@@ -12,6 +12,7 @@ import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.dp
 import coil3.compose.SubcomposeAsyncImage
+import coil3.request.ImageRequest
 
 /**
  * Shared artwork image with a real placeholder/error state.
@@ -40,6 +41,15 @@ fun MeloXAsyncImage(
         alpha = alpha,
         loading = { MeloXArtworkPlaceholder() },
         error = { MeloXArtworkPlaceholder() },
+        // Host-only failure log (never the full URL: signed artwork URLs
+        // carry credentials in the query). Without this a cover failure is
+        // a silent placeholder with nothing in exported logs to diagnose.
+        onError = { state ->
+            android.util.Log.w(
+                "MeloXArtwork",
+                "load failed host=${artworkModelHost(model)} error=${state.result.throwable}",
+            )
+        },
     )
 }
 
@@ -58,4 +68,14 @@ fun MeloXArtworkPlaceholder(modifier: Modifier = Modifier) {
             contentDescription = null,
         )
     }
+}
+
+/** Host (or scheme for local/plugin models) of an artwork model, for logs. */
+internal fun artworkModelHost(model: Any?): String {
+    val raw = when (model) {
+        is ImageRequest -> model.data.toString()
+        else -> model?.toString()
+    } ?: return "null"
+    val uri = runCatching { android.net.Uri.parse(raw) }.getOrNull()
+    return uri?.host ?: uri?.scheme ?: "unknown"
 }

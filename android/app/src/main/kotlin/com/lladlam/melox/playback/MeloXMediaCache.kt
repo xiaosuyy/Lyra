@@ -47,8 +47,22 @@ object MeloXMediaCache {
      * takes effect immediately because the evictor ceiling is the hard max.
      * Returns bytes evicted.
      */
+    @Volatile
+    private var legacyPurged = false
+
     fun applyLimit(context: Context): Long {
         val active = cache ?: return 0L
+        // One-time purge of pre-v3 keys (bare-URI / v2): they merged
+        // accounts/qualities, are never served by the v3 routing, and
+        // otherwise sit orphaned counting against the cap until LRU
+        // pressure happens to reach them.
+        if (!legacyPurged) {
+            legacyPurged = true
+            runCatching {
+                active.keys.filter { !it.startsWith("$KEY_VERSION|u=") }
+                    .forEach(active::removeResource)
+            }
+        }
         val limit = limitBytes(context)
         var space = runCatching { active.cacheSpace }.getOrDefault(0L)
         if (space <= limit) return 0L
@@ -64,9 +78,16 @@ object MeloXMediaCache {
         }.sortedBy { it.second }
         for ((key, _, bytes) in byRecency) {
             if (space <= limit) break
-            runCatching { active.removeResource(key) }
-            space -= bytes
-            evicted += bytes
+            // Only count bytes actually freed: removeResource cannot
+            // drop locked (in-use) spans, and assuming success made the
+            // accounting believe the cap was met while disk stayed over.
+            val freed = runCatching {
+                active.removeResource(key)
+                bytes - active.getCachedSpans(key)
+                    .sumOf { it.length.coerceAtLeast(0L) }
+            }.getOrDefault(0L).coerceAtLeast(0L)
+            space -= freed
+            evicted += freed
         }
         return evicted
     }
@@ -242,9 +263,11 @@ object MeloXMediaCache {
         MeloXNetworkQualityPolicy.allowMeteredOptionalWork(context)
 
     fun limitBytes(context: Context): Long {
-        val stored = context.applicationContext
-            .getSharedPreferences(SETTINGS_PREFERENCES_NAME, Context.MODE_PRIVATE)
-            .getLong("playback_cache_limit_bytes", DEFAULT_LIMIT_BYTES)
+        val stored = runCatching {
+            context.applicationContext
+                .getSharedPreferences(SETTINGS_PREFERENCES_NAME, Context.MODE_PRIVATE)
+                .getLong("playback_cache_limit_bytes", DEFAULT_LIMIT_BYTES)
+        }.getOrDefault(DEFAULT_LIMIT_BYTES)
         return stored.coerceIn(MIN_LIMIT_BYTES, MAX_LIMIT_BYTES)
     }
 

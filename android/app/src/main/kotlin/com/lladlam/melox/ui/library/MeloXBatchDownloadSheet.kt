@@ -102,7 +102,8 @@ fun MeloXBatchDownloadSheet(
         val providers = MeloXMusicProviders.create(context)
         songs.filter { song ->
             if (batchNeteaseId(song) != null) return@filter true
-            val track = song.providerTrack ?: return@filter true
+            // 无 provider 背书且无网易云正 id 的合成行下载不了，不能计入可选。
+            val track = song.providerTrack ?: return@filter false
             if (track.id.sourceId.builtIn == MusicSource.Local) return@filter false
             val provider = providers[track.id.sourceId] ?: return@filter false
             // Same gate as the single-song menu: declared Download
@@ -244,7 +245,9 @@ fun MeloXBatchDownloadSheet(
                         Text(
                             if (effectiveSelectedKeys == selectableKeys && selectableKeys.isNotEmpty()) stringResource(R.string.library_deselect_all) else stringResource(R.string.library_select_all),
                             color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.clickable(enabled = enqueuedCount == null) {
+                            modifier = Modifier.clickable(
+                                enabled = enqueuedCount == null && selectableKeys.isNotEmpty(),
+                            ) {
                                 selectedKeys = if (effectiveSelectedKeys == selectableKeys) emptySet() else selectableKeys
                             },
                         )

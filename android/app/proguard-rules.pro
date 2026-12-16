@@ -85,3 +85,10 @@
     public static *** i(...);
     public static *** w(...);
 }
+
+# Conscrypt finds the hostname-aware trust-manager overload by reflection;
+# R8 must not rename or strip it or every TLS handshake can fail in release.
+-keepclassmembers class com.lladlam.melox.core.network.UserServerTrustManager {
+    public java.util.List checkServerTrusted(java.security.cert.X509Certificate[], java.lang.String, java.lang.String);
+}
+

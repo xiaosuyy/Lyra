@@ -31,6 +31,8 @@ import androidx.compose.foundation.pager.PageSize
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -63,6 +65,7 @@ import com.lladlam.melox.ui.glass.MeloXGlassButtonStyle
 import com.lladlam.melox.ui.glass.MeloXSymbol
 import com.lladlam.melox.ui.glass.MeloXSymbolIcon
 import com.lladlam.melox.ui.glass.MeloXTypography
+import com.lladlam.melox.ui.podcast.MeloXPodcastScreen
 import kotlinx.coroutines.launch
 import com.lladlam.melox.ui.glass.MeloXAsyncImage
 
@@ -83,6 +86,7 @@ private val ExploreOnArtworkSecondary = Color.White.copy(alpha = .68f)
  * horizontal rail of large editorial cards and a chevron that opens the full
  * category grid.
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun SonifyExploreFeed(
     // 账号隔离：换账号后旧账号的发现 feed 不得继续展示。
@@ -90,11 +94,16 @@ internal fun SonifyExploreFeed(
     categories: List<String>,
     load: suspend (String) -> List<NeteasePlaylistSummary>,
     onCollection: (DiscoveryCollection) -> Unit,
+    // 经典发现页的「播客」分类在 Sonify 的对应入口（分区行 → 播客页）。
+    showPodcast: Boolean = false,
 ) {
     val data = remember(accountKey) { mutableStateMapOf<String, List<NeteasePlaylistSummary>>() }
     val loading = remember(accountKey) { mutableStateMapOf<String, Boolean>() }
     val errors = remember(accountKey) { mutableStateMapOf<String, String?>() }
     var moreCategory by rememberSaveable(accountKey) { mutableStateOf<String?>(null) }
+    // 下拉刷新代次：经典发现页可下拉刷新，Sonify 此前数据拉一次就定死在
+    // 账号会话内。刷新清缓存并靠 key 重建各分区重新拉取。
+    var refreshToken by remember(accountKey) { mutableStateOf(0) }
 
     BackHandler(enabled = moreCategory != null) { moreCategory = null }
     val pageBackground = MaterialTheme.colorScheme.background
@@ -111,7 +120,30 @@ internal fun SonifyExploreFeed(
         },
         label = "SonifyExplorePage",
     ) { selectedCategory ->
-        if (selectedCategory != null) {
+        if (selectedCategory == SonifyExplorePodcastCategory) {
+            Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).statusBarsPadding()) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(
+                        Modifier.size(42.dp).clickable { moreCategory = null },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        MeloXSymbolIcon(
+                            MeloXSymbol.ChevronLeft,
+                            Modifier.size(22.dp),
+                            MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                    Text("播客", fontSize = 27.sp, fontWeight = FontWeight.Bold)
+                }
+                MeloXPodcastScreen(
+                    modifier = Modifier.weight(1f),
+                    bottomPadding = 32.dp,
+                )
+            }
+        } else if (selectedCategory != null) {
             SonifyExploreCategoryPage(
                 category = selectedCategory,
                 items = data[selectedCategory].orEmpty(),
@@ -123,6 +155,15 @@ internal fun SonifyExploreFeed(
                 onLoaded = { data[selectedCategory] = it },
             )
         } else {
+                PullToRefreshBox(
+                    isRefreshing = loading.values.any { it },
+                    onRefresh = {
+                        data.clear()
+                        errors.clear()
+                        refreshToken++
+                    },
+                    modifier = Modifier.fillMaxSize(),
+                ) {
                 LazyColumn(
                     Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).statusBarsPadding(),
                     contentPadding = PaddingValues(bottom = MeloXBottomContentClearance + 90.dp),
@@ -139,7 +180,7 @@ internal fun SonifyExploreFeed(
                         )
                     }
                     categories.forEach { category ->
-                        item("section-$category") {
+                        item("section-$refreshToken-$category") {
                             ExploreCategorySection(
                                 category = category,
                                 items = data[category],
@@ -159,6 +200,36 @@ internal fun SonifyExploreFeed(
                             )
                         }
                     }
+                    if (showPodcast) {
+                        item("section-podcast") {
+                            Row(
+                                Modifier.fillMaxWidth().padding(horizontal = 20.dp)
+                                    .clickable { moreCategory = SonifyExplorePodcastCategory },
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    "播客",
+                                    fontSize = 23.sp,
+                                    lineHeight = 27.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                MeloXSymbolIcon(
+                                    symbol = MeloXSymbol.ChevronRight,
+                                    modifier = Modifier.height(20.dp).width(20.dp),
+                                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.68f),
+                                )
+                            }
+                            Spacer(Modifier.height(10.dp))
+                            Text(
+                                "订阅与精选播客",
+                                modifier = Modifier.padding(horizontal = 20.dp),
+                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = .5f),
+                                fontSize = 13.sp,
+                            )
+                        }
+                    }
+                }
                 }
             }
         }
@@ -389,3 +460,5 @@ private fun SonifyExploreCategoryPage(
         }
     }
 }
+
+private const val SonifyExplorePodcastCategory = "__podcast__"

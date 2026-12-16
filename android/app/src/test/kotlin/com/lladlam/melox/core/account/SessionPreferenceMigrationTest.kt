@@ -68,6 +68,24 @@ class SessionPreferenceMigrationTest {
         assertTrue(legacy.all.isEmpty())
     }
 
+    @Test
+    fun signOutClearKeepsMigrationMarkerSoLegacyCannotResurrect() {
+        // Legacy cleanup has not succeeded yet (or the store spent time on
+        // the in-memory fallback): the plaintext copy still exists when the
+        // user signs out via a clear()-based store (QQ/Kuwo/Spotify/Apple).
+        val legacy = legacySession()
+        val encrypted = RecoveringSharedPreferences("test") { InMemorySharedPreferences() }
+        assertFalse(migrateSessionPreferences(legacy, encrypted, durableDestination = false))
+        encrypted.edit().clear().commit()
+        assertFalse(encrypted.contains("cookie"))
+        assertTrue(encrypted.getBoolean(SessionMigrationMarker, false))
+        // Next open(): marker present, so the stale plaintext is discarded
+        // instead of re-migrating the signed-out account.
+        assertTrue(migrateSessionPreferences(legacy, encrypted, durableDestination = true))
+        assertFalse(encrypted.contains("cookie"))
+        assertTrue(legacy.all.isEmpty())
+    }
+
     private fun legacySession() = InMemorySharedPreferences().apply {
         edit().putString("cookie", "old").commit()
     }

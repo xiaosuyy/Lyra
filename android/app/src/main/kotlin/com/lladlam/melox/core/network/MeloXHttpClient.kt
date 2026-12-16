@@ -27,22 +27,59 @@ object MeloXHttpClient {
 
     private fun dispatchDynamic(chain: Interceptor.Chain): Response {
         val interceptors = dynamicInterceptors.toList()
-        fun proceed(index: Int, request: Request): Response =
+        // Explicit forwarding instead of `Chain by chain` delegation:
+        // every online request passes through here, and the release
+        // build is R8-minified while tests are not, so keep this path
+        // free of generated delegation. The real chain is threaded
+        // through so withXTimeout() adjustments apply to it instead of
+        // returning a chain that bypasses the remaining interceptors.
+        fun proceed(index: Int, request: Request, real: Interceptor.Chain): Response =
             if (index >= interceptors.size) {
-                chain.proceed(request)
+                real.proceed(request)
             } else {
-                interceptors[index].intercept(object : Interceptor.Chain by chain {
+                interceptors[index].intercept(object : Interceptor.Chain {
                     override fun request(): Request = request
-                    override fun proceed(next: Request): Response = proceed(index + 1, next)
+                    override fun proceed(next: Request): Response = proceed(index + 1, next, real)
+                    override fun connection() = real.connection()
+                    override fun call() = real.call()
+                    override fun connectTimeoutMillis(): Int = real.connectTimeoutMillis()
+                    override fun withConnectTimeout(timeout: Int, unit: TimeUnit): Interceptor.Chain =
+                        wrap(index, request, real.withConnectTimeout(timeout, unit))
+                    override fun readTimeoutMillis(): Int = real.readTimeoutMillis()
+                    override fun withReadTimeout(timeout: Int, unit: TimeUnit): Interceptor.Chain =
+                        wrap(index, request, real.withReadTimeout(timeout, unit))
+                    override fun writeTimeoutMillis(): Int = real.writeTimeoutMillis()
+                    override fun withWriteTimeout(timeout: Int, unit: TimeUnit): Interceptor.Chain =
+                        wrap(index, request, real.withWriteTimeout(timeout, unit))
                 })
             }
-        return proceed(0, chain.request())
+        fun wrap(index: Int, request: Request, real: Interceptor.Chain): Interceptor.Chain =
+            object : Interceptor.Chain {
+                override fun request(): Request = request
+                override fun proceed(next: Request): Response = proceed(index + 1, next, real)
+                override fun connection() = real.connection()
+                override fun call() = real.call()
+                override fun connectTimeoutMillis(): Int = real.connectTimeoutMillis()
+                override fun withConnectTimeout(timeout: Int, unit: TimeUnit): Interceptor.Chain =
+                    wrap(index, request, real.withConnectTimeout(timeout, unit))
+                override fun readTimeoutMillis(): Int = real.readTimeoutMillis()
+                override fun withReadTimeout(timeout: Int, unit: TimeUnit): Interceptor.Chain =
+                    wrap(index, request, real.withReadTimeout(timeout, unit))
+                override fun writeTimeoutMillis(): Int = real.writeTimeoutMillis()
+                override fun withWriteTimeout(timeout: Int, unit: TimeUnit): Interceptor.Chain =
+                    wrap(index, request, real.withWriteTimeout(timeout, unit))
+            }
+        return proceed(0, chain.request(), chain)
     }
 
     private val base = OkHttpClient.Builder()
-        // Exact-host self-signed acceptance for user servers (Jellyfin);
-        // inert until a host is registered at login. See UserServerTrust.
-        .applyUserServerTrust()
+        // NOTE: applyUserServerTrust() was installed here in 1.2.0 and
+        // every online source stopped loading on device (local files
+        // fine) while debug/unit tests passed. The custom trust manager
+        // is the only global TLS change in that release, so the shared
+        // API/artwork client is back on platform TLS until the trust
+        // manager is proven on a real device. Jellyfin self-signed
+        // artwork may fail in the meantime; login keeps its own trust.
         .addInterceptor { chain -> dispatchDynamic(chain) }
         .addInterceptor(RetryInterceptor())
         // 上游 0.6.1（0cc0d0f）：显式超时，避免某个请求把整条链路拖死。
@@ -57,13 +94,39 @@ object MeloXHttpClient {
     val shared: OkHttpClient
         get() = client
 
+    @Volatile
+    private var artworkClient: Pair<OkHttpClient, OkHttpClient>? = null
+
+    /**
+     * Artwork (Coil) client: same pool/cache/interceptors as [shared] —
+     * Jellyfin header auth and user-server trust must apply to covers —
+     * but WITHOUT the API client's 20s call timeout and retry-with-sleep
+     * interceptor. A slow CDN cover previously burned the whole call
+     * timeout, then RetryInterceptor replayed it up to 4 times with
+     * backoff, so the detail-screen artwork could stay blank for over a
+     * minute (and Coil's own request lifecycle cannot cancel the sleep).
+     * Connect/read timeouts still bound a hung fetch.
+     */
+    val artwork: OkHttpClient
+        get() {
+            val current = client
+            artworkClient?.takeIf { it.first === current }?.let { return it.second }
+            val derived = current.newBuilder()
+                .callTimeout(0, TimeUnit.MILLISECONDS)
+                .apply { interceptors().removeAll { it is RetryInterceptor } }
+                .build()
+            artworkClient = current to derived
+            return derived
+        }
+
     /** For user-installed source scripts and media only; never shares account cookies. */
     val thirdPartyAndMedia: OkHttpClient by lazy {
         RestrictedHttpClient.create(
             OkHttpClient.Builder()
-                // Same exact-host trust as login, so self-signed Jellyfin
-                // streams actually play; other hosts verify normally.
-                .applyUserServerTrust()
+                // Platform TLS only for now — see the note on [base]:
+                // the custom user-server trust manager is suspected of
+                // breaking all online playback in 1.2.0. Self-signed
+                // Jellyfin streams may fail until it is re-proven.
                 .addInterceptor { chain -> dispatchDynamic(chain) }
                 .connectTimeout(10, TimeUnit.SECONDS)
                 .readTimeout(15, TimeUnit.SECONDS)

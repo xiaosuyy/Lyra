@@ -60,6 +60,9 @@ internal fun MeloXPlaybackTitleMenu(
     artistLineHeight: TextUnit = 22.sp,
     showHeartModeLabel: Boolean = false,
     horizontalPadding: Dp = 0.dp,
+    // iOS 壳恒深色底 ⇒ 默认白字；Classic 壳跟随主题底色，调用方传 onSurface 系。
+    titleColor: Color = Color.White,
+    artistColor: Color = Color.White.copy(alpha = .64f),
 ) {
     val context = LocalContext.current
     val app = context.applicationContext
@@ -121,7 +124,7 @@ internal fun MeloXPlaybackTitleMenu(
                 } else {
                     state.title.ifBlank { "正在播放" }
                 },
-                color = Color.White,
+                color = titleColor,
                 fontSize = titleSize,
                 lineHeight = titleLineHeight,
                 fontWeight = FontWeight.SemiBold,
@@ -130,7 +133,7 @@ internal fun MeloXPlaybackTitleMenu(
             )
             Text(
                 text = if (state.isInTransition) state.incomingArtist else state.artist,
-                color = Color.White.copy(alpha = .64f),
+                color = artistColor,
                 fontSize = artistSize,
                 lineHeight = artistLineHeight,
                 maxLines = 1,
@@ -149,11 +152,21 @@ internal fun MeloXPlaybackTitleMenu(
                             enabled = neteaseId != null || currentSourceArtistName?.isNotBlank() == true,
                         ) {
                             scope.launch {
+                                // 先解析再收起播放页（与下方专辑项同口径）：解析失败/
+                                // 无 artistId 时此前已把播放页收掉、菜单也关了，
+                                // 用户只看到「点下去播放页没了」且无任何反馈。
+                                val neteaseTarget = if (neteaseId != null) {
+                                    val target = resolvedDetail() ?: return@launch
+                                    if (target.artistId == null) return@launch
+                                    target
+                                } else {
+                                    null
+                                }
                                 expanded = false
                                 collapsePlayer?.invoke()
                                 delay(320)
-                                if (neteaseId != null) {
-                                    val target = resolvedDetail() ?: return@launch
+                                if (neteaseTarget != null) {
+                                    val target = neteaseTarget
                                     val artistId = target.artistId ?: return@launch
                                     MeloXCollectionDetailActivity.launch(
                                         context,

@@ -1002,24 +1002,14 @@ fun MeloXApp(
                 // 播客/云盘内容是网易云的：非网易云服务下保留入口但标题标注来源
                 // （见 AppTab.titleFor），不冒充当前服务的内容。
                 AppTab.Podcasts -> podcastsTabVisible
-                AppTab.Downloads -> downloadsTabVisible || hasCompletedDownloads
+                AppTab.Downloads -> downloadsTabVisible
                 AppTab.Cloud -> cloudTabVisible
                 AppTab.Settings -> true
                 AppTab.Search -> false
             }
         }
         .let { tabs ->
-            val withDownloads = if (hasCompletedDownloads && AppTab.Downloads !in tabs) {
-                val settingsIndex = tabs.indexOf(AppTab.Settings)
-                if (settingsIndex >= 0) {
-                    tabs.toMutableList().apply { add(settingsIndex, AppTab.Downloads) }
-                } else {
-                    tabs + AppTab.Downloads
-                }
-            } else {
-                tabs
-            }
-            if (AppTab.Settings in withDownloads) withDownloads else withDownloads + AppTab.Settings
+            if (AppTab.Settings in tabs) tabs else tabs + AppTab.Settings
         }
     }
     LaunchedEffect(visibleRootTabs, selectedTab) {
@@ -1326,6 +1316,7 @@ fun MeloXApp(
                     MeloXListDetailLayout(
                         state = detailPaneState,
                         session = neteaseSession,
+                        currentSource = selectedSource,
                         hasMiniPlayer = playbackState.hasMedia,
                         primaryModifier = Modifier.nestedScroll(tabBarMinimizeConnection),
                         onSourceSelected = { source ->
@@ -1367,18 +1358,28 @@ fun MeloXApp(
                             }
                             return@BackHandler
                         }
-                        if (selectedTab != AppTab.Home) {
+                        // Back-to-root target: Home when its tab is enabled,
+                        // otherwise the first visible tab. Hardcoding Home
+                        // when the Home tab is disabled selected a hidden tab
+                        // that the visibleRootTabs effect then bounced away
+                        // from — a visible double jump on every back press.
+                        val rootTab = if (AppTab.Home in visibleRootTabs) {
+                            AppTab.Home
+                        } else {
+                            visibleRootTabs.first()
+                        }
+                        if (selectedTab != rootTab) {
                             if (selectedTab == AppTab.Search) {
                                 if (searchTabAction != com.lladlam.melox.ui.search.SearchBackAction.SwitchToHome) {
                                     searchTabBackClear.value = searchTabAction
                                     return@BackHandler
                                 }
                             }
-                            // Any non-home root page returns to the default launch
-                            // page first. System back from the search page or any
-                            // other tab no longer exits the app directly.
+                            // Any non-root page returns to the root page first.
+                            // System back from the search page or any other tab
+                            // no longer exits the app directly.
                             tabBarMinimized = false
-                            selectedTab = AppTab.Home
+                            selectedTab = rootTab
                             return@BackHandler
                         }
                         val now = System.currentTimeMillis()
@@ -1425,16 +1426,38 @@ fun MeloXApp(
                         label = "melox-page-transition",
                     ) { tab ->
                     rootPageState.SaveableStateProvider(tab.name) { when (tab) {
-                         AppTab.Search -> if (selectedSourceId.builtIn == null) SearchScreen(pluginSourceId = selectedSourceId.value)
-                         else if (selectedSource == MusicSource.Netease) SearchScreen(
-                             backClearSignal = searchTabBackClear,
-                             onSearchBackState = { searchTabAction = it },
-                              onSearchExit = {
-                                  detailPaneState.clearPages()
+                         // All three search branches share the host back wiring;
+                         // the plugin/provider branches previously dropped it,
+                         // leaving the search-field back icon dead and a stale
+                         // searchTabAction able to swallow host back presses.
+                         AppTab.Search -> {
+                             val onSearchExit = {
+                                 detailPaneState.clearPages()
                                  tabBarMinimized = false
-                                 selectedTab = AppTab.Home
-                             },
-                         ) else ProviderSearchScreen(selectedSource)
+                                 // Root tab, not hardcoded Home (Home tab
+                                 // may be disabled — see BackHandler).
+                                 selectedTab = if (AppTab.Home in visibleRootTabs) {
+                                     AppTab.Home
+                                 } else {
+                                     visibleRootTabs.first()
+                                 }
+                             }
+                             if (selectedSourceId.builtIn == null) SearchScreen(
+                                 pluginSourceId = selectedSourceId.value,
+                                 backClearSignal = searchTabBackClear,
+                                 onSearchBackState = { searchTabAction = it },
+                                 onSearchExit = onSearchExit,
+                             ) else if (selectedSource == MusicSource.Netease) SearchScreen(
+                                 backClearSignal = searchTabBackClear,
+                                 onSearchBackState = { searchTabAction = it },
+                                 onSearchExit = onSearchExit,
+                             ) else ProviderSearchScreen(
+                                 selectedSource,
+                                 backClearSignal = searchTabBackClear,
+                                 onSearchBackState = { searchTabAction = it },
+                                 onSearchExit = onSearchExit,
+                             )
+                         }
                          AppTab.Home -> if (selectedSourceId.builtIn == null) com.lladlam.melox.ui.provider.PluginSourcePage(selectedSourceId, "home") else MeloXHomeScreen(
                             source = selectedSource,
                             onOpenTool = { route ->
@@ -1469,6 +1492,12 @@ fun MeloXApp(
                             session = neteaseSession,
                             onLogin = { launchNeteaseLogin(AppTab.Downloads) },
                             forcedPageName = "Downloads",
+                            // Same wiring as the Library tab: without these the
+                            // Sonify host's settings entry is a dead {} and the
+                            // playlist back handler fights the full player.
+                            playlistBackEnabled = !fullPlayerVisible && !libraryModalVisible,
+                            onOpenSettings = { selectedTab = AppTab.Settings },
+                            onOpenPlayer = openPlayer,
                         )
                         AppTab.Cloud -> MeloXCloudMusicScreen()
                          AppTab.Settings -> ProviderSettingsHub(

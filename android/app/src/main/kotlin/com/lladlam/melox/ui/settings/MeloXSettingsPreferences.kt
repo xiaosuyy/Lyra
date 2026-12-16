@@ -388,9 +388,9 @@ object MeloXSettingsRuntime {
         internal set
     var lyricNotificationTitleTemplate by mutableStateOf("{lyric}")
         internal set
-    var lyricNotificationSubtitleTemplate by mutableStateOf("{song} 路 {artist}")
+    var lyricNotificationSubtitleTemplate by mutableStateOf("{song} · {artist}")
         internal set
-    var lyricNotificationFallback by mutableStateOf("{song} 路 {artist}")
+    var lyricNotificationFallback by mutableStateOf("{song} · {artist}")
         internal set
     var floatingLyricsEnabled by mutableStateOf(false)
         internal set
@@ -437,7 +437,7 @@ object MeloXSettingsRuntime {
         internal set
     var downloadLyricsEnabled by mutableStateOf(true)
         internal set
-    var musicArea by mutableStateOf("鍏ㄩ儴")
+    var musicArea by mutableStateOf("全部")
         internal set
     var showPlaylistPlayCount by mutableStateOf(true)
         internal set
@@ -734,8 +734,8 @@ object MeloXSettingsRuntime {
         lyricNotificationBackgroundOnly = MeloXSettingsPreferences.boolean(app, "lyrics_notification_background_only", false)
         lyricNotificationDismissWhenPaused = MeloXSettingsPreferences.boolean(app, "lyrics_notification_dismiss_paused", true)
         lyricNotificationTitleTemplate = MeloXSettingsPreferences.string(app, "lyrics_notification_title_template", "{lyric}")
-        lyricNotificationSubtitleTemplate = MeloXSettingsPreferences.string(app, "lyrics_notification_subtitle_template", "{song} 路 {artist}")
-        lyricNotificationFallback = MeloXSettingsPreferences.string(app, "lyrics_notification_fallback", "{song} 路 {artist}")
+        lyricNotificationSubtitleTemplate = MeloXSettingsPreferences.string(app, "lyrics_notification_subtitle_template", "{song} · {artist}")
+        lyricNotificationFallback = MeloXSettingsPreferences.string(app, "lyrics_notification_fallback", "{song} · {artist}")
         floatingLyricsEnabled = MeloXSettingsPreferences.boolean(app, "floating_lyrics_enabled", false)
         floatingSecondaryMode = runCatching {
             MeloXSecondaryLyricMode.valueOf(
@@ -765,7 +765,8 @@ object MeloXSettingsRuntime {
         rememberLibraryPage = MeloXSettingsPreferences.boolean(app, "library_remember_page", true)
         defaultLibraryPage = MeloXSettingsPreferences.string(app, "library_default_page", "Songs")
         downloadLyricsEnabled = MeloXSettingsPreferences.boolean(app, "download_lyrics", true)
-        musicArea = MeloXSettingsPreferences.string(app, "music_area", "鍏ㄩ儴")
+        musicArea = MeloXSettingsPreferences.string(app, "music_area", "全部")
+            .let { if (it == "鍏ㄩ儴") "全部" else it }
         showPlaylistPlayCount = MeloXSettingsPreferences.boolean(app, "content_playlist_play_count", true)
         showHighQualityPlaylists = MeloXSettingsPreferences.boolean(app, "content_high_quality_playlist", true)
         clipboardLinksEnabled = MeloXSettingsPreferences.boolean(app, "general_clipboard_links", false)

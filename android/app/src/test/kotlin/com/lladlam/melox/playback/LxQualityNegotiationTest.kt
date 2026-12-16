@@ -106,6 +106,22 @@ class LxQualityNegotiationTest {
         )
     }
 
+    @Test
+    fun lxPlatformOrderCoversNonLxOriginsInCrossStageOnly() {
+        assertEquals(listOf("tx"), lxOrderedSourceCodes("tx", crossSources = false))
+        assertEquals(
+            listOf("tx", "kw", "kg", "wy", "mg"),
+            lxOrderedSourceCodes("tx", crossSources = true),
+        )
+        // Bilibili/Qishui/Apple origin has no LX code: fast stage asks
+        // nothing, cross stage strict-matches on every LX platform.
+        assertEquals(emptyList<String>(), lxOrderedSourceCodes(null, crossSources = false))
+        assertEquals(
+            listOf("kw", "kg", "tx", "wy", "mg"),
+            lxOrderedSourceCodes(null, crossSources = true),
+        )
+    }
+
     private fun track(title: String, artist: String, durationMs: Long) = MusicTrack(
         id = MusicResourceId(MusicSource.Kugou, title),
         title = title,

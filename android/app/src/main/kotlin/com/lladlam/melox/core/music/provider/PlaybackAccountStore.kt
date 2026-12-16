@@ -183,6 +183,9 @@ object PlaybackAccountStore {
         NeteaseSessionStore.clearPlayback(context)
         QQMusicSessionStore.clear(context, clearWebCookies = false, playback = true)
         KugouSessionStore.clearLogin(context, playback = true)
+        // The lite playback slot is a separate store; leaving it behind
+        // resurrects that account when the slot is re-enabled.
+        KugouSessionStore.clearLiteLogin(context, playback = true)
         KuwoSessionStore.clear(context, playback = true)
         val editor = prefs(context).edit()
         MusicSource.entries.forEach { editor.remove(bypassKey(it)) }

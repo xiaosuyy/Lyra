@@ -59,6 +59,11 @@ class RetryInterceptor(
                 response.close()
                 lastException = IOException("网络请求失败：HTTP ${response.code}（host=$host）")
             } catch (e: IOException) {
+                // A cancelled call (Coil/Media3 disposing the request) must
+                // not be replayed: chain.proceed on a cancelled call throws
+                // immediately, so retrying only sleeps through the backoff
+                // while holding a dispatcher slot other requests need.
+                if (chain.call().isCanceled()) throw e
                 lastException = IOException("网络连接失败（host=$host）：${e.message.orEmpty()}", e)
             }
 

@@ -309,8 +309,11 @@ class MeloXUpdateClient(
      */
     suspend fun devBuildUrl(): String = withContext(Dispatchers.IO) {
         val router = requireNotNull(routing) { "Context is required for update requests" }
-        val source = router.candidates().firstOrNull() ?: return@withContext DevBuildPageUrl
-        router.routedUrl(source, DevBuildPageUrl)
+        // Channel-scoped like every other update URL: a Lyra build must
+        // never be handed the MeloX repo's debug APK (wrong package).
+        val pageUrl = "https://github.com/$repo/releases/download/dev-latest/MeloX-Android-debug.apk"
+        val source = router.candidates().firstOrNull() ?: return@withContext pageUrl
+        router.routedUrl(source, pageUrl)
     }
 
     internal fun parseManifest(body: String): MeloXRelease {
@@ -554,8 +557,6 @@ class MeloXUpdateClient(
             "x86" to listOf("x86"),
         )
 
-        const val DevBuildPageUrl =
-            "https://github.com/MeloX-Third/MeloX-Android/releases/download/dev-latest/MeloX-Android-debug.apk"
         val VERSION_PATTERN = Regex(
             pattern = "^(?:android-)?v?(\\d+)\\.(\\d+)\\.(\\d+)(?:-[A-Za-z0-9][A-Za-z0-9.-]*)?$",
             option = RegexOption.IGNORE_CASE,

@@ -9,6 +9,7 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -40,7 +41,11 @@ import com.lladlam.melox.core.account.NeteaseSessionStore
 import com.lladlam.melox.core.library.NeteaseLibraryClient
 import com.lladlam.melox.core.model.SearchSong
 import com.lladlam.melox.core.music.provider.MeloXUnifiedFavorites
+import com.lladlam.melox.core.network.MeloXAlbumSummary
+import com.lladlam.melox.core.network.MeloXSearchKind
+import com.lladlam.melox.core.network.MeloXSearchMediaItem
 import com.lladlam.melox.core.network.NeteaseMusicOperationsClient
+import com.lladlam.melox.ui.collection.MeloXCollectionDetailActivity
 import com.lladlam.melox.playback.PlaybackCommands
 import com.lladlam.melox.ui.MeloXBottomContentClearance
 import com.lladlam.melox.ui.MeloXPageHost
@@ -295,10 +300,45 @@ internal fun MeloXSongDetailScreen(song: SearchSong, onBack: () -> Unit) {
                     fontWeight = FontWeight.SemiBold,
                 )
                 if (song.artists.isNotBlank()) {
-                    InformationRow(stringResource(R.string.song_detail_artist), song.artists)
+                    // artistId/albumId 一直随 intent 带进来却从未被用：两行此前
+                    // 是纯文本，点歌手/专辑无处可去。
+                    InformationRow(
+                        stringResource(R.string.song_detail_artist),
+                        song.artists,
+                        onClick = song.artistId?.takeIf { it > 0L }?.let { artistId ->
+                            {
+                                MeloXCollectionDetailActivity.launch(
+                                    context,
+                                    MeloXSearchMediaItem(
+                                        id = artistId,
+                                        kind = MeloXSearchKind.Artists,
+                                        title = song.artists,
+                                        artworkUrl = song.artworkUrl,
+                                    ),
+                                )
+                            }
+                        },
+                    )
                 }
                 if (song.album.isNotBlank()) {
-                    InformationRow(stringResource(R.string.song_detail_album), song.album)
+                    InformationRow(
+                        stringResource(R.string.song_detail_album),
+                        song.album,
+                        onClick = song.albumId?.takeIf { it > 0L }?.let { albumId ->
+                            {
+                                MeloXCollectionDetailActivity.launchAlbum(
+                                    context,
+                                    MeloXAlbumSummary(
+                                        id = albumId,
+                                        name = song.album,
+                                        artworkUrl = song.artworkUrl,
+                                        artistText = song.artists,
+                                        type = null,
+                                    ),
+                                )
+                            }
+                        },
+                    )
                 }
                 if (song.durationMs > 0L) {
                     InformationRow(
@@ -331,9 +371,11 @@ internal fun MeloXSongDetailScreen(song: SearchSong, onBack: () -> Unit) {
 }
 
 @Composable
-private fun InformationRow(label: String, value: String) {
+private fun InformationRow(label: String, value: String, onClick: (() -> Unit)? = null) {
     Row(
-        Modifier.fillMaxWidth().padding(top = 9.dp),
+        Modifier.fillMaxWidth()
+            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
+            .padding(top = 9.dp, bottom = if (onClick != null) 4.dp else 0.dp),
         verticalAlignment = Alignment.Top,
     ) {
         Text(label, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.68f), fontSize = 13.sp)

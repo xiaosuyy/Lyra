@@ -224,9 +224,13 @@ internal class PluginResolverSource(
         }
 
         /**
-         * Tier proven by reported bitrate alone. Lossy caps at High; above
-         * that only a lossless format proves Lossless (never Hi-Res/Master
-         * from a self-report).
+         * Tier proven by reported/measured bitrate alone. Lossy caps at
+         * High; above that only a lossless format proves Lossless (never
+         * Hi-Res/Master from a self-report). A bitrate above the High
+         * threshold with an unknown/lossy format still proves at least
+         * High — returning unknown there discarded measured proof (LX
+         * probe bytes over an extensionless CDN URL) and made a proven
+         * stream unable to beat a degraded native tier.
          */
         fun bitrateProvenTier(bitrateBps: Int?, format: String?): AudioQualityTier? {
             val bitrate = bitrateBps?.takeIf { it > 0 } ?: return null
@@ -236,7 +240,7 @@ internal class PluginResolverSource(
                 format?.trim()?.lowercase(Locale.ROOT)?.removePrefix(".") in
                     setOf("flac", "alac", "wav", "ape", "aiff") ->
                     AudioQualityTier.Lossless
-                else -> null
+                else -> AudioQualityTier.High
             }
         }
     }

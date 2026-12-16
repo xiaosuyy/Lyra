@@ -121,6 +121,17 @@ class MeloXDownloadStore private constructor(private val context: Context) {
     private val restartPending = ConcurrentHashMap.newKeySet<Long>()
     private val pendingPlaylistRefs = ConcurrentHashMap<Long, MutableList<MeloXDownloadPlaylistRef>>()
     private val downloadsBySongId = ConcurrentHashMap<Long, MeloXDownloadedSong>()
+    /**
+     * Restore gate (mirrors MeloXProviderDownloadStore): until the index is
+     * merged, [downloads] is incomplete, so any persist snapshot taken now
+     * would overwrite index.json and permanently drop every restored
+     * download, and repairStorage would delete their files as "orphans".
+     * Mutations before restore completes are remembered ([removedBeforeRestore]
+     * / [resetBeforeRestore]) and applied to the restored set instead.
+     */
+    private val restoreReady = kotlinx.coroutines.CompletableDeferred<Unit>()
+    private val removedBeforeRestore = ConcurrentHashMap.newKeySet<Long>()
+    @Volatile private var resetBeforeRestore = false
 
     val downloads = mutableStateListOf<MeloXDownloadedSong>()
     val activeDownloads = mutableStateMapOf<Long, MeloXActiveDownload>()
@@ -134,11 +145,32 @@ class MeloXDownloadStore private constructor(private val context: Context) {
             for (command in storageCommands) applyStorageCommand(command)
         }
         scope.launch {
-            val restored = withContext(Dispatchers.IO) { readIndex() }
-            restored.forEach { record ->
-                if (downloadsBySongId.putIfAbsent(record.song.id, record) == null) downloads += record
+            try {
+                val restored = withContext(Dispatchers.IO) { readIndex() }
+                val kept = if (resetBeforeRestore) {
+                    emptyList()
+                } else {
+                    restored.filter { it.song.id !in removedBeforeRestore }
+                }
+                // Files of records removed before restore finished were not
+                // known to removeMany; delete them now (Reset already wipes
+                // the whole directory, so only the per-song case needs this).
+                if (!resetBeforeRestore && removedBeforeRestore.isNotEmpty()) {
+                    withContext(Dispatchers.IO) {
+                        restored.filter { it.song.id in removedBeforeRestore }.forEach { record ->
+                            listOfNotNull(record.fileName, record.artworkFileName, record.lyricsFileName)
+                                .forEach { File(directory, it).delete() }
+                        }
+                    }
+                }
+                kept.forEach { record ->
+                    if (downloadsBySongId.putIfAbsent(record.song.id, record) == null) downloads += record
+                }
+                restoreReady.complete(Unit)
+                syncRestoredDownloadsToLibrary(kept)
+            } finally {
+                restoreReady.complete(Unit)
             }
-            syncRestoredDownloadsToLibrary(restored)
         }
     }
 
@@ -149,26 +181,29 @@ class MeloXDownloadStore private constructor(private val context: Context) {
     private suspend fun syncRestoredDownloadsToLibrary(restored: List<MeloXDownloadedSong>) {
         if (restored.isEmpty()) return
         if (MeloXSettingsPreferences.boolean(app, "downloads_library_synced_v1", false)) return
-        withContext(Dispatchers.IO) {
-            restored.forEach { record ->
+        // Only mark synced when every export actually landed; setting the
+        // flag after a failed run (storage full / MediaStore refusal) made
+        // the miss permanent — those downloads never reached the library.
+        val allExported = withContext(Dispatchers.IO) {
+            restored.all { record ->
                 val file = File(directory, record.fileName)
-                if (file.isFile) {
-                    MeloXDownloadLibraryExport.export(
-                        app,
-                        file,
-                        record.format,
-                        MeloXDownloadLibraryExport.TrackMeta(
-                            title = record.song.name,
-                            artist = record.song.artists,
-                            album = record.song.album,
-                            durationMs = record.song.durationMs,
-                            artworkUrl = record.song.artworkUrl,
-                        ),
-                    )
-                }
+                !file.isFile || MeloXDownloadLibraryExport.export(
+                    app,
+                    file,
+                    record.format,
+                    MeloXDownloadLibraryExport.TrackMeta(
+                        title = record.song.name,
+                        artist = record.song.artists,
+                        album = record.song.album,
+                        durationMs = record.song.durationMs,
+                        artworkUrl = record.song.artworkUrl,
+                    ),
+                )
             }
         }
-        MeloXSettingsPreferences.setBoolean(app, "downloads_library_synced_v1", true)
+        if (allExported) {
+            MeloXSettingsPreferences.setBoolean(app, "downloads_library_synced_v1", true)
+        }
     }
 
     val downloadedSongs: List<SearchSong>
@@ -198,7 +233,11 @@ class MeloXDownloadStore private constructor(private val context: Context) {
 
     fun contains(songId: Long): Boolean {
         val record = downloadsBySongId[songId] ?: return false
-        if (File(directory, record.fileName).isFile) return true
+        // A zero-length file (interrupted tag rewrite / truncated copy) is
+        // not a completed download; treating it as one blocks re-download
+        // and makes offline playback fail on an empty file.
+        val file = File(directory, record.fileName)
+        if (file.isFile && file.length() > 0L) return true
         // Index says downloaded but the file is gone (external deletion):
         // drop the stale record so the song can be downloaded again.
         scope.launch { removeMissingRecord(songId) }
@@ -263,7 +302,10 @@ class MeloXDownloadStore private constructor(private val context: Context) {
         val record = recordFor(songId) ?: return null
         val fileName = record.artworkFileName ?: return null
         val file = File(directory, fileName)
-        return file.takeIf(File::isFile)?.let(::contentUriFor)
+        // Length check: local artwork takes precedence over the network
+        // URL in the player with no fallback, so an empty/truncated file
+        // (interrupted download) must not shadow a loadable remote cover.
+        return file.takeIf { it.isFile && it.length() > 0L }?.let(::contentUriFor)
     }
 
     fun localPlaylistArtworkUri(playlistId: Long): Uri? {
@@ -282,7 +324,7 @@ class MeloXDownloadStore private constructor(private val context: Context) {
     fun localPlaybackUri(songId: Long): Uri? {
         val record = recordFor(songId) ?: return null
         val file = File(directory, record.fileName)
-        if (!file.isFile) {
+        if (!file.isFile || file.length() <= 0L) {
             scope.launch { removeMissingRecord(songId) }
             return null
         }
@@ -294,9 +336,20 @@ class MeloXDownloadStore private constructor(private val context: Context) {
         quality: MusicQuality,
         sourcePlaylist: MeloXDownloadPlaylistRef? = null,
     ) {
+        if (!restoreReady.isCompleted) {
+            // Deciding "not downloaded" before the index is merged would
+            // re-download an existing file (overwriting it, possibly while
+            // it plays) on first launch after an upgrade.
+            scope.launch {
+                restoreReady.await()
+                start(song, quality, sourcePlaylist)
+            }
+            return
+        }
         sourcePlaylist?.let { rememberPendingPlaylist(song.id, it) }
         val existing = recordFor(song.id)
-        if (existing != null && File(directory, existing.fileName).isFile) {
+        val existingFile = existing?.let { File(directory, it.fileName) }
+        if (existing != null && existingFile != null && existingFile.isFile && existingFile.length() > 0L) {
             sourcePlaylist?.let { associatePlaylist(existing, it) }
             pendingPlaylistRefs.remove(song.id)
             return
@@ -408,6 +461,7 @@ class MeloXDownloadStore private constructor(private val context: Context) {
 
     fun removeMany(songIds: Set<Long>) {
         if (songIds.isEmpty()) return
+        if (!restoreReady.isCompleted) removedBeforeRestore.addAll(songIds)
         songIds.forEach(::cancel)
         val removed = downloads.filter { it.song.id in songIds }
         val fileNames = removed.flatMap { record ->
@@ -419,6 +473,7 @@ class MeloXDownloadStore private constructor(private val context: Context) {
     }
 
     fun removeAll() {
+        if (!restoreReady.isCompleted) resetBeforeRestore = true
         keepPartialOnCancel.clear()
         jobs.keys.toList().forEach(::cancel)
         pausedDownloads.clear()
@@ -431,6 +486,7 @@ class MeloXDownloadStore private constructor(private val context: Context) {
     fun exportToMusicLibrary(songIds: Set<Long>, onComplete: (Result<Int>) -> Unit = {}) {
         if (songIds.isEmpty()) return
         storageScope.launch {
+            restoreReady.await()
             val result = runCatching {
                 songIds.mapNotNull(downloadsBySongId::get).count { record ->
                     exportRecordToMediaStore(record)
@@ -446,6 +502,9 @@ class MeloXDownloadStore private constructor(private val context: Context) {
 
     fun repairStorage(onComplete: (Result<MeloXStorageRepairResult>) -> Unit = {}) {
         storageScope.launch {
+            // Before restore, every restored file looks like an orphan and
+            // repair would delete all completed downloads.
+            restoreReady.await()
             val result = runCatching {
                 val snapshot = downloadsBySongId.values.toList()
                 val valid = snapshot.mapNotNull { record ->
@@ -457,8 +516,15 @@ class MeloXDownloadStore private constructor(private val context: Context) {
                     listOfNotNull(record.fileName, record.artworkFileName, record.lyricsFileName)
                 }.toMutableSet().apply {
                     add(indexFile.name)
+                    add("index.json.bak")
+                    add("index.json.corrupt")
                     valid.flatMap(MeloXDownloadedSong::sourcePlaylists)
                         .forEach { add(playlistArtworkFileName(it.id)) }
+                    // In-flight / paused transfers own their .part files;
+                    // deleting one mid-write fails that download and loses
+                    // the pause-resume prefix.
+                    (activeDownloads.keys + pausedDownloads.keys + jobs.keys)
+                        .forEach { add("$it.part") }
                 }
                 var orphanCount = 0
                 var recoveredBytes = 0L
@@ -473,14 +539,25 @@ class MeloXDownloadStore private constructor(private val context: Context) {
                     missingRecordsRemoved = snapshot.size - valid.size,
                     orphanFilesRemoved = orphanCount,
                     recoveredBytes = recoveredBytes,
-                ) to valid.sortedByDescending(MeloXDownloadedSong::downloadedAt)
+                ) to (valid.sortedByDescending(MeloXDownloadedSong::downloadedAt) to
+                    snapshot.mapTo(HashSet()) { it.song.id })
             }
             withContext(Dispatchers.Main) {
-                result.onSuccess { (_, valid) ->
+                result.onSuccess { (_, validAndSnapshotIds) ->
+                    val (valid, snapshotIds) = validAndSnapshotIds
+                    // Keep records that completed while repair ran; the
+                    // repair snapshot/writeIndex predates them, so re-persist
+                    // the merged set instead of dropping them from memory
+                    // and index while their files remain. Records repair
+                    // judged invalid were in the snapshot and stay removed.
+                    val addedDuringRepair = downloads.filter { it.song.id !in snapshotIds }
+                    val merged = (addedDuringRepair + valid)
+                        .sortedByDescending(MeloXDownloadedSong::downloadedAt)
                     downloads.clear()
-                    downloads.addAll(valid)
+                    downloads.addAll(merged)
                     downloadsBySongId.clear()
-                    valid.forEach { downloadsBySongId[it.song.id] = it }
+                    merged.forEach { downloadsBySongId[it.song.id] = it }
+                    if (addedDuringRepair.isNotEmpty()) enqueuePersist()
                 }.onFailure { errorMessage = it.message ?: "下载存储修复失败" }
                 onComplete(result.map { it.first })
             }
@@ -569,6 +646,17 @@ class MeloXDownloadStore private constructor(private val context: Context) {
                     if (!response.isSuccessful) throw IOException("下载失败：HTTP ${response.code}")
                     val body = response.body
                     val append = existingPartial > 0L && response.code == 206
+                    if (append) {
+                        // A 206 that does not start exactly at the partial
+                        // length would silently concatenate a wrong slice
+                        // and be promoted as a complete (corrupt) file.
+                        val rangeStart = Regex("bytes ([0-9]+)-")
+                            .find(response.header("Content-Range").orEmpty())
+                            ?.groupValues?.get(1)?.toLongOrNull()
+                        if (rangeStart != existingPartial) {
+                            throw IOException("下载续传范围不匹配，请重试")
+                        }
+                    }
                     val bodyLength = body.contentLength().takeIf { it > 0L }
                     val expected = bodyLength?.let { if (append) it + existingPartial else it }
                     if (expected != null && expected > MAX_AUDIO_DOWNLOAD_BYTES) {
@@ -778,9 +866,21 @@ class MeloXDownloadStore private constructor(private val context: Context) {
     }
 
     private fun readIndex(): List<MeloXDownloadedSong> {
-        val raw = runCatching { indexFile.takeIf(File::isFile)?.readText() }.getOrNull().orEmpty()
+        // AtomicFile.openRead recovers index.json.bak when a crash hit
+        // mid-write; a plain readText would see the truncated index.
+        val raw = runCatching {
+            android.util.AtomicFile(indexFile).openRead().use { input ->
+                input.readBytes().toString(Charsets.UTF_8)
+            }
+        }.getOrNull().orEmpty()
         if (raw.isBlank()) return emptyList()
-        val array = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
+        val array = runCatching { JSONArray(raw) }.getOrNull() ?: run {
+            // Keep the corrupt payload: returning empty and letting the
+            // next persist overwrite index.json would make every download
+            // unrecoverable (files orphaned, then repair deletes them).
+            runCatching { File(directory, "index.json.corrupt").writeText(raw) }
+            return emptyList()
+        }
         val restored = ArrayList<MeloXDownloadedSong>(array.length())
         for (i in 0 until array.length()) {
             val value = array.optJSONObject(i) ?: continue
@@ -789,13 +889,19 @@ class MeloXDownloadStore private constructor(private val context: Context) {
                 name = value.optString("name"),
                 artists = value.optString("artists"),
                 album = value.optString("album"),
+                albumId = value.optLong("albumId", -1L).takeIf { it > 0L },
+                artistId = value.optLong("artistId", -1L).takeIf { it > 0L },
                 artworkUrl = value.optString("artworkUrl").takeIf(String::isNotBlank),
                 durationMs = value.optLong("durationMs", 0L),
             )
             if (song.id <= 0L) continue
             val fileName = value.optString("fileName")
+            // Index rows must name a plain file inside the download dir:
+            // a "../" name would make remove/repair delete files outside it,
+            // and a zero-length file is not a completed download.
+            if (fileName.isBlank() || fileName.contains('/') || fileName.contains('\\')) continue
             val file = File(directory, fileName)
-            if (!file.isFile) continue
+            if (!file.isFile || file.length() <= 0L) continue
             val refsArray = value.optJSONArray("sourcePlaylists") ?: JSONArray()
             val refs = buildList {
                 for (index in 0 until refsArray.length()) {
@@ -819,8 +925,10 @@ class MeloXDownloadStore private constructor(private val context: Context) {
                 bitrate = value.optInt("bitrate", -1).takeIf { it > 0 },
                 format = value.optString("format").takeIf(String::isNotBlank),
                 downloadedAt = value.optLong("downloadedAt", 0L),
-                artworkFileName = value.optString("artworkFileName").takeIf(String::isNotBlank),
-                lyricsFileName = value.optString("lyricsFileName").takeIf(String::isNotBlank),
+                artworkFileName = value.optString("artworkFileName")
+                    .takeIf { it.isNotBlank() && '/' !in it && '\\' !in it },
+                lyricsFileName = value.optString("lyricsFileName")
+                    .takeIf { it.isNotBlank() && '/' !in it && '\\' !in it },
                 sourcePlaylists = refs,
             )
         }
@@ -831,6 +939,15 @@ class MeloXDownloadStore private constructor(private val context: Context) {
         fileNamesToDelete: Set<String> = emptySet(),
         cleanupPlaylistArtwork: Boolean = false,
     ) {
+        if (!restoreReady.isCompleted) {
+            // Snapshot only after the restored records are merged, or this
+            // write would erase them from index.json (see restoreReady).
+            scope.launch {
+                restoreReady.await()
+                enqueuePersist(fileNamesToDelete, cleanupPlaylistArtwork)
+            }
+            return
+        }
         storageCommands.trySend(
             StorageCommand.Persist(
                 snapshot = downloads.toList(),
@@ -849,6 +966,8 @@ class MeloXDownloadStore private constructor(private val context: Context) {
                     .put("name", record.song.name)
                     .put("artists", record.song.artists)
                     .put("album", record.song.album)
+                    .put("albumId", record.song.albumId ?: JSONObject.NULL)
+                    .put("artistId", record.song.artistId ?: JSONObject.NULL)
                     .put("artworkUrl", record.song.artworkUrl ?: "")
                     .put("durationMs", record.song.durationMs)
                     .put("quality", record.quality.apiLevel)
@@ -876,11 +995,17 @@ class MeloXDownloadStore private constructor(private val context: Context) {
         }
         runCatching {
             directory.mkdirs()
-            val temporary = File(directory, "index.json.tmp")
-            temporary.writeText(array.toString())
-            if (!temporary.renameTo(indexFile)) {
-                temporary.copyTo(indexFile, overwrite = true)
-                temporary.delete()
+            // AtomicFile (same as the provider store): the old tmp+rename
+            // fell back to copyTo(overwrite), which truncates index.json
+            // first — a crash there corrupted the whole download index.
+            val atomic = android.util.AtomicFile(indexFile)
+            val output = atomic.startWrite()
+            try {
+                output.write(array.toString().toByteArray(Charsets.UTF_8))
+                atomic.finishWrite(output)
+            } catch (error: Throwable) {
+                atomic.failWrite(output)
+                throw error
             }
         }
     }

@@ -229,6 +229,12 @@ class LxUserRuntime(
     } catch (error: InterruptedException) {
         close()
         throw error
+    } catch (error: IllegalStateException) {
+        // Script loaded but never registered a handler (remote-config
+        // init failed/timed out): close so the next session() reloads
+        // instead of serving this broken runtime for every song.
+        if (error.message?.contains("not registered") == true) close()
+        throw error
     }
 
     private fun callActionOnRuntimeThread(action: String, args: Map<String, Any?>): Any? {
@@ -381,27 +387,43 @@ class LxUserRuntime(
                     throw IllegalArgumentException("fetch url host is not public")
                 }
                 val builder = okhttp3.Request.Builder().url(url)
-                val rawBody = request.optString("body")
+                // optString turns JSON null into the literal "null"; a body-less
+                // POST must not send that as its payload.
+                val rawBody = if (request.isNull("body")) "" else request.optString("body")
                 if (rawBody.length > MaxScriptRequestBodyChars) {
                     throw IllegalArgumentException("fetch body too large")
                 }
                 val jsonBody = rawBody
                     .toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull())
-                when (request.optString("method").uppercase()) {
+                when (val method = request.optString("method").uppercase()) {
                     "POST" -> builder.post(jsonBody)
                     "PUT" -> builder.put(jsonBody)
+                    "PATCH" -> builder.patch(jsonBody)
+                    "DELETE" -> builder.delete(
+                        if (rawBody.isEmpty()) null else jsonBody,
+                    )
                     "HEAD" -> builder.head()
+                    "OPTIONS" -> builder.method("OPTIONS", null)
                     else -> builder.get()
                 }
                 val headers = request.optJSONObject("headers")
+                var hasUserAgent = false
                 if (headers != null) {
                     val keys = headers.keys()
                     while (keys.hasNext()) {
                         val name = keys.next()
+                        // The JS fetch wrapper lowercases header names;
+                        // a case-sensitive check here always missed and
+                        // overwrote the script's own User-Agent.
+                        if (name.equals("User-Agent", ignoreCase = true) &&
+                            headers.optString(name).isNotBlank()
+                        ) {
+                            hasUserAgent = true
+                        }
                         builder.header(name, headers.optString(name))
                     }
                 }
-                if (headers == null || headers.optString("User-Agent").isBlank()) {
+                if (!hasUserAgent) {
                     builder.header("User-Agent", LX_USER_AGENT)
                 }
                 httpClient.newCall(builder.build()).execute().use { response ->
@@ -444,7 +466,9 @@ class LxUserRuntime(
                       url: url,
                       method: (init && init.method) || 'GET',
                       headers: headers,
-                      body: (init && typeof init.body === 'string') ? init.body : null,
+                      body: (init && typeof init.body === 'string') ? init.body
+                        : (init && init.body != null && typeof init.body === 'object')
+                          ? JSON.stringify(init.body) : null,
                     })
                     var raw = globalThis.__meloxFetchSync(payload)
                     var response = JSON.parse(raw)
@@ -1004,16 +1028,33 @@ class LxUserRuntime(
     }
 
     private fun drainScriptInitialization() {
-        repeat(600) { iteration ->
+        // v5 sources fetch remote config before registering the request
+        // handler. Wait while that work is actually pending (HTTP in
+        // flight, timers, queued responses) up to a hard cap, instead of
+        // a fixed spin count that gave up after ~3-6s and then cached a
+        // handler-less session for the process lifetime. Idle with no
+        // pending work for a grace period means the script is not going
+        // to register (or already failed); stop waiting then.
+        val deadlineMs = System.currentTimeMillis() + INIT_DRAIN_TIMEOUT_MS
+        var idleSinceMs = System.currentTimeMillis()
+        while (System.currentTimeMillis() < deadlineMs) {
             check(!closed.get()) { "LX runtime is closed" }
             dispatchTimers()
             processPendingHttpResponses()
             runCatching { context.evaluate("void 0") }
             if (requestHandlers.isNotEmpty()) return
-            synchronized(drainSignal) {
-                if (requestHandlers.isEmpty() && pendingHttpResponses.isEmpty()) drainSignal.wait(5)
+            val workPending = pendingHttpResponses.isNotEmpty() ||
+                activeCalls.isNotEmpty() || timers.isNotEmpty()
+            if (workPending) {
+                idleSinceMs = System.currentTimeMillis()
+            } else if (System.currentTimeMillis() - idleSinceMs >= INIT_IDLE_GRACE_MS) {
+                return
             }
-            if (iteration >= 20 && pendingHttpResponses.isEmpty() && timers.isEmpty()) Thread.sleep(5)
+            synchronized(drainSignal) {
+                if (requestHandlers.isEmpty() && pendingHttpResponses.isEmpty()) {
+                    drainSignal.wait(5)
+                }
+            }
         }
     }
 
@@ -1258,6 +1299,8 @@ class LxUserRuntime(
         private val SUPPORT_LX_ACTIONS = listOf("musicUrl", "lyric", "pic")
         private val UPDATE_URL_PATTERN = Regex("^https?://[^\\s$.?#].[^\\s]*$")
         private const val ACTION_TIMEOUT_MS = HTTP_TIMEOUT_MS + 2_000L
+        private const val INIT_DRAIN_TIMEOUT_MS = 12_000L
+        private const val INIT_IDLE_GRACE_MS = 1_500L
         private const val LX_USER_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/69.0.3497.100 Safari/537.36"
 

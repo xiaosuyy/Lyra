@@ -90,7 +90,7 @@ internal object RestrictedHttpClient {
                     else -> upstreamDns.lookup(host)
                 }
                 if (publicOnly && (addresses.isEmpty() ||
-                        addresses.any { !com.lladlam.melox.core.plugin.PluginHttpBroker.isPublicAddress(it) })
+                        addresses.any { !SsrfGuard.isAllowedDnsAnswer(it) })
                 ) throw UnknownHostException("blocked host")
                 addresses
             })

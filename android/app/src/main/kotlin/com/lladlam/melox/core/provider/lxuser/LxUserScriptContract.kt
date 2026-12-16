@@ -115,8 +115,10 @@ internal fun flattenLxResponseHeaders(headers: Map<String, List<String>>): Map<S
 
 /**
  * Script-supplied playback headers, allowlisted. LX scripts may return
- * `{url, headers}` for CDNs that require a Referer/Cookie/User-Agent; those
- * three are the only names forwarded to the probe/player. Everything else —
+ * `{url, headers}` for CDNs that require a Referer/Cookie/User-Agent (and
+ * occasionally Origin/Accept, the same standard names the plugin media
+ * whitelist forwards); those are the only names forwarded to the
+ * probe/player. Everything else —
  * Range, Host, Authorization and any other injection attempt — is dropped.
  * Values with control characters (header splitting) are rejected, lengths
  * are capped, Referer must be a plain http(s) URL without userinfo, and a
@@ -143,13 +145,15 @@ internal fun sanitizeLxPlaybackHeaders(raw: Any?, url: String): Map<String, Stri
             "referer" -> "Referer"
             "cookie" -> "Cookie"
             "user-agent" -> "User-Agent"
+            "origin" -> "Origin"
+            "accept" -> "Accept"
             else -> continue
         }
         if (canonical in sanitized) continue
         val value = rawValue.trim()
         if (value.isEmpty() || value.any { it.code < 0x20 || it.code == 0x7f }) continue
         val accepted = when (canonical) {
-            "Referer" -> value.length <= 2_048 && isPlainHttpUrl(value)
+            "Referer", "Origin" -> value.length <= 2_048 && isPlainHttpUrl(value)
             "Cookie" -> https && value.length <= 4_096
             else -> value.length <= 512
         }

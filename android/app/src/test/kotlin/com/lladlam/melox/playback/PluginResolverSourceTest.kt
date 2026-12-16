@@ -69,6 +69,30 @@ class PluginResolverSourceTest {
     }
 
     @Test
+    fun bitrateAboveHighThresholdProvesAtLeastHighWithoutLosslessFormat() {
+        // Measured LX probe bytes over an extensionless CDN URL: unknown
+        // format must not discard the proof entirely.
+        assertEquals(
+            AudioQualityTier.High,
+            PluginResolverSource.bitrateProvenTier(900_000, null),
+        )
+        assertEquals(
+            AudioQualityTier.High,
+            PluginResolverSource.bitrateProvenTier(900_000, "mp3"),
+        )
+        assertEquals(
+            AudioQualityTier.Lossless,
+            PluginResolverSource.bitrateProvenTier(900_000, "flac"),
+        )
+        assertEquals(
+            AudioQualityTier.Standard,
+            PluginResolverSource.bitrateProvenTier(128_000, "flac"),
+        )
+        assertNull(PluginResolverSource.bitrateProvenTier(null, "flac"))
+        assertNull(PluginResolverSource.bitrateProvenTier(0, "flac"))
+    }
+
+    @Test
     fun cacheIdentityIncludesThePluginVersion() {
         assertEquals(
             "plugin:org.example.resolver@1.0.0",

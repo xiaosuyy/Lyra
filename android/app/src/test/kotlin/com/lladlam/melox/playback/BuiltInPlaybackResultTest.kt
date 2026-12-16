@@ -45,7 +45,7 @@ class BuiltInPlaybackResultTest {
         assertTrue(result.exceptionOrNull() is TimeoutCancellationException)
     }
 
-    @Test fun disablingThirdPartyConsentPreservesUpstreamExceptionBehaviour() {
+    @Test fun disablingFallbackModePreservesUpstreamExceptionBehaviour() {
         val error = NeteasePlaybackUnavailableException("official unavailable")
         val result = runCatching { runBlocking { builtInPlaybackResult(false) { throw error } } }
         assertSame(error, result.exceptionOrNull())

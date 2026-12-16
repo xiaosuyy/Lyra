@@ -74,6 +74,9 @@ internal object MeloXRecentPlayStore {
                 .ifEmpty { listOf(MusicArtistRef(name = "未知歌手")) }
     }
 
+    /** External wholesale replacement (local backup import): refresh UI. */
+    fun notifyExternalChange() { revisionState.intValue++ }
+
     fun entries(context: Context): List<Entry> = read(context.applicationContext)
 
     /**

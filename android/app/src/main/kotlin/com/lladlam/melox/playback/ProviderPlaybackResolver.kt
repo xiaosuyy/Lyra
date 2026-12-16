@@ -154,7 +154,7 @@ class ProviderPlaybackResolver(
     private val localSourceProvider: (MusicResourceId) -> Uri? = { null },
     private val authKeyProvider: (MusicSource) -> String = { "" },
     private val providerPlaybackEnabled: (MusicSource) -> Boolean = { true },
-    private val thirdPartySourcesEnabled: () -> Boolean = { true },
+    private val fallbackEnabled: () -> Boolean = { true },
     private val crossProviderFallback: CrossProviderPlaybackFallbackResolver? = null,
     private val thirdPartyResolver: ThirdPartyPlaybackResolver? = null,
     private val secondaryResolver: PlaybackSecondaryResolver? = null,
@@ -500,7 +500,7 @@ class ProviderPlaybackResolver(
             )
             Log.d(TAG, "resolve detail source=${source.storageValue} id=${resourceValue.take(8)} title=${track.title.take(40)} " +
                 "artists=${track.artistText.take(60)} durationMs=${track.durationMs} metadata=${track.providerMetadata.javaClass.simpleName}")
-            Log.i(TAG, "Resolve start source=${source.storageValue} quality=${quality.name} thirdParty=${thirdPartySourcesEnabled()}")
+            Log.i(TAG, "Resolve start source=${source.storageValue} quality=${quality.name} fallback=${fallbackEnabled()}")
             val provider = providers.require(source)
             val playback = provider as? PlaybackCapability
                 ?: throw IOException("${provider.displayName} 当前没有实现播放能力")
@@ -577,7 +577,7 @@ class ProviderPlaybackResolver(
                     val resolution = try {
                         runBlocking(Dispatchers.IO) {
                             kotlinx.coroutines.withTimeout(attemptTimeoutMs) {
-                                builtInPlaybackResult(thirdPartySourcesEnabled()) {
+                                builtInPlaybackResult(fallbackEnabled()) {
                                     playback.resolvePlayback(track, quality)
                                 }
                             }
@@ -682,14 +682,17 @@ class ProviderPlaybackResolver(
                     return Triple(null, outcome.error, outcome.reason)
                 }
                 // Cross-provider actual comes from a built-in provider and is
-                // capped by that source's honesty rules; third-party/LX/plugin
-                // self-reported tiers are unproven and stay unknown.
+                // capped by that source's honesty rules. Third-party/LX/plugin
+                // actualQuality reaching here is already probe/bitrate-proven
+                // (the race nulls self-reported tiers); keep it, or a proven
+                // LX lossless stream could never beat a degraded native tier
+                // and the badge/record would claim unknown for a measured tier.
                 val actual = fallback.crossProvider?.let { cross ->
                     PlaybackQualityHonesty.honestActualQuality(
                         cross.source, cross.reportedActualQuality,
                         cross.bitrate, cross.format, cross.sourceBitrate,
                     )
-                }
+                } ?: fallback.actualQuality
                 if (actual != null) {
                     ProviderPlaybackQualityRuntime.recordActual(id, quality, actual)
                 } else {
@@ -698,7 +701,16 @@ class ProviderPlaybackResolver(
                 val headers = normalizeHeaders(
                     source = fallback.crossProvider?.source ?: source,
                     url = url,
-                    headers = fallback.requestHeaders,
+                    // Untrusted resolver headers go through the same final
+                    // whitelist as plugin/LX media (Referer/Cookie/UA/Origin/
+                    // Accept + non-credential X-*): Authorization and
+                    // credential X-* from a third-party result must not reach
+                    // the player just because this path normalized loosely.
+                    headers = if (isThirdParty) {
+                        PluginResolverSource.sanitizePluginHeaders(url, fallback.requestHeaders)
+                    } else {
+                        fallback.requestHeaders
+                    },
                     untrusted = isThirdParty,
                 )
                 // A preview clip gets the short preview TTL, never the

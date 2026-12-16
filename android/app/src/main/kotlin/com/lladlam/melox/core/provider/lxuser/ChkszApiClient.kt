@@ -72,16 +72,20 @@ class ChkszApiClient(
         quality: AudioQualityTier,
         durationMs: Long? = null,
         penetrateCooldown: Boolean = false,
+        deadlineMs: Long = Long.MAX_VALUE,
     ): ChkszResolvedUrl? {
         if (title.isBlank() || artist.isBlank()) return null
-        val deadlineMs = nowMs() + CrossSourceBudgetMs
+        // The race budget (3s) bounds this too: the old fixed 10s budget
+        // kept burning API requests long after the race discarded the
+        // over-budget result.
+        val deadlineMs = minOf(nowMs() + CrossSourceBudgetMs, deadlineMs)
         var requestsLeft = MaxCrossSourceRequests
         for (platform in listOf(ChkszPlatform.QQMusic, ChkszPlatform.Kugou)) {
             if (requestsLeft <= 0 || nowMs() >= deadlineMs || Thread.currentThread().isInterrupted) break
             if (!penetrateCooldown && cooldownRemainingMs(nowMs()) > 0L) break
             requestsLeft -= 1
             val matches = runCatching {
-                search(platform, "$title $artist", limit = 10, penetrateCooldown = penetrateCooldown)
+                search(platform, "$title $artist", limit = 10, penetrateCooldown = penetrateCooldown, deadlineMs = deadlineMs)
             }
                 .getOrDefault(emptyList())
             val match = selectChkszMatchDetailed(title, artist, matches, durationMs) ?: continue
@@ -90,7 +94,7 @@ class ChkszApiClient(
                 if (requestsLeft <= 0 || nowMs() >= deadlineMs || Thread.currentThread().isInterrupted) break
                 if (!penetrateCooldown && cooldownRemainingMs(nowMs()) > 0L) break
                 requestsLeft -= 1
-                resolve(platform, match.item.id, candidate, penetrateCooldown)?.let { url ->
+                resolve(platform, match.item.id, candidate, penetrateCooldown, deadlineMs)?.let { url ->
                     return ChkszResolvedUrl(
                         url = url,
                         quality = candidate,
@@ -111,6 +115,7 @@ class ChkszApiClient(
         keyword: String,
         limit: Int = 10,
         penetrateCooldown: Boolean = false,
+        deadlineMs: Long = Long.MAX_VALUE,
     ): List<ChkszSearchItem> {
         val key = apiKeyProvider().trim().takeIf(String::isNotBlank) ?: return emptyList()
         val url = apiUrl(
@@ -122,7 +127,7 @@ class ChkszApiClient(
             ),
             key,
         ) ?: return emptyList()
-        val root = fetchJson(buildRequest(url, key), penetrateCooldown) ?: return emptyList()
+        val root = fetchJson(buildRequest(url, key), penetrateCooldown, deadlineMs) ?: return emptyList()
         val list = root.optJSONArray("list") ?: return emptyList()
         return (0 until minOf(list.length(), 50)).mapNotNull { index ->
             val item = list.optJSONObject(index) ?: return@mapNotNull null
@@ -142,6 +147,7 @@ class ChkszApiClient(
         id: String,
         quality: AudioQualityTier,
         penetrateCooldown: Boolean = false,
+        deadlineMs: Long = Long.MAX_VALUE,
     ): String? = request(
         endpoint = platform.endpoint,
         params = mapOf(
@@ -151,6 +157,7 @@ class ChkszApiClient(
         ),
         sourceCode = if (platform == ChkszPlatform.Kugou) "kg" else null,
         penetrateCooldown = penetrateCooldown,
+        deadlineMs = deadlineMs,
     )
 
     fun resolveTrack(track: MusicTrack, quality: AudioQualityTier): String? = when (val metadata = track.providerMetadata) {
@@ -173,10 +180,11 @@ class ChkszApiClient(
         params: Map<String, String>,
         sourceCode: String? = null,
         penetrateCooldown: Boolean = false,
+        deadlineMs: Long = Long.MAX_VALUE,
     ): String? {
         val key = apiKeyProvider().trim().takeIf(String::isNotBlank) ?: return null
         val url = apiUrl(endpoint, params, key) ?: return null
-        val root = fetchJson(buildRequest(url, key), penetrateCooldown) ?: return null
+        val root = fetchJson(buildRequest(url, key), penetrateCooldown, deadlineMs) ?: return null
         // The endpoint is user-configured, but the returned media URL is
         // server-supplied: it must be a public internet address, not a
         // loopback/private/link-local SSRF target. Runs on resolver IO
@@ -252,7 +260,7 @@ class ChkszApiClient(
      * cap and JSON depth cap. Returns null on any failure; abandonment is
      * checked before each new request and [cancelActive] cancels in-flight.
      */
-    private fun fetchJson(request: Request, penetrateCooldown: Boolean = false): JSONObject? {
+    private fun fetchJson(request: Request, penetrateCooldown: Boolean = false, deadlineMs: Long = Long.MAX_VALUE): JSONObject? {
         if (!penetrateCooldown && cooldownRemainingMs(nowMs()) > 0L) return null
         if (Thread.currentThread().isInterrupted) return null
         val client = httpClient.newBuilder()
@@ -285,7 +293,12 @@ class ChkszApiClient(
                     chain.proceed(builder.build())
                 }
             }
-            .callTimeout(CallTimeoutMs, TimeUnit.MILLISECONDS)
+            // One request must not overrun the caller's deadline by a
+            // full call timeout after the race already gave up.
+            .callTimeout(
+                minOf(CallTimeoutMs, (deadlineMs - nowMs()).coerceAtLeast(1L)),
+                TimeUnit.MILLISECONDS,
+            )
             .connectTimeout(3, TimeUnit.SECONDS)
             .readTimeout(5, TimeUnit.SECONDS)
             .retryOnConnectionFailure(false)

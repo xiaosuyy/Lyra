@@ -114,6 +114,30 @@ object MeloXLocalBackup {
     private fun isExcludedKey(key: String): Boolean =
         key == LegalConsentKey || SensitiveKeyPattern.containsMatchIn(key)
 
+    /**
+     * Credential-looking keys are dropped, but credentials also hide inside
+     * string *values*: legacy Jellyfin artwork URLs embedded the session
+     * token as `?api_key=…` (or `token=`/`access_token=` on `/Images/`
+     * paths) and those URLs persist in favorites/recent/stats/local-track
+     * JSON. A backup file must not carry them. Mirrors
+     * MeloXTrackJson.sanitizeArtworkUrl's policy (api_key anywhere;
+     * token/access_token only on Jellyfin image paths, so signed CDN
+     * covers keep working after restore), applied to embedded URLs.
+     */
+    private val ApiKeyParam = Regex("(?i)([?&])api_key=[^&\"'\\s\\\\]*(&?)")
+    private val JellyfinImageTokenParam =
+        Regex("(?i)(/Images/[^\"'\\s\\\\]*?)([?&])(?:access_token|token)=[^&\"'\\s\\\\]*(&?)")
+
+    private fun stripCredentialParams(value: String): String =
+        value.replace(ApiKeyParam) { match ->
+            // Drop the parameter entirely; when more parameters follow,
+            // keep the leading separator ('?' stays '?', '&' stays '&').
+            if (match.groupValues[2] == "&") match.groupValues[1] else ""
+        }.replace(JellyfinImageTokenParam) { match ->
+            match.groupValues[1] +
+                if (match.groupValues[3] == "&") match.groupValues[2] else ""
+        }
+
     fun exportJson(context: Context): String {
         val app = context.applicationContext
         val stores = JSONObject()
@@ -286,11 +310,14 @@ object MeloXLocalBackup {
     private fun refreshInMemoryStores(app: Context) {
         MeloXUnifiedFavorites.notifyExternalChange(app)
         runCatching { MeloXSettingsRuntime.initialize(app, force = true) }
-        // The remaining stores (recent plays, followed artists, stats,
-        // search history, local library, lyric bindings, provider
-        // selection) read SharedPreferences fresh on every access, so the
-        // imported values are what the next read returns; their Compose
-        // revision counters have no external bump API.
+        // Revision-observing screens (stats / recent / search / followed)
+        // would otherwise keep showing pre-import data until restart.
+        com.lladlam.melox.playback.MeloXPlaybackStatsStore.notifyExternalChange()
+        com.lladlam.melox.playback.MeloXRecentPlayStore.notifyExternalChange()
+        com.lladlam.melox.core.search.MeloXSearchHistoryStore.notifyExternalChange()
+        com.lladlam.melox.core.music.provider.MeloXFollowedArtistsStore.notifyExternalChange()
+        // Local library / lyric bindings / provider selection read
+        // SharedPreferences fresh on every access.
     }
 
     private fun prunePreImportBackups(dir: File) {
@@ -392,7 +419,7 @@ object MeloXLocalBackup {
         if (!encoded.has("v")) invalid()
         val value = encoded.opt("v")
         return when (encoded.optString("t")) {
-            "s" -> value as? String ?: invalid()
+            "s" -> stripCredentialParams(value as? String ?: invalid())
             "b" -> value as? Boolean ?: invalid()
             "i" -> {
                 val number = value as? Number ?: invalid()
@@ -425,7 +452,7 @@ object MeloXLocalBackup {
                 val array = value as? JSONArray ?: invalid()
                 buildSet {
                     for (index in 0 until array.length()) {
-                        add(array.opt(index) as? String ?: invalid())
+                        add(stripCredentialParams(array.opt(index) as? String ?: invalid()))
                     }
                 }
             }
@@ -434,13 +461,13 @@ object MeloXLocalBackup {
     }
 
     private fun encodeValue(value: Any?): JSONObject? = when (value) {
-        is String -> JSONObject().put("t", "s").put("v", value)
+        is String -> JSONObject().put("t", "s").put("v", stripCredentialParams(value))
         is Boolean -> JSONObject().put("t", "b").put("v", value)
         is Int -> JSONObject().put("t", "i").put("v", value)
         is Long -> JSONObject().put("t", "l").put("v", value)
         is Float -> JSONObject().put("t", "f").put("v", value.toDouble())
         is Set<*> -> JSONObject().put("t", "ss").put(
-            "v", JSONArray(value.filterIsInstance<String>()),
+            "v", JSONArray(value.filterIsInstance<String>().map(::stripCredentialParams)),
         )
         else -> null
     }

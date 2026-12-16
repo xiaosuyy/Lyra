@@ -154,6 +154,48 @@ private class UserServerTrustManager(
     }
 
     override fun getAcceptedIssuers(): Array<X509Certificate> = delegate.acceptedIssuers
+
+    /**
+     * Hostname-aware overload Conscrypt looks for by reflection when a
+     * network security config is present ("Domain specific configurations
+     * require that hostname aware checkServerTrusted(X509Certificate[],
+     * String, String) is used"). Without it, a custom trust manager can
+     * fail every handshake on Android even though the socket/engine
+     * overloads look correct. Must stay public with this exact signature;
+     * R8 must not rename it (see proguard-rules.pro).
+     */
+    @Suppress("unused")
+    fun checkServerTrusted(
+        chain: Array<out X509Certificate>?,
+        authType: String?,
+        hostname: String?,
+    ): List<X509Certificate> {
+        if (UserTrustedHosts.isTrusted(hostname)) {
+            return chain?.toList().orEmpty()
+        }
+        // Delegate to the platform's hostname-aware method when present
+        // (NetworkSecurityTrustManager / TrustManagerImpl); it returns
+        // the trusted chain and applies pins + hostname checks.
+        val method = runCatching {
+            delegate.javaClass.getMethod(
+                "checkServerTrusted",
+                Array<X509Certificate>::class.java,
+                String::class.java,
+                String::class.java,
+            )
+        }.getOrNull()
+        if (method != null) {
+            try {
+                @Suppress("UNCHECKED_CAST")
+                return method.invoke(delegate, chain, authType, hostname)
+                    as? List<X509Certificate> ?: chain?.toList().orEmpty()
+            } catch (error: java.lang.reflect.InvocationTargetException) {
+                throw error.targetException ?: error
+            }
+        }
+        delegate.checkServerTrusted(chain, authType)
+        return chain?.toList().orEmpty()
+    }
 }
 
 /**

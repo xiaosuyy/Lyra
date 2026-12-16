@@ -233,7 +233,16 @@ internal class RecoveringSharedPreferences(
         override fun remove(key: String): SharedPreferences.Editor =
             apply { ops += { it.remove(key) } }
         override fun clear(): SharedPreferences.Editor =
-            apply { ops += { it.clear() } }
+            // Preserve the migration marker across a sign-out clear():
+            // wiping it lets a not-yet-cleaned legacy plaintext file (or
+            // one preserved during an in-memory-fallback period) re-migrate
+            // on the next open() and resurrect the signed-out account.
+            apply {
+                ops += {
+                    it.clear()
+                    it.putBoolean(SessionMigrationMarker, true)
+                }
+            }
 
         override fun commit(): Boolean = synchronized(lock) {
             maybeRecover()

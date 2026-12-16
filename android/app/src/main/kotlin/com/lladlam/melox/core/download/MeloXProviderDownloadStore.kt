@@ -98,7 +98,14 @@ class MeloXProviderDownloadStore private constructor(context: Context) {
             val restored = withContext(Dispatchers.IO) { readIndex() }
             restored.forEach { record ->
                 val idKey = key(record.track.id)
-                if (idKey !in removedIndexKeys && recordsByKey.putIfAbsent(idKey, record) == null) downloads += record
+                if (idKey in removedIndexKeys) {
+                    // Removed before restore finished: remove() could not
+                    // delete files it did not know about yet.
+                    withContext(Dispatchers.IO) {
+                        File(directory, record.fileName).delete()
+                        record.lyricsFileName?.let { File(directory, it).delete() }
+                    }
+                } else if (recordsByKey.putIfAbsent(idKey, record) == null) downloads += record
             }
             try {
                 val savedTasks = withContext(Dispatchers.IO) { taskStore.load() }
@@ -125,30 +132,34 @@ class MeloXProviderDownloadStore private constructor(context: Context) {
         val records = recordsByKey.values.toList()
         if (records.isEmpty()) return
         if (MeloXSettingsPreferences.boolean(app, "provider_downloads_library_synced_v1", false)) return
-        withContext(Dispatchers.IO) {
-            records.forEach { record ->
+        // Only mark synced when every export landed (see legacy store).
+        val allExported = withContext(Dispatchers.IO) {
+            records.all { record ->
                 val file = File(directory, record.fileName)
-                if (file.isFile) {
-                    MeloXDownloadLibraryExport.export(
-                        app,
-                        file,
-                        record.format,
-                        MeloXDownloadLibraryExport.TrackMeta(
-                            title = record.track.title,
-                            artist = record.track.artistText,
-                            album = record.track.album?.name.orEmpty(),
-                            durationMs = record.track.durationMs,
-                            artworkUrl = record.track.artworkUrl,
-                        ),
-                    )
-                }
+                !file.isFile || MeloXDownloadLibraryExport.export(
+                    app,
+                    file,
+                    record.format,
+                    MeloXDownloadLibraryExport.TrackMeta(
+                        title = record.track.title,
+                        artist = record.track.artistText,
+                        album = record.track.album?.name.orEmpty(),
+                        durationMs = record.track.durationMs,
+                        artworkUrl = record.track.artworkUrl,
+                    ),
+                )
             }
         }
-        MeloXSettingsPreferences.setBoolean(app, "provider_downloads_library_synced_v1", true)
+        if (allExported) {
+            MeloXSettingsPreferences.setBoolean(app, "provider_downloads_library_synced_v1", true)
+        }
     }
 
     fun isDownloaded(id: MusicResourceId): Boolean = recordsByKey[key(id)]?.let { record ->
-        File(directory, record.fileName).isFile
+        // Zero-length = truncated/interrupted file, not a completed
+        // download; counting it blocks re-download and offline playback.
+        val file = File(directory, record.fileName)
+        file.isFile && file.length() > 0L
     } == true
 
     fun isDownloading(id: MusicResourceId): Boolean = activeDownloads[key(id)] == true
@@ -199,7 +210,7 @@ class MeloXProviderDownloadStore private constructor(context: Context) {
 
     fun localPlaybackUri(id: MusicResourceId): Uri? = recordsByKey[key(id)]
         ?.let { File(directory, it.fileName) }
-        ?.takeIf(File::isFile)
+        ?.takeIf { it.isFile && it.length() > 0L }
         ?.let(Uri::fromFile)
 
     /**
@@ -424,7 +435,17 @@ class MeloXProviderDownloadStore private constructor(context: Context) {
                 resolution !is PlaybackResolution.Playable) {
                 error("SPOTIFY_DOWNLOAD_FORBIDDEN")
             }
-            val playable = resolution as? PlaybackResolution.Playable
+            val playable = (resolution as? PlaybackResolution.Playable)?.let { native ->
+                // Degraded native download (VIP track served Standard):
+                // same better-tier fallback as playback, proven-better only.
+                // Spotify stays playback-only and never enters the shop.
+                if (track.id.sourceId.builtIn == MusicSource.Spotify) {
+                    native
+                } else {
+                    com.lladlam.melox.playback.PlaybackFallbackShop
+                        .resolveBetterThanDegraded(app, track, quality, native) ?: native
+                }
+            }
                 // 播放时已经解析成功的那条地址（例如兜底到 B 站的完整音频）优先复用，
                 // 避免下载时重新解析因为匿名态/风控/匹配失败而拿不到链接。
                 ?: com.lladlam.melox.playback.LastPlayableSourceStore.find(
@@ -540,8 +561,22 @@ class MeloXProviderDownloadStore private constructor(context: Context) {
         broker?.authorizeMediaUrl(resolution.url)
         val registry = MeloXMusicProviders.create(app)
         val generation = registry.generation
+        // Client choice follows the URL's origin, not only the track's
+        // provider: a cross-provider Jellyfin fallback URL for e.g. a QQ
+        // track is a LAN address and the public-only client would refuse
+        // it, while playback (requiresPublicOnlyClient=false for cross
+        // results) plays it fine. Untrusted third-party/LX/plugin literal
+        // private URLs are already rejected upstream, so a private
+        // literal / .local host here is a user-configured LAN server.
+        val guard = com.lladlam.melox.core.network.SsrfGuard
+        val host = uri.host.orEmpty()
+        val lanUrl = guard.isLocalhostName(host) ||
+            host.endsWith(".local", ignoreCase = true) ||
+            guard.literalAddress(host)?.let {
+                !guard.isAllowedAddress(it, com.lladlam.melox.core.network.SsrfGuard.Policy.PublicOnly)
+            } == true
         val client = broker?.mediaClient(resolution.credentialReference == "active")
-            ?: if (provider.sourceId.builtIn == MusicSource.Jellyfin) {
+            ?: if (provider.sourceId.builtIn == MusicSource.Jellyfin || lanUrl) {
                 DownloadHttpClient.lanClient
             } else {
                 DownloadHttpClient.client
@@ -730,7 +765,7 @@ class MeloXProviderDownloadStore private constructor(context: Context) {
                 )
                 if (track.id != MusicResourceId(source, id)) continue
                 val file = File(directory, fileName)
-                if (file.isFile) add(
+                if (file.isFile && file.length() > 0L) add(
                     MeloXProviderDownloadedSong(
                         track = track,
                         quality = AudioQualityTier.entries.firstOrNull { it.name == json.optJsonString("quality") }
@@ -740,7 +775,10 @@ class MeloXProviderDownloadStore private constructor(context: Context) {
                         format = json.optJsonString("format"),
                         bitrate = json.optInt("bitrate").takeIf { it > 0 },
                         downloadedAt = json.optLong("downloadedAt"),
-                        lyricsFileName = json.optJsonString("lyricsFileName"),
+                        // Plain in-directory name only: remove() deletes
+                        // this file, a "../" value would escape the store.
+                        lyricsFileName = json.optJsonString("lyricsFileName")
+                            ?.takeIf { '/' !in it && '\\' !in it },
                     ),
                 )
                 } catch (_: Exception) { /* Preserve opaque row in readRawIndex; other records remain usable. */ }

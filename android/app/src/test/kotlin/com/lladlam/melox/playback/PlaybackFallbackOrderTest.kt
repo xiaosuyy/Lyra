@@ -395,6 +395,68 @@ class PlaybackFallbackOrderTest {
         assertEquals(AudioQualityTier.Standard, outcome.resolution?.actualQuality)
     }
 
+    @Test
+    fun downloadOrderReachesLxCrossPlatformAfterCrossAndThirdPartyFail() {
+        val chain = PlaybackFallbackChain(
+            crossProvider = CrossProviderPlaybackFallbackResolver(
+                enabledProvider = { true },
+                registryProvider = { MusicProviderRegistry(emptyList()) },
+            ),
+            thirdParty = ThirdPartyPlaybackResolver(
+                enabledProvider = { true },
+                membershipOnlyProvider = { false },
+                sources = listOf(ThirdPartySource { _, _ -> null }),
+                validatePlaybackUrl = false,
+            ),
+            secondary = PlaybackSecondaryResolver { _, _ ->
+                ThirdPartyTrack(
+                    "https://lx.example/cross",
+                    sourceLabel = "lx:test",
+                    probed = true,
+                )
+            },
+            preferCrossProvider = true,
+        )
+        val result = chain.resolve(
+            track(MusicSource.QQMusic), AudioQualityTier.High, membershipFailure = true,
+        )
+        assertEquals("https://lx.example/cross", result?.url)
+    }
+
+    @Test
+    fun probedLxLosslessBeatsDegradedNativeStandard() {
+        // LX results arrive probed with a measured tier; that proof must
+        // survive the race and replace a rights-degraded native stream.
+        val chain = PlaybackFallbackChain(
+            crossProvider = null,
+            thirdParty = ThirdPartyPlaybackResolver(
+                enabledProvider = { true },
+                membershipOnlyProvider = { false },
+                sources = listOf(
+                    ThirdPartySource { _, _ ->
+                        ThirdPartyTrack(
+                            "https://lx.example/lossless",
+                            sourceLabel = "lx:test",
+                            actualQuality = AudioQualityTier.Lossless,
+                            probed = true,
+                        )
+                    },
+                ),
+                validatePlaybackUrl = false,
+            ),
+        )
+        val degraded = PlaybackResolution.Playable(
+            url = "https://official.example/standard",
+            requestedQuality = AudioQualityTier.Lossless,
+            actualQuality = AudioQualityTier.Standard,
+        )
+        val outcome = chain.resolveNativeOutcome(
+            track(MusicSource.QQMusic), AudioQualityTier.Lossless, degraded,
+        )
+        assertEquals("https://lx.example/lossless", outcome.resolution?.url)
+        assertEquals(AudioQualityTier.Lossless, outcome.resolution?.actualQuality)
+    }
+
     private fun thirdParty(calls: MutableList<String>) = ThirdPartyPlaybackResolver(
         enabledProvider = { true },
         membershipOnlyProvider = { false },

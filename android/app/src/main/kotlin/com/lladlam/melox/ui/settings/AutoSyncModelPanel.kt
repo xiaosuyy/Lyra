@@ -125,7 +125,9 @@ internal fun AutoSyncModelPanel(context: Context) {
         val packs = index?.packs?.values?.toList().orEmpty()
         when {
             loading -> HintText(stringResource(R.string.autosync_models_loading))
-            error != null -> {
+            // Only a failed index fetch replaces the list; a download error
+            // must not hide installed models (delete stays available offline).
+            error != null && index == null -> {
                 MeloXInlineMessageText(
                     MeloXInlineMessage.error(
                         stringResource(R.string.autosync_model_failed, error.orEmpty()),
@@ -134,7 +136,16 @@ internal fun AutoSyncModelPanel(context: Context) {
                 )
                 PanelButton(stringResource(R.string.autosync_models_retry)) { refresh() }
             }
-            else -> packs.forEach { pack ->
+            else -> {
+                error?.let { message ->
+                    MeloXInlineMessageText(
+                        MeloXInlineMessage.error(
+                            stringResource(R.string.autosync_model_failed, message),
+                        ),
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                    )
+                }
+                packs.forEach { pack ->
                 val manifest = manifests[pack.language]
                 ModelRow(
                     pack = pack,
@@ -201,7 +212,10 @@ internal fun AutoSyncModelPanel(context: Context) {
                     onDelete = {
                         deleteLanguage = null
                         precisionLanguage = null
-                        launchDownload { repository.delete(pack.language) }
+                        launchDownload {
+                            repository.delete(pack.language)
+                            reloadInstalled()
+                        }
                     },
                     onDeleteRequest = { deleteLanguage = pack.language },
                     onCancelDelete = { deleteLanguage = null },
@@ -249,6 +263,7 @@ internal fun AutoSyncModelPanel(context: Context) {
                     onDictionaryDeleteCancel = { dictionaryDeleteConfirming = false },
                     dictionaryDeleteConfirming = dictionaryDeleteConfirming,
                 )
+                }
             }
         }
     }

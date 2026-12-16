@@ -18,6 +18,9 @@ internal object MeloXSearchHistoryStore {
     /** Observable for Compose screens that render the history row. */
     val revision: Int get() = revisionState.intValue
 
+    /** External wholesale replacement (local backup import): refresh UI. */
+    fun notifyExternalChange() { revisionState.intValue++ }
+
     fun entries(context: Context): List<String> {
         val raw = prefs(context.applicationContext).getString(KeyQueries, null) ?: return emptyList()
         val array = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()

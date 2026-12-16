@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -80,6 +81,7 @@ import com.lladlam.melox.core.music.provider.PlaylistCapability
 import com.lladlam.melox.core.music.provider.PlaylistSyncCapability
 import com.lladlam.melox.core.music.provider.loadAllAlbumTracks
 import com.lladlam.melox.core.music.provider.loadAllArtistTracks
+import com.lladlam.melox.core.music.provider.loadAllMusicPages
 import com.lladlam.melox.core.music.provider.loadAllPlaylistTracks
 import com.lladlam.melox.core.network.NeteaseCollectionDetailsClient
 import com.lladlam.melox.core.network.NeteaseMusicOperationsClient
@@ -130,6 +132,15 @@ internal fun SonifyLibraryHost(
     onOpenSettings: (() -> Unit)? = null,
     /** Real login entry for the online section (NetEase login / services page). */
     onLogin: (() -> Unit)? = null,
+    /**
+     * Forced entry page (e.g. the Downloads tab passes "Downloads"). Must
+     * win over remember-last-page/default-page: without this the Downloads
+     * tab rendered the plain library hub, identical to the Library tab.
+     */
+    forcedPageName: String? = null,
+    /** Mirrors classic: full player / modal owns Back while visible. */
+    playlistBackEnabled: Boolean = true,
+    onModalVisibilityChanged: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
     val appContext = context.applicationContext
@@ -170,7 +181,7 @@ internal fun SonifyLibraryHost(
 
     // 导航栈随音源重置：切服务后旧服务的深层页面不能残留（能力对象已换新服务，
     // 拿旧 id 查询必然报错/错位）。
-    val stack = remember(source, accountKey) {
+    val stack = remember(source, accountKey, forcedPageName) {
         // Consume 设置「资料库默认页」 in Sonify too. Remember-last-page is
         // handled by the retained host stack while the process lives; the
         // default page is the cold-entry route. Podcasts/Cloud have no
@@ -185,9 +196,10 @@ internal fun SonifyLibraryHost(
             "Albums", "CollectedAlbums" -> SonifyLibraryRoute.CollectedAlbums
             else -> null
         }
-        // Remember-last-page wins over the default page (same interplay as
+        // A forced entry (Downloads tab) wins over both; otherwise
+        // remember-last-page wins over the default page (same interplay as
         // the classic appearance); default applies on first entry.
-        val initial = if (
+        val initial = routeFor(forcedPageName.orEmpty()) ?: if (
             com.lladlam.melox.ui.settings.MeloXSettingsRuntime.rememberLibraryPage
         ) {
             routeFor(
@@ -201,10 +213,18 @@ internal fun SonifyLibraryHost(
                 com.lladlam.melox.ui.settings.MeloXSettingsRuntime.defaultLibraryPage,
             )
         }
-        mutableStateListOf<SonifyLibraryRoute>(
-            SonifyLibraryRoute.Hub,
-            *listOfNotNull(initial).toTypedArray(),
-        )
+        // Forced entry (Downloads tab / detail tool page) must not park the
+        // library hub underneath: Back there should leave the tab/detail
+        // page, not reveal a second library hub inside the Downloads tab.
+        // Default/remembered entry keeps Hub underneath as its back target.
+        if (forcedPageName != null && initial != null) {
+            mutableStateListOf(initial)
+        } else {
+            mutableStateListOf<SonifyLibraryRoute>(
+                SonifyLibraryRoute.Hub,
+                *listOfNotNull(initial).toTypedArray(),
+            )
+        }
     }
     var navForward by remember(source, accountKey) { mutableStateOf(true) }
     var lastPushAtMs by remember(source, accountKey) { mutableStateOf(0L) }
@@ -223,13 +243,19 @@ internal fun SonifyLibraryHost(
     /** 按页面自身所属音源取 provider，而不是当前选中的服务。 */
     fun providerFor(sourceId: com.lladlam.melox.core.music.model.SourceId) =
         runCatching { MeloXMusicProviders.create(appContext)[sourceId] }.getOrNull()
+    val backDispatcher = androidx.activity.compose.LocalOnBackPressedDispatcherOwner.current
+        ?.onBackPressedDispatcher
     fun pop() {
         if (stack.size > 1) {
             navForward = false
             stack.removeAt(stack.lastIndex)
+        } else {
+            // Root of a forced entry: the on-screen back arrow must do what
+            // system Back does (leave tab / close detail page), not no-op.
+            backDispatcher?.onBackPressed()
         }
     }
-    BackHandler(enabled = stack.size > 1) { pop() }
+    BackHandler(enabled = playlistBackEnabled && stack.size > 1) { pop() }
 
     var selectedSong by remember(source, accountKey) { mutableStateOf<SearchSong?>(null) }
     var selectedQueue by remember(source, accountKey) { mutableStateOf<List<SearchSong>>(emptyList()) }
@@ -270,6 +296,16 @@ internal fun SonifyLibraryHost(
     var neteaseArtistsLoading by remember(source, accountKey) { mutableStateOf(false) }
     var neteaseArtistsError by remember(source, accountKey) { mutableStateOf<String?>(null) }
 
+    // Report host-owned modals like classic does, so the shell can raise
+    // the library above the dock/miniplayer while a sheet/dialog is open.
+    // Detail screens report their own modals via the same callback.
+    val hostModalVisible = selectedSong != null || showCreatePlaylistDialog ||
+        renamingTarget != null || deletingTarget != null || showImportDialog
+    DisposableEffect(hostModalVisible) {
+        onModalVisibilityChanged(hostModalVisible)
+        onDispose { if (hostModalVisible) onModalVisibilityChanged(false) }
+    }
+
     val current = stack.last()
     LaunchedEffect(current) {
         val name = when (current) {
@@ -282,7 +318,9 @@ internal fun SonifyLibraryHost(
             SonifyLibraryRoute.CollectedAlbums -> "CollectedAlbums"
             else -> null
         }
-        if (name != null) {
+        // A forced entry (Downloads tab) must not become the library's
+        // remembered page, or the Library tab would reopen on Downloads.
+        if (name != null && forcedPageName == null) {
             com.lladlam.melox.ui.settings.MeloXSettingsPreferences
                 .setString(appContext, "library_last_page_sonify", name)
         }
@@ -347,8 +385,14 @@ internal fun SonifyLibraryHost(
     var favoriteSummary by remember { mutableStateOf<com.lladlam.melox.core.music.model.MusicPlaylistSummary?>(null) }
     LaunchedEffect(MeloXUnifiedFavorites.revision) {
         val pair = withContext(Dispatchers.IO) {
-            MeloXUnifiedFavorites.tracksNewestFirst(appContext).map(MeloXLegacyUiBridge::track) to
-                MeloXUnifiedFavorites.playlistSummary(appContext)
+            // 与经典外观一致：统一收藏关闭时「我喜欢」不展示其曲目。
+            if (MeloXUnifiedFavorites.enabled(appContext)) {
+                MeloXUnifiedFavorites.tracksNewestFirst(appContext)
+                    .map(MeloXLegacyUiBridge::track) to
+                    MeloXUnifiedFavorites.playlistSummary(appContext)
+            } else {
+                emptyList<SearchSong>() to null
+            }
         }
         unifiedFavoriteTracks = pair.first
         favoriteSummary = pair.second
@@ -423,9 +467,10 @@ internal fun SonifyLibraryHost(
         localSongsError = null
         runCatching {
             withContext(Dispatchers.IO) {
-                val songs = localProvider.aggregationTracks(page = 1, pageSize = 1000)
-                    .items
-                    .map(MeloXLegacyUiBridge::track)
+                // 全量分页：只取第一页会让本地歌曲静默截断在 1000 首。
+                val songs = loadAllMusicPages(key = { it.id }) { page ->
+                    localProvider.aggregationTracks(page = page, pageSize = 1000)
+                }.map(MeloXLegacyUiBridge::track)
                 val playlists = localMusicRepository.playlists().map { playlist ->
                     val tracks = localProvider.resolvedPlaylistTracks(playlist)
                     val songs = tracks.map(MeloXLegacyUiBridge::track)
@@ -838,10 +883,16 @@ internal fun SonifyLibraryHost(
                         push(SonifyLibraryRoute.RecentSongs)
                     },
                 )
-                if (activeDownloadCount > 0) add(
+                val completedDownloadCount = downloadStore.downloads.size +
+                    providerDownloadStore.downloads.size
+                if (activeDownloadCount > 0 || completedDownloadCount > 0) add(
                     SonifyLibraryEntry(
                         label = "下载",
-                        subtitle = "$activeDownloadCount 首下载任务",
+                        subtitle = if (activeDownloadCount > 0) {
+                            "$activeDownloadCount 首下载任务"
+                        } else {
+                            "$completedDownloadCount 首已下载"
+                        },
                         icon = MeloXSymbol.Download,
                     ) {
                         push(SonifyLibraryRoute.DownloadProgress)
@@ -1075,6 +1126,7 @@ internal fun SonifyLibraryHost(
                 target.neteaseAlbumId != null -> MeloXUnifiedAlbumDetailScreen(
                     albumId = target.neteaseAlbumId,
                     onBack = { pop() },
+                    onModalVisibilityChanged = onModalVisibilityChanged,
                 )
                 else -> {
                     val songs = loadedProviderSongs.orEmpty()
@@ -1089,6 +1141,7 @@ internal fun SonifyLibraryHost(
                         songs = songs,
                         onBack = { pop() },
                         source = target.providerAlbum?.id?.sourceId?.builtIn,
+                        onModalVisibilityChanged = onModalVisibilityChanged,
                     )
                 }
             }
@@ -1157,9 +1210,15 @@ internal fun SonifyLibraryHost(
                                     entry.resourceId == target.syncResourceId &&
                                         entry.sourceValue.equals(target.syncSource.orEmpty(), ignoreCase = true)
                                 target.neteaseArtistId != null ->
-                                    entry.resourceId == target.neteaseArtistId.toString()
+                                    entry.resourceId == target.neteaseArtistId.toString() ||
+                                        // 本页关注只写 manual 条目（store 无带 id 的 add）：
+                                        // 不认 manual 同名条目，关注后重进永远显示未关注。
+                                        (entry.resourceId.isBlank() &&
+                                            entry.name.equals(target.name, ignoreCase = true))
                                 target.providerArtist != null ->
-                                    entry.resourceId == target.providerArtist.id.value
+                                    entry.resourceId == target.providerArtist.id.value ||
+                                        (entry.resourceId.isBlank() &&
+                                            entry.name.equals(target.name, ignoreCase = true))
                                 else -> entry.resourceId.isBlank() &&
                                     entry.name.equals(target.name, ignoreCase = true)
                             }
@@ -1184,9 +1243,13 @@ internal fun SonifyLibraryHost(
                                         candidate.resourceId == target.syncResourceId &&
                                             candidate.sourceValue.equals(target.syncSource.orEmpty(), ignoreCase = true)
                                     target.neteaseArtistId != null ->
-                                        candidate.resourceId == target.neteaseArtistId.toString()
+                                        candidate.resourceId == target.neteaseArtistId.toString() ||
+                                            (candidate.resourceId.isBlank() &&
+                                                candidate.name.equals(target.name, ignoreCase = true))
                                     target.providerArtist != null ->
-                                        candidate.resourceId == target.providerArtist.id.value
+                                        candidate.resourceId == target.providerArtist.id.value ||
+                                            (candidate.resourceId.isBlank() &&
+                                                candidate.name.equals(target.name, ignoreCase = true))
                                     else -> candidate.resourceId.isBlank() &&
                                         candidate.name.equals(target.name, ignoreCase = true)
                                 }
@@ -1280,6 +1343,7 @@ internal fun SonifyLibraryHost(
                     source = target.summary.providerPlaylist?.id?.sourceId?.builtIn,
                     domainLabel = target.resolvedDomainLabel,
                     isNeteasePlaylist = target.isNeteaseOnlinePlaylist,
+                    onModalVisibilityChanged = onModalVisibilityChanged,
                     onRemoveFromPlaylist = if (
                         target.localPlaylistKey != null || target.cloudPlaylistId != null
                     ) {
@@ -1359,6 +1423,7 @@ internal fun SonifyLibraryHost(
                 MeloXUnifiedPlaylistDetailScreen(
                     playlist = target.summary,
                     onBack = { pop() },
+                    onModalVisibilityChanged = onModalVisibilityChanged,
                     domainLabel = target.resolvedDomainLabel,
                     isNeteasePlaylist = target.isNeteaseOnlinePlaylist,
                 )
@@ -1601,7 +1666,9 @@ internal fun SonifyLibraryHost(
                     style = MeloXGlassButtonStyle.Plain,
                 ) {
                     Text(
-                        if (importSelected.size == importCandidates.size) "取消全选" else "全选",
+                        if (importCandidates.isNotEmpty() &&
+                            importSelected.size == importCandidates.size
+                        ) "取消全选" else "全选",
                         fontSize = 14.sp,
                     )
                 }
@@ -1681,7 +1748,7 @@ internal fun SonifyLibraryHost(
                         }
                     },
                     modifier = Modifier.weight(1f),
-                    enabled = !importLoading,
+                    enabled = !importLoading && importSelected.isNotEmpty(),
                     style = MeloXGlassButtonStyle.BorderedProminent,
                     contentPadding = PaddingValues(vertical = 11.dp),
                 ) { Text(if (importLoading) "导入中…" else "导入") }

@@ -168,7 +168,16 @@ internal object SsrfGuard {
         val host = runCatching { URI(url.trim()).host }.getOrNull() ?: return false
         if (literalAddress(host) != null) return true
         val addresses = runCatching { InetAddress.getAllByName(host).toList() }.getOrNull()
-        return !addresses.isNullOrEmpty() && addresses.all { isAllowedAddress(it, policy) }
+        // PublicOnly DNS answers use the same policy as the guarded DNS
+        // clients (publicDns / RestrictedHttpClient), including the
+        // fake-IP 198.18/15 allowance: this pre-check rejecting what the
+        // fetch client would accept discarded CHKSZ/LX-artwork URLs for
+        // every fake-IP proxy user. Literal 198.18/15 hosts stay blocked
+        // by isAllowedLiteralUrl above.
+        return !addresses.isNullOrEmpty() && addresses.all {
+            if (policy == Policy.PublicOnly) isAllowedDnsAnswer(it)
+            else isAllowedAddress(it, policy)
+        }
     }
 
     /**
@@ -179,10 +188,29 @@ internal object SsrfGuard {
     val publicDns: Dns = Dns { hostname ->
         if (isLocalhostName(hostname)) throw UnknownHostException("blocked host")
         val addresses = Dns.SYSTEM.lookup(hostname)
-        if (addresses.isEmpty() || addresses.any { !PluginHttpBroker.isPublicAddress(it) }) {
+        if (addresses.isEmpty() || addresses.any { !isAllowedDnsAnswer(it) }) {
             throw UnknownHostException("blocked host")
         }
         addresses
+    }
+
+    /**
+     * DNS-answer policy for [publicDns]: public addresses, plus the
+     * 198.18.0.0/15 benchmarking range. That range is not routable to any
+     * LAN/loopback service; on device it only ever appears as a fake-IP
+     * answer from a local TUN proxy (Clash/Surge-style), which maps it
+     * back to the public hostname at connect time. Rejecting it made
+     * every third-party/LX/plugin stream fail for fake-IP users while
+     * built-in sources (unguarded DNS) worked. Literal 198.18/15 URLs
+     * stay blocked by [isAllowedLiteralHost] — only resolver answers
+     * for a hostname get this allowance.
+     */
+    fun isAllowedDnsAnswer(address: InetAddress): Boolean {
+        if (PluginHttpBroker.isPublicAddress(address)) return true
+        val bytes = address.address
+        return bytes.size == 4 &&
+            (bytes[0].toInt() and 255) == 198 &&
+            (bytes[1].toInt() and 255) in 18..19
     }
 
     /**

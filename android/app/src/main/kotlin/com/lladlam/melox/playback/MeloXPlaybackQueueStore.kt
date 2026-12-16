@@ -137,7 +137,14 @@ internal object MeloXPlaybackQueueStore {
      * pending full-queue write on the same background executor so the two
      * can never land out of order.
      */
-    fun savePosition(context: Context, index: Int, positionMs: Long) {
+    fun savePosition(
+        context: Context,
+        index: Int,
+        positionMs: Long,
+        entryId: String? = null,
+        mediaId: String? = null,
+        occurrence: Int = 0,
+    ) {
         if (!saveQueueEnabled(context)) {
             clear(context)
             return
@@ -170,10 +177,18 @@ internal object MeloXPlaybackQueueStore {
                     (pendingWrites[mainSlot.prefix]?.generation ?: 0L) > generation
             }
             if (superseded) return@execute
+            // Anchors must move with index/position: readSlot prefers the
+            // entry-id anchor over the numeric index, so writing only
+            // index/position left a stale anchor that restored the
+            // *previous* track at the new track's position whenever the
+            // process died before the next full-queue write landed.
             appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                 .edit()
                 .putInt(mainSlot.index, index.coerceAtLeast(0))
                 .putLong(mainSlot.position, positionMs.coerceAtLeast(0L))
+                .putString(mainSlot.currentEntryId, entryId)
+                .putString(mainSlot.currentId, mediaId)
+                .putInt(mainSlot.currentOccurrence, occurrence.coerceAtLeast(0))
                 .apply()
         }
     }
@@ -260,7 +275,13 @@ internal object MeloXPlaybackQueueStore {
         ) return
         val (window, windowIndex) = windowed(write.items, write.index)
         val array = JSONArray()
-        window.forEach { item -> array.put(itemToJson(item)) }
+        // One unserialisable item must not kill the whole archive write
+        // (the exception died inside the executor Future nobody checks,
+        // so the queue silently stopped persisting at all).
+        window.forEach { item ->
+            runCatching { itemToJson(item) }.getOrNull()?.let(array::put)
+        }
+        if (array.length() == 0) return
         val current = window[windowIndex]
         val editor = write.context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putString(write.slot.queue, array.toString())
@@ -337,8 +358,13 @@ internal object MeloXPlaybackQueueStore {
                 is Long -> json.put(key, JSONObject().put("t", "l").put("v", value))
                 is Int -> json.put(key, JSONObject().put("t", "i").put("v", value))
                 is Boolean -> json.put(key, JSONObject().put("t", "b").put("v", value))
-                is Float -> json.put(key, JSONObject().put("t", "f").put("v", value.toDouble()))
-                is Double -> json.put(key, JSONObject().put("t", "d").put("v", value))
+                // JSONObject.put throws on NaN/Infinity.
+                is Float -> if (value.isFinite()) {
+                    json.put(key, JSONObject().put("t", "f").put("v", value.toDouble()))
+                }
+                is Double -> if (value.isFinite()) {
+                    json.put(key, JSONObject().put("t", "d").put("v", value))
+                }
                 // Byte arrays / parcelables (e.g. artwork data) are not persisted.
                 else -> Unit
             }
@@ -388,8 +414,16 @@ internal object MeloXPlaybackQueueStore {
 
     private fun readSlot(context: Context, slot: Slot): MeloXPersistedQueue? {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        val raw = prefs.getString(slot.queue, null) ?: return null
-        val array = runCatching { JSONArray(raw) }.getOrNull() ?: return null
+        // Type-safe: an archive written by an older build under a
+        // different value type makes getString/getInt/getLong throw
+        // ClassCastException, which must degrade to "no restore", never
+        // a cold-start crash loop.
+        val raw = runCatching { prefs.getString(slot.queue, null) }.getOrNull()
+            ?: return null
+        val array = runCatching { JSONArray(raw) }.getOrNull() ?: run {
+            quarantineCorruptArchive(prefs, slot, raw)
+            return null
+        }
         val seenEntryIds = mutableSetOf<String>()
         val items = buildList {
             for (index in 0 until array.length()) {
@@ -477,13 +511,24 @@ internal object MeloXPlaybackQueueStore {
                 )
             }
         }
-        return items.takeIf { it.isNotEmpty() }?.let {
+        if (items.isEmpty()) {
+            // Parsed but no usable item (e.g. an older schema whose id
+            // field this build cannot read): quarantine instead of
+            // silently re-parsing — and eventually overwriting — it on
+            // every cold start.
+            quarantineCorruptArchive(prefs, slot, raw)
+            return null
+        }
+        return items.let {
             // Anchor the current index by entry id (exact occurrence),
             // then by mediaId + occurrence number, then the numeric index.
-            val numericIndex = prefs.getInt(slot.index, 0).coerceIn(it.indices)
-            val currentEntryId = prefs.getString(slot.currentEntryId, null)
-            val currentId = prefs.getString(slot.currentId, null)
-            val occurrence = prefs.getInt(slot.currentOccurrence, 0).coerceAtLeast(0)
+            val numericIndex = runCatching { prefs.getInt(slot.index, 0) }
+                .getOrDefault(0).coerceIn(it.indices)
+            val currentEntryId = runCatching { prefs.getString(slot.currentEntryId, null) }
+                .getOrNull()
+            val currentId = runCatching { prefs.getString(slot.currentId, null) }.getOrNull()
+            val occurrence = runCatching { prefs.getInt(slot.currentOccurrence, 0) }
+                .getOrDefault(0).coerceAtLeast(0)
             val index = currentEntryId
                 ?.let { entryId ->
                     it.indexOfFirst { item ->
@@ -502,12 +547,32 @@ internal object MeloXPlaybackQueueStore {
             MeloXPersistedQueue(
                 items = it,
                 index = index,
-                positionMs = prefs.getLong(slot.position, 0L).coerceAtLeast(0L),
+                positionMs = runCatching { prefs.getLong(slot.position, 0L) }
+                    .getOrDefault(0L).coerceAtLeast(0L),
                 heartMode = currentExtras?.getBoolean(PlaybackCommands.HEART_MODE_KEY, false) ?: false,
                 playlistId = currentExtras?.getLong(PlaybackCommands.PLAYLIST_ID_KEY, -1L)
                     ?.takeIf { id -> id > 0L },
                 currentEntryId = currentExtras?.getString(PlaybackCommands.QUEUE_ENTRY_ID_KEY),
             )
+        }
+    }
+
+    /**
+     * Preserves an unreadable archive under a backup key (once) and
+     * clears the live slot, so an upgrade-path schema mismatch is
+     * diagnosable instead of a silent wipe on the next save.
+     */
+    private fun quarantineCorruptArchive(
+        prefs: android.content.SharedPreferences,
+        slot: Slot,
+        raw: String,
+    ) {
+        runCatching {
+            val backupKey = "${slot.queue}_corrupt_backup"
+            val editor = prefs.edit()
+            if (!prefs.contains(backupKey)) editor.putString(backupKey, raw)
+            slot.allKeys.forEach(editor::remove)
+            editor.apply()
         }
     }
 
@@ -620,7 +685,8 @@ internal object MeloXPlaybackQueueStore {
             }
         }
         val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        val rawModes = prefs.getString(togetherSlot.modes, null) ?: return null
+        val rawModes = runCatching { prefs.getString(togetherSlot.modes, null) }
+            .getOrNull() ?: return null
         val json = runCatching { JSONObject(rawModes) }.getOrNull() ?: return null
         val modes = MeloXPlaybackModeSnapshot(
             shuffle = json.optBoolean("shuffle", false),
@@ -629,7 +695,14 @@ internal object MeloXPlaybackQueueStore {
             heartMode = json.optBoolean("heartMode", false),
             heartModeActive = json.optBoolean("heartModeActive", false),
             smartQueue = json.optBoolean("smartQueue", false),
-            repeatMode = json.optInt("repeatMode", androidx.media3.common.Player.REPEAT_MODE_OFF),
+            // Validate: assigning an out-of-range repeat mode to
+            // ExoPlayer throws, and this value comes from disk.
+            repeatMode = json.optInt("repeatMode", androidx.media3.common.Player.REPEAT_MODE_OFF)
+                .takeIf {
+                    it == androidx.media3.common.Player.REPEAT_MODE_OFF ||
+                        it == androidx.media3.common.Player.REPEAT_MODE_ONE ||
+                        it == androidx.media3.common.Player.REPEAT_MODE_ALL
+                } ?: androidx.media3.common.Player.REPEAT_MODE_OFF,
         )
         return MeloXTogetherSnapshot(
             queue = readSlot(context.applicationContext, togetherSlot),

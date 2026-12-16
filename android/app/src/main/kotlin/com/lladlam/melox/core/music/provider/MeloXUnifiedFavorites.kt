@@ -98,7 +98,8 @@ object MeloXUnifiedFavorites {
         // resurrected unified favorites the user had turned off.
         val preferences = prefs(context)
         return if (preferences.contains(KeyEnabled)) {
-            preferences.getBoolean(KeyEnabled, true)
+            // Defensive: wrong-typed value must not CCE on every read.
+            preferences.all[KeyEnabled] as? Boolean ?: true
         } else {
             true
         }
@@ -109,7 +110,7 @@ object MeloXUnifiedFavorites {
         // Tracks alone do not prove initialization: a partial migration
         // keeps the sources that loaded, and must stay retryable instead of
         // looking finished just because some favorites exist.
-        return preferences.getBoolean(KeyInitialized, false) ||
+        return (preferences.all[KeyInitialized] as? Boolean ?: false) ||
             preferences.contains(KeyEnabled)
     }
 
@@ -121,7 +122,7 @@ object MeloXUnifiedFavorites {
         val initialized = when {
             migrationPendingSources(context).isNotEmpty() -> false
             enabled -> true
-            else -> preferences.getBoolean(KeyInitialized, false)
+            else -> preferences.all[KeyInitialized] as? Boolean ?: false
         }
         preferences.edit()
             .putBoolean(KeyEnabled, enabled)
@@ -309,7 +310,7 @@ object MeloXUnifiedFavorites {
     }
 
     fun currentNeteaseAccount(context: Context): Long =
-        prefs(context).getLong(KeyCurrentNeteaseAccount, 0L)
+        (prefs(context).all[KeyCurrentNeteaseAccount] as? Number)?.toLong() ?: 0L
 
     /** Account a favorite was recorded under, if known. */
     fun sourceAccountOf(context: Context, track: MusicTrack): Long? {

@@ -135,6 +135,7 @@ internal class MeloXLanClient(
         if (!send(hello)) return MeloXLanConnectResult.Failed
         var response = readJson() ?: return MeloXLanConnectResult.Failed
         var triedProof = false
+        var triedLegacy = false
         while (true) {
             lastAuthFailureReason = response.optString("reason").takeIf { it.isNotBlank() }
                 ?: response.optString("legacyHint").takeIf { it.isNotBlank() }
@@ -163,7 +164,11 @@ internal class MeloXLanClient(
                             lastError = "legacy_required"
                             return MeloXLanConnectResult.Failed
                         }
+                        if (triedLegacy) return MeloXLanConnectResult.PinRequired
+                        triedLegacy = true
                         // LEGACY FALLBACK (opt-in only, marked): raw PIN.
+                        // One attempt only: a peer that keeps answering
+                        // auth_required must not loop raw-PIN hellos.
                         Log.w(TAG, "LAN peer requires legacy raw-PIN auth; sending PIN (opt-in)")
                         val legacyHello = JSONObject(hello.toString()).put("pin", pin)
                         if (!send(legacyHello)) return MeloXLanConnectResult.Failed

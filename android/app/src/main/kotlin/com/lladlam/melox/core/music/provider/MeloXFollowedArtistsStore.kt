@@ -45,6 +45,9 @@ object MeloXFollowedArtistsStore {
             }
     }
 
+    /** External wholesale replacement (local backup import): refresh UI. */
+    fun notifyExternalChange() { revisionState.intValue++ }
+
     fun entries(context: Context): List<Entry> = synchronized(writeLock) { read(context) }
 
     /** 手动添加一位艺人（按名字）。已存在时返回 false；重加会清掉对应墓碑。 */

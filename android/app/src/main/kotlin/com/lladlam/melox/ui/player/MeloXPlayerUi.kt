@@ -104,6 +104,7 @@ import com.lladlam.melox.ui.settings.MeloXVolumeControlMode
 import com.lladlam.melox.ui.animation.meloXContentEnter
 import com.lladlam.melox.ui.animation.meloXContentExit
 import com.lladlam.melox.ui.glass.MeloXSymbol
+import com.lladlam.melox.ui.glass.artworkModelHost
 import com.lladlam.melox.ui.glass.MeloXSymbolIcon
 import com.lladlam.melox.ui.glass.MeloXSymbolVariant
 import kotlinx.coroutines.delay
@@ -1929,6 +1930,15 @@ internal fun Artwork(
                 contentDescription = stringResource(R.string.player_artwork),
                 modifier = Modifier.fillMaxSize(),
                 contentScale = ContentScale.Crop,
+                // Host-only failure log; bare AsyncImage otherwise fails
+                // as a silent transparent hole (see MeloXAsyncImage).
+                onError = { state ->
+                    android.util.Log.w(
+                        "MeloXArtwork",
+                        "detail load failed host=${artworkModelHost(model)} " +
+                            "error=${state.result.throwable}",
+                    )
+                },
             )
         } else {
             MeloXSymbolIcon(

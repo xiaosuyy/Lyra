@@ -374,9 +374,14 @@ internal class MeloXMediaPrefetcher(
         }
         if (isStale(batchGeneration, prefetch)) return PrefetchResult.Cancelled to 0L
 
-        val spec = dataSpec(mediaItem)
-        val key = spec.key ?: runCatching { cacheKeyFactory(spec) }
-            .getOrElse { spec.uri.toString() }
+        val unkeyedSpec = dataSpec(mediaItem)
+        val key = unkeyedSpec.key ?: runCatching { cacheKeyFactory(unkeyedSpec) }
+            .getOrElse { unkeyedSpec.uri.toString() }
+        // Pin the key on the spec itself: CacheWriter writes through
+        // CacheDataSource, whose own key factory otherwise recomputes a
+        // (possibly different, source-identity-less) key, so the bytes
+        // landed under a key neither playback nor remove() ever used.
+        val spec = unkeyedSpec.buildUpon().setKey(key).build()
         var bytesCached = 0L
         var capReached = false
         // Byte cap is enforced by cancelling from the progress listener, NOT

@@ -200,20 +200,20 @@ class LxUserPlaybackResolver(
         val title = track.title
         val artist = track.artistText
         if (title.isBlank() || track.artists.none { it.name.isNotBlank() }) return null
-        val origin = lxSourceCode(track.id.source) ?: return null
+        // Origin may have no LX code (Bilibili/Qishui/Apple/Jellyfin/…):
+        // the fast stage then has nothing to ask, but the cross-platform
+        // stage can still strict-match the track on an LX platform.
+        // Returning null here made LX structurally unavailable for every
+        // non-wy/tx/kg/kw track, even in the slow segment.
+        val origin = lxSourceCode(track.id.source)
+        if (!crossSources && origin == null) return null
         val supported = supportedLxSourceCodes()
         if (supported.isEmpty()) return null
         // The track's own platform is always first; all remaining LX platforms
         // are attempted with a strict cross-source lookup so every call gets a
         // real platform ID instead of a NetEase numeric id reused as `songmid`.
-        val orderedSources = if (crossSources) {
-            buildList {
-                add(origin)
-                addAll(LX_ALL_SOURCES.filter { it != origin })
-            }
-        } else {
-            listOf(origin)
-        }.filter { it in supported }
+        val orderedSources = lxOrderedSourceCodes(origin, crossSources)
+            .filter { it in supported }
         Log.d(
             TAG,
             "LX resolve start provider=${track.id.source.storageValue} id=${track.id.value.take(8)} " +
@@ -227,7 +227,7 @@ class LxUserPlaybackResolver(
             // Deadline: stop starting new platform attempts once the
             // caller's whole-chain budget is spent.
             if (System.currentTimeMillis() >= deadlineMs) break
-            val candidate = trackForLxSource(track, code) ?: continue
+            val candidate = trackForLxSource(track, code, deadlineMs) ?: continue
             resolveSourceCandidates(
                 candidate, quality, listOf(code), crossSources, quotas, deadlineMs,
             )?.let { return it }
@@ -251,7 +251,7 @@ class LxUserPlaybackResolver(
      * provider's own resource ID; we never pass a title match's numeric id from
      * another platform to an LX script.
      */
-    private fun trackForLxSource(track: MusicTrack, code: String): MusicTrack? {
+    private fun trackForLxSource(track: MusicTrack, code: String, deadlineMs: Long): MusicTrack? {
         if (code == lxSourceCode(track.id.source)) return track
         // MeloX has no Migu provider, so there is no trustworthy Migu id to look up.
         if (code == "mg") return null
@@ -262,7 +262,7 @@ class LxUserPlaybackResolver(
             "kw" -> MusicSource.Kuwo
             else -> return null
         }
-        val matched = searchMatchedProviderTrack(providerSource, track) ?: return null
+        val matched = searchMatchedProviderTrack(providerSource, track, deadlineMs) ?: return null
         // Reject a provider result that somehow escaped its own catalog identity.
         if (matched.id.source != providerSource) {
             Log.w(TAG, "LX cross-source match rejected code=$code idSource=${matched.id.source.storageValue}")
@@ -328,7 +328,11 @@ class LxUserPlaybackResolver(
             }
             null
         } finally {
-            executor.shutdownNow()
+            // No interrupt: an abandoned script thread interrupted inside
+            // the runtime closes the whole LX session. Script attempts
+            // stop at deadlineMs between candidates and the action itself
+            // is timeout-bounded; late results are discarded.
+            executor.shutdown()
         }
     }
 
@@ -466,7 +470,11 @@ class LxUserPlaybackResolver(
         )
     }
 
-    private fun searchMatchedProviderTrack(source: MusicSource, target: MusicTrack): MusicTrack? {
+    private fun searchMatchedProviderTrack(
+        source: MusicSource,
+        target: MusicTrack,
+        deadlineMs: Long,
+    ): MusicTrack? {
         val provider = runCatching { MeloXMusicProviders.create(appContext)[source] }.getOrNull() ?: return null
         val search = provider as? SearchCapability ?: return null
         val queries = listOf(
@@ -474,9 +482,14 @@ class LxUserPlaybackResolver(
             target.title.trim(),
         ).filter(String::isNotBlank).distinct()
         for (query in queries) {
+            // Search shares the caller's chain deadline: two 8s searches
+            // per platform used to run long after the chain gave up,
+            // burning provider quota in the background.
+            val remainingMs = deadlineMs - System.currentTimeMillis()
+            if (remainingMs <= 0L) return null
             val results = runCatching {
                 runBlocking(Dispatchers.IO) {
-                    withTimeoutOrNull(8_000L) {
+                    withTimeoutOrNull(minOf(8_000L, remainingMs)) {
                         search.searchSongs(query, page = 1, pageSize = 20).items
                     }
                 }
@@ -504,9 +517,25 @@ class LxUserPlaybackResolver(
         const val TAG = "MeloXThirdParty"
         val sharedInFlight =
             ConcurrentHashMap<String, java.util.concurrent.CompletableFuture<LxUserPlaybackResult?>>()
-        val LX_ALL_SOURCES = listOf("kw", "kg", "tx", "wy", "mg")
+        val LX_ALL_SOURCES = lxOrderedSourceCodes(origin = null, crossSources = true)
     }
 }
+
+/**
+ * LX platform order for one resolve: origin first (fast stage is
+ * origin-only), then every other platform for the cross stage. A track
+ * whose origin has no LX code (Bilibili/Qishui/…) gets all platforms in
+ * the cross stage and none in the fast stage.
+ */
+internal fun lxOrderedSourceCodes(origin: String?, crossSources: Boolean): List<String> =
+    if (!crossSources) {
+        listOfNotNull(origin)
+    } else {
+        buildList {
+            origin?.let(::add)
+            addAll(listOf("kw", "kg", "tx", "wy", "mg").filter { it != origin })
+        }
+    }
 
 /** Every LX quality at or below [requested], highest first. */
 internal fun lxQualityFallbacks(requested: String): List<String> {

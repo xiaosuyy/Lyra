@@ -103,11 +103,38 @@ internal object MeloXDownloadLibraryExport {
         }
 
         try {
-            resolver.openOutputStream(uri, "wt")?.use { output ->
-                source.inputStream().buffered().use { input -> input.copyTo(output) }
-            } ?: return false
+            val output = resolver.openOutputStream(uri, "wt")
+            if (output == null) {
+                // Do not leave a fresh IS_PENDING=1 row behind, and do not
+                // delete a pre-existing good copy on a failed rewrite.
+                if (existing == null) {
+                    resolver.delete(uri, null, null)
+                } else {
+                    resolver.update(
+                        uri,
+                        ContentValues().apply { put(MediaStore.Audio.Media.IS_PENDING, 0) },
+                        null, null,
+                    )
+                }
+                return false
+            }
+            output.use { stream ->
+                source.inputStream().buffered().use { input -> input.copyTo(stream) }
+            }
         } catch (error: Throwable) {
-            resolver.delete(uri, null, null)
+            if (existing == null) {
+                resolver.delete(uri, null, null)
+            } else {
+                // Rewrite failed midway: un-pend so the row is not stuck
+                // invisible; the private download remains the good copy.
+                runCatching {
+                    resolver.update(
+                        uri,
+                        ContentValues().apply { put(MediaStore.Audio.Media.IS_PENDING, 0) },
+                        null, null,
+                    )
+                }
+            }
             throw error
         }
 
@@ -222,7 +249,10 @@ internal object MeloXDownloadLibraryExport {
             recognizedArtworkUrl = previous?.recognizedArtworkUrl,
             cachedLyrics = previous?.cachedLyrics,
         )
-        repository.replaceTracks(listOf(record) + existing.filterNot { it.fileKey == key })
+        // mergeTracks re-reads under the repository lock; replaceTracks
+        // with the stale `existing` snapshot above would drop tracks a
+        // concurrent scan/import added between the two calls.
+        repository.mergeTracks(listOf(record))
         revisionState.intValue++
     }
 

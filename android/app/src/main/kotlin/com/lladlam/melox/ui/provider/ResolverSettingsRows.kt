@@ -123,8 +123,10 @@ private fun ResolverSettingsDialog(kind: ResolverKind, visible: Boolean, onDismi
     MeloXGlassDialog(visible = visible, onDismiss = onDismiss, busy = busy) {
         MeloXGlassDialogScaffold(
             title = kind.label,
-            cancelText = stringResource(R.string.provider_clear),
-            onCancel = { ResolverSettingsStore.clear(context, kind); onSaved() },
+            // Cancel discards edits only; wiping the saved endpoint/credential
+            // is the explicit destructive button below, not the cancel slot.
+            cancelText = stringResource(R.string.action_cancel),
+            onCancel = onDismiss,
             confirmText = stringResource(R.string.provider_save),
             onConfirm = { save() },
             busy = busy,
@@ -202,6 +204,12 @@ private fun ResolverSettingsDialog(kind: ResolverKind, visible: Boolean, onDismi
                 enabled = !busy, modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
                 style = MeloXGlassButtonStyle.Plain,
             ) { Text(stringResource(if (busy) R.string.provider_resolver_testing else R.string.provider_resolver_test)) }
+            MeloXGlassButton(
+                onClick = { ResolverSettingsStore.clear(context, kind); onSaved() },
+                enabled = !busy,
+                modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+                style = MeloXGlassButtonStyle.Destructive,
+            ) { Text(stringResource(R.string.provider_clear)) }
             status?.let { Text(it, Modifier.padding(top = 8.dp), color = MaterialTheme.colorScheme.primary) }
             responseDetails?.let { details ->
                 Text(stringResource(R.string.provider_resolver_response_title), Modifier.padding(top = 8.dp))

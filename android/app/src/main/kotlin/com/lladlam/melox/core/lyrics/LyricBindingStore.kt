@@ -54,7 +54,7 @@ object LyricBindingStore {
      * instead of leaving the wrong lyrics on screen until process death.
      */
     fun generation(context: Context): Long =
-        preferences(context).getLong(KeyGeneration, 0L)
+        (preferences(context).all[KeyGeneration] as? Number)?.toLong() ?: 0L
 
     fun write(context: Context, playbackId: MusicResourceId, binding: LyricBinding) {
         // Absolute expiry: re-writing the SAME binding (every automatic

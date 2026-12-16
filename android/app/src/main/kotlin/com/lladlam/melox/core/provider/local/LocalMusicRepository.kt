@@ -423,13 +423,13 @@ class LocalMusicRepository(context: Context) {
     data class ScanGuidance(val failedAtMs: Long, val message: String)
 
     fun scanGuidance(): ScanGuidance? = synchronized(SharedLock) {
-        val at = preferences.getLong("scan_failed_at", 0L)
+        val at = (preferences.all["scan_failed_at"] as? Number)?.toLong() ?: 0L
         if (at <= 0L) {
             null
         } else {
             ScanGuidance(
                 at,
-                preferences.getString("scan_failed_message", null)
+                (preferences.all["scan_failed_message"] as? String)
                     ?: DEFAULT_SCAN_GUIDANCE,
             )
         }

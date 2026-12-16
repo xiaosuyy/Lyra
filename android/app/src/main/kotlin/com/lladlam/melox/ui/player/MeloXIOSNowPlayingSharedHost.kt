@@ -1329,10 +1329,23 @@ fun MeloXIOSNowPlayingSharedHost(
                                 onPageChanged = { destination ->
                                     transitionSourcePage = page
                                     page = destination
+                                    // 与 iOS 壳同口径：「记住播放页」在 Classic 下
+                                    // 此前不落盘，切回 iOS 壳/重启就丢页。
+                                    if (rememberPlayerPage) {
+                                        MeloXSettingsPreferences.setString(context, "playback_last_page", destination.name)
+                                    }
                                 },
                                 onDismiss = { if (!orientTransition.isRunning) onDismiss() },
-                                onShowActions = { showActions = true },
-                                onShowQuality = { showQuality = true },
+                                // 与 iOS 壳同口径：⋯ 与音质浮层互斥，Classic 此前
+                                // 两边都不关对方，可叠两层 dialog。
+                                onShowActions = {
+                                    showQuality = false
+                                    showActions = true
+                                },
+                                onShowQuality = {
+                                    showActions = false
+                                    showQuality = true
+                                },
                             )
                         } else MeloXIOSNowPlayingScene(
                             state = state,

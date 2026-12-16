@@ -60,7 +60,40 @@ object PlaybackFallbackShop {
                         .orEmpty()
                 },
             )
-            val chain = PlaybackFallbackChain(crossProvider, thirdPartyResolver, preferCrossProvider = true)
+            // LX cross-platform secondary, same wiring as the playback
+            // service: without it a track playback rescues via LX on
+            // another platform could not be downloaded at all.
+            val secondaryResolver = object : PlaybackDeadlineSecondaryResolver {
+                override fun resolve(
+                    track: MusicTrack,
+                    quality: AudioQualityTier,
+                    deadlineMs: Long,
+                ): ThirdPartyTrack? =
+                    LxUserPlaybackResolver(app)
+                        .resolve(track, quality, crossSources = true, deadlineMs = deadlineMs)
+                        ?.let { resolved ->
+                            ThirdPartyTrack(
+                                url = resolved.url,
+                                requestHeaders = resolved.requestHeaders,
+                                sourceLabel = "lx:${resolved.sourceId}",
+                                sourceQuality = resolved.sourceQuality,
+                                actualQuality = resolved.actualQuality,
+                                expiresAtEpochMs = resolved.expiresAtEpochMs,
+                                probed = resolved.probed,
+                            )
+                        }
+            }
+            val chain = PlaybackFallbackChain(
+                crossProvider,
+                thirdPartyResolver,
+                secondaryResolver,
+                preferCrossProvider = true,
+                // Download order is cross (<=9s) -> third-party race
+                // (<=5.5s) -> LX cross-platform; the 15s playback budget
+                // would leave the LX stage almost nothing. Downloads are
+                // not latency-critical, so the chain gets 30s.
+                totalBudgetMs = 30_000L,
+            )
             val outcome = chain.resolveOutcome(track, quality, membershipFailure)
             val result = outcome.resolution ?: return@runCatching null
             // Expired URL discarded, never revived for a download.
@@ -127,5 +160,35 @@ object PlaybackFallbackShop {
             else -> false
         }
         return resolve(context, track, quality, membershipFailure)
+    }
+
+    /**
+     * A degraded native stream (rights-limited Standard while Lossless was
+     * requested for download) gets the same better-tier fallback chance as
+     * playback; only a proven-better full result replaces it. Previously
+     * [resolveForNative] had no caller and downloads silently kept the
+     * degraded tier.
+     */
+    fun resolveBetterThanDegraded(
+        context: Context,
+        track: MusicTrack,
+        quality: AudioQualityTier,
+        native: PlaybackResolution.Playable,
+    ): PlaybackResolution.Playable? {
+        if (!native.url.startsWith("http://") && !native.url.startsWith("https://")) {
+            return null
+        }
+        val actual = PlaybackQualityHonesty.honestActualQuality(
+            track.id.sourceId.builtIn,
+            native.actualQuality,
+            native.bitrate,
+            native.format,
+            track.bestBitrate,
+        ) ?: return null
+        if (!PlaybackQualityHonesty.isDegraded(track.id.sourceId.builtIn, quality, actual)) {
+            return null
+        }
+        return resolveForNative(context, track, quality, native)
+            ?.takeIf { PlaybackQualityHonesty.candidateBeatsKnown(it.actualQuality, actual) }
     }
 }

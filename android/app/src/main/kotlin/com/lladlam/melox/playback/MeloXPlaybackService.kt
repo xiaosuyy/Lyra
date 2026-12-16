@@ -1208,8 +1208,12 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
                         equalizerController.applySettings()
                         // Live-apply the cache cap + account-change cache
                         // invalidation (logout/switch while service alive).
-                        runCatching { MeloXMediaCache.applyLimit(this@MeloXPlaybackService) }
-                        checkAccountFingerprintChanged()
+                        // Off the main thread: applyLimit scans every key
+                        // and removeResource does file/DB IO per eviction.
+                        serviceScope.launch(Dispatchers.IO) {
+                            runCatching { MeloXMediaCache.applyLimit(this@MeloXPlaybackService) }
+                            runCatching { checkAccountFingerprintChanged() }
+                        }
                         // Jellyfin progress: real position, throttled to
                         // the server's expected ~30s cadence.
                         if (jellyfinReportItemId != null &&
@@ -1464,9 +1468,15 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
             crossProviderFallback = crossProviderFallback,
             thirdPartyResolver = thirdPartyResolver,
             secondaryResolver = secondaryResolver,
-            thirdPartySourcesEnabled = {
-                PlaybackFallbackModeStore.thirdPartyConsentCurrent(this@MeloXPlaybackService) &&
-                    PlaybackFallbackModeStore.enabled(this@MeloXPlaybackService)
+            // Gate for converting a native terminal failure into a
+            // fallback-eligible result: the fallback *mode*, not
+            // third-party consent. Consent-off must only gate the
+            // third-party/LX stages inside the chain; cross-provider
+            // official matching still runs. Passing consent here made
+            // every throwing provider (NetEase VIP etc.) skip the whole
+            // chain when consent was off.
+            fallbackEnabled = {
+                PlaybackFallbackModeStore.enabled(this@MeloXPlaybackService)
             },
             // Playback-account slot failed auth: bypass it (session reads
             // now return the main account), tell the user, and let the
@@ -1569,19 +1579,26 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
                             ?.let(com.lladlam.melox.core.music.model.SourceId::parse)
                             ?.builtIn == null
                     // Complete entry under the *current account* (any
-                    // source variant): serve without resolving. Other
-                    // accounts' entries never count.
-                    val cacheComplete = runCatching {
+                    // source variant). Other accounts' entries never count.
+                    // Keep the actual key: it is the only key under which
+                    // those bytes can be served (see pinning below).
+                    val cacheCompleteKey = runCatching {
                         val accountNeedle = "|a=${accountKeyComponent()}|"
                         MeloXMediaCache.keysForUri(playbackCache.keys, uri.toString())
                             .filter { accountNeedle in it }
-                            .any { key ->
+                            .firstOrNull { key ->
                                 val length = MeloXMediaCache.contentLength(playbackCache, key)
                                 length > 0L && playbackCache.isCached(key, 0L, length)
                             }
-                    }.getOrDefault(false)
+                    }.getOrNull()
+                    // Online, always resolve (resolver LRU makes it cheap):
+                    // skipping resolution on any complete variant pinned a
+                    // degraded/cross-source entry forever, even after the
+                    // native source came back. The complete entry is only
+                    // a shortcut when resolution is impossible (offline)
+                    // or fails.
                     val resolvedSpec = if (!downloaded && !previewQuery && !dynamicPlugin &&
-                        uri.scheme == "melox" && !cacheComplete &&
+                        uri.scheme == "melox" &&
                         MeloXNetworkAvailability.isOnline(this@MeloXPlaybackService)
                     ) {
                         runCatching { playbackResolver.resolveDataSpec(dataSpec) }.getOrNull()
@@ -1615,8 +1632,19 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
                         "${it.sourceLabel}:${it.actualQuality?.name ?: "unknown"}" +
                             ":${if (it.matchVerified) "verified" else "unverified"}"
                     } ?: "${uri.scheme}://${uri.host.orEmpty()}"
+                    // Unresolved (offline, or resolve failed): pin the
+                    // complete entry's own key. Deriving a fresh key here
+                    // (s=hash("melox://…")) missed the complete entry
+                    // entirely, so offline playback of a fully cached
+                    // track fell through to the network resolver and
+                    // failed, and online it re-downloaded under yet
+                    // another variant.
                     val key = resolvedSpec?.key?.takeIf { it.startsWith("v3|u=") }
-                        ?: cacheKeyForUri(uri.toString(), sourceIdentity)
+                        ?: if (info == null && cacheCompleteKey != null) {
+                            cacheCompleteKey
+                        } else {
+                            cacheKeyForUri(uri.toString(), sourceIdentity)
+                        }
                     return source.open(dataSpec.buildUpon().setKey(key).build())
                 }
                 override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
@@ -1633,8 +1661,26 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
             cacheDataSourceFactory = cached,
             cache = playbackCache,
             cacheKeyFactory = { spec ->
-                spec.key?.takeIf { it.isNotBlank() }
-                    ?: cacheKeyForUri(spec.uri.toString())
+                // Must derive the SAME key playback routing pins, source
+                // identity included. The bare cacheKeyForUri(uri) form
+                // (s=auto) wrote prefetched bytes under a key playback
+                // never reads: every prefetch was orphaned and the track
+                // re-downloaded on play. Resolution here hits the same
+                // resolver LRU the preview/degraded gate just used.
+                spec.key?.takeIf { it.isNotBlank() } ?: run {
+                    val uri = spec.uri
+                    val info = if (uri.scheme == "melox") {
+                        runCatching { playbackResolver.resolveDataSpec(spec) }
+                            .getOrNull()?.customData as? ResolvedPlaybackInfo
+                    } else {
+                        null
+                    }
+                    val sourceIdentity = info?.let {
+                        "${it.sourceLabel}:${it.actualQuality?.name ?: "unknown"}" +
+                            ":${if (it.matchVerified) "verified" else "unverified"}"
+                    } ?: "${uri.scheme}://${uri.host.orEmpty()}"
+                    cacheKeyForUri(uri.toString(), sourceIdentity)
+                }
             },
             // Single metered helper for prefetch + analysis (auto-cache
             // consults the same policy in MeloXDownloadStore).
@@ -3128,7 +3174,11 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
                 synchronized(autoMixStateLock) {
                     mixSettings = settings
                     mixPlan = candidate.copy(durationMs = actualDuration)
-                    mixBaseVolume = active.volume.coerceIn(0f, 1f)
+                    // If a sleep fade is mid-flight, active.volume is the
+                    // faded value; basing the mix on it left the promoted
+                    // deck stuck at fade volume after handover.
+                    mixBaseVolume = (sleepFadeBaseVolume ?: active.volume)
+                        .coerceIn(0f, 1f)
                     mixDurationMs = actualDuration
                     // Incoming was pre-seeked while preparing (see below);
                     // seeking here without waiting READY caused jumps.
@@ -3526,9 +3576,20 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
         )
         mixEqualizerEnvelope.apply(progress)
 
-        if (progress >= 1.0 ||
+        // Wall-clock deadline: progress is min(outgoing, incoming), so a
+        // deck that stalls in BUFFERING without erroring froze the fade
+        // forever — volumes stuck mid-envelope, the healthy deck playing
+        // on at partial gain (and possibly ending unheard). Pause cancels
+        // the mix, so elapsed time here is genuinely stalled time.
+        val stalled = mixStartedAt > 0L &&
+            SystemClock.elapsedRealtime() - mixStartedAt >
+            durationMs * 2 + AUTOMIX_STALL_GRACE_MS
+        if (progress >= 1.0 || stalled ||
             remaining <= mixPlan.outgoingEndOffsetMs + MeloXAutoMixPlanner.HANDOFF_GUARD_MS
         ) {
+            if (stalled) {
+                Log.w(TAG, "AutoMix stalled at progress=$progress; completing handover")
+            }
             completeAutoMix(active, incoming)
         }
     }
@@ -4631,9 +4692,12 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
         // keep the structural signature: no persist churn.
         val signature = queueSignature(active, includeIndex = true)
         if (signature == lastPersistedQueueSignature) return
-        lastPersistedQueueSignature = signature
         val now = SystemClock.elapsedRealtime()
+        // Throttle check before marking the signature persisted: marking
+        // first meant a throttled change was recorded as saved and never
+        // retried (the periodic runnable saw an unchanged signature).
         if (!force && now - lastQueuePersistElapsedMs < QUEUE_PERSIST_INTERVAL_MS) return
+        lastPersistedQueueSignature = signature
         lastQueuePersistElapsedMs = now
         // Coalesce bursts (smart-queue moves, transitions) into one write.
         handler.removeCallbacks(queuePersistDebounce)
@@ -4645,10 +4709,20 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
         if (togetherActive || MeloXLanRuntime.togetherPositionGuardActive) return
         if (!MeloXSettingsPreferences.boolean(this, "playback_save_queue", true)) return
         if (active.mediaItemCount == 0) return
+        val index = active.currentMediaItemIndex.coerceAtLeast(0)
+        val current = active.currentMediaItem
         MeloXPlaybackQueueStore.savePosition(
             this,
-            active.currentMediaItemIndex.coerceAtLeast(0),
+            index,
             active.currentPosition.coerceAtLeast(0L),
+            entryId = current?.mediaMetadata?.extras
+                ?.getString(PlaybackCommands.QUEUE_ENTRY_ID_KEY),
+            mediaId = current?.mediaId,
+            occurrence = if (current == null) {
+                0
+            } else {
+                (0 until index).count { active.getMediaItemAt(it).mediaId == current.mediaId }
+            },
         )
     }
 
@@ -4685,7 +4759,20 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
             } else {
                 MeloXSmartQueueBuilder.restoreFromQueue(saved.items, saved.index)
             }
-            active.setMediaItems(saved.items, saved.index, saved.positionMs)
+            // A position saved at/past the track end (kill during the
+            // final transition, stale duration) would restore straight
+            // into STATE_ENDED; restart that track instead.
+            val savedDurationMs = saved.items.getOrNull(saved.index)
+                ?.mediaMetadata?.extras
+                ?.getLong(PlaybackTrackIdentity.DurationMsExtra, 0L) ?: 0L
+            val restorePositionMs = if (savedDurationMs > 0L &&
+                saved.positionMs >= savedDurationMs
+            ) {
+                0L
+            } else {
+                saved.positionMs
+            }
+            active.setMediaItems(saved.items, saved.index, restorePositionMs)
             // No prepare: cold start must not hit the network or skip-toast
             // through an unplayable restored track before the user presses
             // play. Transition side effects stay suppressed via
@@ -5102,6 +5189,7 @@ class MeloXPlaybackService : MediaSessionService(), MeloXLanHost {
         const val PLAYBACK_MAINTENANCE_INTERVAL_MS = 1_000L
         const val QUEUE_POSITION_PERSIST_INTERVAL_MS = 2_000L
         const val AUTOMIX_ENVELOPE_INTERVAL_MS = 20L
+        const val AUTOMIX_STALL_GRACE_MS = 5_000L
         const val AUTOMIX_FAILURE_COOLDOWN_MS = 30_000L
         const val SMART_QUEUE_ANALYSIS_CONCURRENCY = 2
 

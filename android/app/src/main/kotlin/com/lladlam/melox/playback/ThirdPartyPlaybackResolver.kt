@@ -474,7 +474,12 @@ class ThirdPartyPlaybackResolver private constructor(
                 reason = lastReason ?: PlaybackFailureReason.Unavailable,
             )
         } finally {
-            pool.shutdownNow()
+            // shutdown(), not shutdownNow(): interrupting an abandoned LX
+            // racer closes its QuickJS session, so a faster winner used to
+            // destroy the warm LX runtime on every song. Racers self-bound
+            // by their deadline/budget; results landing after the race are
+            // discarded by the completion loop never reading them.
+            pool.shutdown()
         }
     }
 

@@ -233,6 +233,13 @@ object KugouSessionStore {
             .apply()
     }
 
+    // Identity minted while the encrypted store is on its in-memory
+    // fallback, keyed by lite/standard. Never written through: fallback
+    // replay would overwrite the real guid/mid/dev/mac/webgl once the
+    // keystore recovers, silently turning this into a new Kugou device.
+    private val ephemeralIdentity = mutableMapOf<Boolean, DeviceIdentity>()
+
+    @Synchronized
     private fun ensureIdentity(
         context: Context,
         lite: Boolean = false,
@@ -240,6 +247,9 @@ object KugouSessionStore {
     ): DeviceIdentity {
         val preferences = context.applicationContext
             .let { preferences(context, lite = lite) }
+        val durable = com.lladlam.melox.core.account.SecureSessionPreferences
+            .isDurable(preferences)
+        if (!durable) ephemeralIdentity[lite]?.let { return it }
         val existingGuid = preferences.getString(Guid, null)
         val guid = existingGuid?.takeIf(String::isNotBlank)
             ?: if (lite) UUID.randomUUID().toString() else md5Hex(UUID.randomUUID().toString())
@@ -251,6 +261,12 @@ object KugouSessionStore {
             ?: "02:00:00:00:00:00"
         val webGl = preferences.getString(WebGl, null)?.takeIf(String::isNotBlank)
             ?: BigInteger(64, SecureRandom()).toString()
+        val identity = DeviceIdentity(guid, mid, dev, mac, webGl)
+        if (!durable) {
+            ephemeralIdentity[lite] = identity
+            return identity
+        }
+        ephemeralIdentity.remove(lite)
         preferences.edit()
             .putString(Guid, guid)
             .putString(Mid, mid)
@@ -258,7 +274,7 @@ object KugouSessionStore {
             .putString(Mac, mac)
             .putString(WebGl, webGl)
             .apply()
-        return DeviceIdentity(guid, mid, dev, mac, webGl)
+        return identity
     }
 
     private fun calculateMid(guid: String): String =

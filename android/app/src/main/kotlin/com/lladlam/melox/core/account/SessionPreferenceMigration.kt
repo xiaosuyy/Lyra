@@ -2,6 +2,9 @@ package com.lladlam.melox.core.account
 
 import android.content.SharedPreferences
 
+/** Marker key proving the legacy plaintext copy may be discarded. */
+internal const val SessionMigrationMarker = "_migration_complete"
+
 /** Returns true only after the durable copy and legacy cleanup both succeed. */
 internal fun migrateSessionPreferences(
     legacy: SharedPreferences,
@@ -11,7 +14,7 @@ internal fun migrateSessionPreferences(
     val legacyValues = legacy.all
     // The committed marker prevents stale plaintext from restoring an old login
     // after the encrypted credentials have changed or the user has signed out.
-    if (!encrypted.getBoolean("_migration_complete", false)) {
+    if (!encrypted.getBoolean(SessionMigrationMarker, false)) {
         val editor = encrypted.edit()
         legacyValues.forEach { (key, value) ->
             if (!encrypted.contains(key)) when (value) {
@@ -28,7 +31,7 @@ internal fun migrateSessionPreferences(
                 else -> error("Unsupported session preference type")
             }
         }
-        if (!editor.putBoolean("_migration_complete", true).commit()) return false
+        if (!editor.putBoolean(SessionMigrationMarker, true).commit()) return false
     } else if (legacyValues.isNotEmpty() && !encrypted.edit().commit()) {
         // commit(false) can still update SharedPreferences' in-process values.
         // Reconfirm persistence before treating an in-memory marker as durable.

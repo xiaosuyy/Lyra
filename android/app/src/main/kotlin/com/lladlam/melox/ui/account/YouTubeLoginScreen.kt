@@ -154,9 +154,14 @@ fun YouTubeLoginScreen(
     BackHandler {
         val view = webView
         // Google's flow is several pages deep, so back should walk it rather than
-        // abandoning a sign-in halfway through.
+        // abandoning a sign-in halfway through. After a validation failure,
+        // back must exit instead of retrying the same failing completion.
         val canGoBack = runCatching { view?.canGoBack() == true }.getOrDefault(false)
-        if (canGoBack) view?.goBack() else complete(abandonIfMissing = true)
+        when {
+            loginError != null && !canGoBack -> onDismiss()
+            canGoBack -> view?.goBack()
+            else -> complete(abandonIfMissing = true)
+        }
     }
 
     Column(
@@ -168,9 +173,16 @@ fun YouTubeLoginScreen(
             onBack = {
                 val view = webView
                 val canGoBack = runCatching { view?.canGoBack() == true }.getOrDefault(false)
-                if (canGoBack) view?.goBack() else complete(abandonIfMissing = true)
+                when {
+                    loginError != null && !canGoBack -> onDismiss()
+                    canGoBack -> view?.goBack()
+                    else -> complete(abandonIfMissing = true)
+                }
             },
-            onCancel = { complete(abandonIfMissing = true) },
+            // Cancel is the explicit abandon action: it must dismiss even
+            // on the music page (previously it completed the login, and
+            // after a validation error it retried and trapped the user).
+            onCancel = onDismiss,
         )
         loginError?.let { message ->
             Text(message, Modifier.fillMaxWidth().padding(16.dp), color = MaterialTheme.colorScheme.error)

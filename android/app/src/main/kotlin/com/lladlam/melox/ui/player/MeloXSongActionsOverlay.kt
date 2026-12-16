@@ -173,6 +173,9 @@ fun MeloXSongActionsOverlay(
             onNavigateSearch = onNavigateSearch,
             onShowSkyline = onShowSkyline,
             onEditPlaylistTrack = onEditPlaylistTrack,
+            // 左滑「添加到歌单」直达加歌单页：provider 分支此前丢掉这个参数，
+            // 点下去只开主菜单，用户还要再点一次「加入歌单」。
+            openAddToPlaylist = openAddToPlaylist,
         )
         return
     }
@@ -612,7 +615,11 @@ fun MeloXSongActionsOverlay(
                                         }
                                     },
                                     MeloXMoreAction(stringResource(R.string.player_play_next), MeloXSymbol.Next) {
-                                        if (playbackState == null) PlaybackCommands.playNext(context, song)
+                                        // 播放页内（playbackState != null）此前只关面板、不入队，
+                                        // 是死点击；与下方「加入队列」同口径走 addCurrentToQueue
+                                        // （手动队列块 FIFO 插入，playNext/addToQueue 本就是同一实现）。
+                                        if (playbackState != null) playbackState.addCurrentToQueue()
+                                        else PlaybackCommands.playNext(context, song)
                                         onDismiss()
                                     },
                                     MeloXMoreAction(stringResource(R.string.player_add_to_queue), MeloXSymbol.AddToPlaylist) {

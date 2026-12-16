@@ -472,7 +472,10 @@ internal class PlaybackFallbackChain(
                 }
                 null
             } finally {
-                pool.shutdownNow()
+                // No interrupt: abandoning the LX branch must not close
+                // its script session (see ThirdPartyPlaybackResolver);
+                // both branches are bounded by stepDeadlineMs.
+                pool.shutdown()
             }
         }
 
@@ -506,6 +509,10 @@ internal class PlaybackFallbackChain(
             val crossDeadline = minOf(deadlineMs, startedAt + CrossFirstBudgetMs)
             val first = crossStep(crossDeadline)
                 ?: thirdPartyStep(deadlineMs)
+                // LX cross-platform is part of the download chain too:
+                // playback could rescue via LX on another platform while
+                // the same track's download failed outright.
+                ?: secondaryStep(deadlineMs)
             return finish(first)
         }
 

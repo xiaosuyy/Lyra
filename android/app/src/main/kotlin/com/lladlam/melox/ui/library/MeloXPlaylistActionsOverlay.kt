@@ -103,6 +103,7 @@ internal fun MeloXPlaylistActionsOverlay(
     var message by remember(playlist.id, visible) { mutableStateOf<String?>(null) }
     var sortMenuVisible by remember(playlist.id, visible) { mutableStateOf(false) }
     var isOwnPlaylist by remember(playlist.id, visible) { mutableStateOf(false) }
+    var accountChecked by remember(playlist.id, visible) { mutableStateOf(false) }
     var cloudPlaylistId by remember(playlist.id, visible) { mutableStateOf<Long?>(null) }
     var cloudChecked by remember(playlist.id, visible) { mutableStateOf(false) }
     var showCloudRename by remember(playlist.id, visible) { mutableStateOf(false) }
@@ -160,6 +161,7 @@ internal fun MeloXPlaylistActionsOverlay(
             // Own playlists appear in userPlaylists too; that is ownership,
             // not a subscription that can be cancelled.
             subscribed = inUserPlaylists && !isOwnPlaylist
+            accountChecked = true
         }
     }
     BackHandler(enabled = visible, onBack = onDismiss)
@@ -310,7 +312,7 @@ internal fun MeloXPlaylistActionsOverlay(
         }
         // Subscribe only for other people's NetEase online playlists: never
         // for self-created, local, cloud, favorites or provider playlists.
-        if (isNeteaseOnline && playlistManagement && !isOwnPlaylist && playlist.specialType != 5) {
+        if (isNeteaseOnline && playlistManagement && accountChecked && !isOwnPlaylist && playlist.specialType != 5) {
             add(
                 PlaylistActionSpec(
                     title = stringResource(if (subscribed == true) R.string.playlist_unsubscribe else R.string.playlist_subscribe),

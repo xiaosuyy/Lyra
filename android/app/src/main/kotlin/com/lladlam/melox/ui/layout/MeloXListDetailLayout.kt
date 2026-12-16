@@ -292,6 +292,7 @@ internal fun rememberMeloXDetailSelection(): () -> Unit {
 internal fun MeloXListDetailLayout(
     state: MeloXDetailPaneState,
     session: NeteaseSessionStore,
+    currentSource: MusicSource = MusicSource.Netease,
     onSourceSelected: (MusicSource) -> Unit = {},
     hasMiniPlayer: Boolean = false,
     primaryModifier: Modifier = Modifier,
@@ -374,6 +375,7 @@ internal fun MeloXListDetailLayout(
                                             DetailPage(
                                                 page.intent,
                                                 session = session,
+                                                currentSource = currentSource,
                                                 onBack = close,
                                                 onSourceSelected = onSourceSelected,
                                                 onLoggedIn = { state.pop(page); page.onSuccess?.invoke() },
@@ -460,13 +462,21 @@ private fun AdaptiveActivityPage(
 private fun DetailPage(
     intent: Intent,
     session: NeteaseSessionStore,
+    currentSource: MusicSource,
     onBack: () -> Unit,
     onSourceSelected: (MusicSource) -> Unit,
     onLoggedIn: () -> Unit,
 ) {
     when (intent.getStringExtra("route")) {
         "Podcasts" -> MeloXPodcastScreen(applyStatusBarPadding = true, onExit = onBack)
-        "Downloads" -> LibraryScreen(session = session, onLogin = null, forcedPageName = "Downloads")
+        // Thread the selected source: defaulting to NetEase here showed the
+        // NetEase library inside the Downloads pane for every other source.
+        "Downloads" -> LibraryScreen(
+            session = session,
+            onLogin = null,
+            source = currentSource,
+            forcedPageName = "Downloads",
+        )
         "Cloud" -> MeloXCloudMusicScreen()
     }
     when (intent.component?.className) {
