@@ -33,43 +33,31 @@ object MeloXHttpClient {
         // free of generated delegation. The real chain is threaded
         // through so withXTimeout() adjustments apply to it instead of
         // returning a chain that bypasses the remaining interceptors.
-        fun proceed(index: Int, request: Request, real: Interceptor.Chain): Response =
-            if (index >= interceptors.size) {
-                real.proceed(request)
-            } else {
-                interceptors[index].intercept(object : Interceptor.Chain {
-                    override fun request(): Request = request
-                    override fun proceed(next: Request): Response = proceed(index + 1, next, real)
-                    override fun connection() = real.connection()
-                    override fun call() = real.call()
-                    override fun connectTimeoutMillis(): Int = real.connectTimeoutMillis()
-                    override fun withConnectTimeout(timeout: Int, unit: TimeUnit): Interceptor.Chain =
-                        wrap(index, request, real.withConnectTimeout(timeout, unit))
-                    override fun readTimeoutMillis(): Int = real.readTimeoutMillis()
-                    override fun withReadTimeout(timeout: Int, unit: TimeUnit): Interceptor.Chain =
-                        wrap(index, request, real.withReadTimeout(timeout, unit))
-                    override fun writeTimeoutMillis(): Int = real.writeTimeoutMillis()
-                    override fun withWriteTimeout(timeout: Int, unit: TimeUnit): Interceptor.Chain =
-                        wrap(index, request, real.withWriteTimeout(timeout, unit))
-                })
-            }
-        fun wrap(index: Int, request: Request, real: Interceptor.Chain): Interceptor.Chain =
-            object : Interceptor.Chain {
-                override fun request(): Request = request
-                override fun proceed(next: Request): Response = proceed(index + 1, next, real)
-                override fun connection() = real.connection()
-                override fun call() = real.call()
-                override fun connectTimeoutMillis(): Int = real.connectTimeoutMillis()
-                override fun withConnectTimeout(timeout: Int, unit: TimeUnit): Interceptor.Chain =
-                    wrap(index, request, real.withConnectTimeout(timeout, unit))
-                override fun readTimeoutMillis(): Int = real.readTimeoutMillis()
-                override fun withReadTimeout(timeout: Int, unit: TimeUnit): Interceptor.Chain =
-                    wrap(index, request, real.withReadTimeout(timeout, unit))
-                override fun writeTimeoutMillis(): Int = real.writeTimeoutMillis()
-                override fun withWriteTimeout(timeout: Int, unit: TimeUnit): Interceptor.Chain =
-                    wrap(index, request, real.withWriteTimeout(timeout, unit))
-            }
-        return proceed(0, chain.request(), chain)
+        class DynamicChain(
+            private val index: Int,
+            private val request: Request,
+            private val real: Interceptor.Chain,
+        ) : Interceptor.Chain {
+            override fun request(): Request = request
+            override fun proceed(next: Request): Response =
+                if (index >= interceptors.size) {
+                    real.proceed(next)
+                } else {
+                    interceptors[index].intercept(DynamicChain(index + 1, next, real))
+                }
+            override fun connection() = real.connection()
+            override fun call() = real.call()
+            override fun connectTimeoutMillis(): Int = real.connectTimeoutMillis()
+            override fun withConnectTimeout(timeout: Int, unit: TimeUnit): Interceptor.Chain =
+                DynamicChain(index, request, real.withConnectTimeout(timeout, unit))
+            override fun readTimeoutMillis(): Int = real.readTimeoutMillis()
+            override fun withReadTimeout(timeout: Int, unit: TimeUnit): Interceptor.Chain =
+                DynamicChain(index, request, real.withReadTimeout(timeout, unit))
+            override fun writeTimeoutMillis(): Int = real.writeTimeoutMillis()
+            override fun withWriteTimeout(timeout: Int, unit: TimeUnit): Interceptor.Chain =
+                DynamicChain(index, request, real.withWriteTimeout(timeout, unit))
+        }
+        return DynamicChain(0, chain.request(), chain).proceed(chain.request())
     }
 
     private val base = OkHttpClient.Builder()
